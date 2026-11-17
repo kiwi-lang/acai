@@ -17,6 +17,7 @@ from acai.provider.base import (
     StreamEvent,
     ToolCallDelta,
     _error_or_raise,
+    post_with_retry,
 )
 
 if TYPE_CHECKING:
@@ -164,7 +165,7 @@ class AnthropicAdapter(LLM):
 
     def complete(self, messages, **kwargs):
         payload = self._payload(messages, stream=False, **kwargs)
-        resp = requests.post(self._url(), json=payload,
+        resp = post_with_retry(self._url(), json=payload,
                              headers=self._headers(), timeout=self.timeout)
         _error_or_raise(resp)
         data = resp.json()
@@ -177,7 +178,7 @@ class AnthropicAdapter(LLM):
         if tools:
             kwargs["tools"] = tools
         payload = self._payload(messages, stream=False, **kwargs)
-        resp = requests.post(self._url(), json=payload,
+        resp = post_with_retry(self._url(), json=payload,
                              headers=self._headers(), timeout=self.timeout)
         _error_or_raise(resp)
         return self._to_openai_message(resp.json())
@@ -207,7 +208,7 @@ class AnthropicAdapter(LLM):
 
     def stream(self, messages, **kwargs):
         payload = self._payload(messages, stream=True, **kwargs)
-        resp = requests.post(self._url(), json=payload,
+        resp = post_with_retry(self._url(), json=payload,
                              headers=self._headers(), stream=True,
                              timeout=self.timeout)
         _error_or_raise(resp)

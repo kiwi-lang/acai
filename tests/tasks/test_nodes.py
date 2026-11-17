@@ -920,6 +920,29 @@ class _FakeAcc:
         return self._events.pop(0)
 
 
+def _loop_graph(graph=None):
+    """A mock graph wired to the real TaskGraph.tool_loop."""
+    import types
+    from acai.tasks.graph import TaskGraph
+    from acai.utils.audit import NullAuditTrail
+
+    graph = graph if graph is not None else MagicMock()
+    graph.tool_loop = types.MethodType(TaskGraph.tool_loop, graph)
+    graph._error_event = types.MethodType(TaskGraph._error_event, graph)
+    graph.conversation = ""
+    graph.tracker = None
+    graph.stream_id = ""
+    graph.chat = None
+    graph.input_queue = None
+    graph.audit = NullAuditTrail()
+    graph._is_subagent_tool = lambda name: False
+    graph._is_interaction_tool = lambda name: False
+    graph._agent_max_iterations = 20
+    graph._context_window = 128000
+    graph._max_output_tokens = 4096
+    return graph
+
+
 async def _collect(node, ctx):
     """Run a node and return ``(outputs_dict, events_list)``."""
     outputs: dict = {}
@@ -1569,7 +1592,7 @@ class TestToolFollowUpLoopNode:
     @pytest.mark.asyncio
     async def test_tool_dispatch_error_produces_clear_message(self):
         node = ToolFollowUpLoopNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.dispatch_tool = AsyncMock(side_effect=RuntimeError("connection refused"))
         graph.dispatch.return_value = "stream"
 
@@ -1596,7 +1619,7 @@ class TestToolFollowUpLoopNode:
     @pytest.mark.asyncio
     async def test_invalid_json_arguments_default_to_empty_dict(self):
         node = ToolFollowUpLoopNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.dispatch_tool = AsyncMock(return_value="ok")
         graph.dispatch.return_value = "stream"
 
@@ -1621,7 +1644,7 @@ class TestToolFollowUpLoopNode:
     @pytest.mark.asyncio
     async def test_follow_up_false_stops_after_tool_dispatch(self):
         node = ToolFollowUpLoopNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.dispatch_tool = AsyncMock(return_value="result")
 
         tool_calls = [{
@@ -1645,7 +1668,7 @@ class TestToolFollowUpLoopNode:
     @pytest.mark.asyncio
     async def test_follow_up_string_false_variants(self):
         node = ToolFollowUpLoopNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.dispatch_tool = AsyncMock(return_value="result")
 
         for val in ["false", "0", "no", "off"]:
@@ -1669,7 +1692,7 @@ class TestToolFollowUpLoopNode:
     @pytest.mark.asyncio
     async def test_multi_round_tool_loop(self):
         node = ToolFollowUpLoopNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.dispatch_tool = AsyncMock(return_value="tool_result")
         graph.dispatch.return_value = "stream"
 
@@ -1703,7 +1726,7 @@ class TestToolFollowUpLoopNode:
     @pytest.mark.asyncio
     async def test_event_mode_relabels_follow_up_events(self):
         node = ToolFollowUpLoopNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.dispatch_tool = AsyncMock(return_value="ok")
         graph.dispatch.return_value = "stream"
 
@@ -1733,7 +1756,7 @@ class TestToolFollowUpLoopNode:
     @pytest.mark.asyncio
     async def test_response_non_dict_extracts_empty_content(self):
         node = ToolFollowUpLoopNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.dispatch_tool = AsyncMock(return_value="ok")
         graph.dispatch.return_value = "stream"
 
@@ -1758,7 +1781,7 @@ class TestToolFollowUpLoopNode:
     @pytest.mark.asyncio
     async def test_none_arguments_handled(self):
         node = ToolFollowUpLoopNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.dispatch_tool = AsyncMock(return_value="ok")
         graph.dispatch.return_value = "stream"
 
@@ -1789,7 +1812,7 @@ class TestBackgroundAgentNode:
     @pytest.mark.asyncio
     async def test_basic_no_tools(self):
         node = BackgroundAgentNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.prepare.return_value = {"messages": []}
         graph.dispatch.return_value = "stream"
         fake = _FakeAcc(
@@ -1813,7 +1836,7 @@ class TestBackgroundAgentNode:
     @pytest.mark.asyncio
     async def test_phase_from_input(self):
         node = BackgroundAgentNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.prepare.return_value = {"messages": []}
         graph.dispatch.return_value = "stream"
         fake = _FakeAcc(events=[], text="", tool_calls=[])
@@ -1830,7 +1853,7 @@ class TestBackgroundAgentNode:
     @pytest.mark.asyncio
     async def test_tool_dispatch_error_produces_clear_message(self):
         node = BackgroundAgentNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.prepare.return_value = {"messages": []}
         graph.dispatch.return_value = "stream"
         graph.dispatch_tool = AsyncMock(side_effect=ValueError("bad args"))
@@ -1855,7 +1878,7 @@ class TestBackgroundAgentNode:
     @pytest.mark.asyncio
     async def test_invalid_json_tool_arguments_default_to_empty(self):
         node = BackgroundAgentNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.prepare.return_value = {"messages": []}
         graph.dispatch.return_value = "stream"
         graph.dispatch_tool = AsyncMock(return_value="ok")
@@ -1877,7 +1900,7 @@ class TestBackgroundAgentNode:
     @pytest.mark.asyncio
     async def test_context_string_conversion(self):
         node = BackgroundAgentNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.prepare.return_value = {"messages": []}
         graph.dispatch.return_value = "stream"
         fake = _FakeAcc(events=[], text="", tool_calls=[])
@@ -1892,7 +1915,7 @@ class TestBackgroundAgentNode:
     @pytest.mark.asyncio
     async def test_context_list_replaces_messages(self):
         node = BackgroundAgentNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.prepare.return_value = {
             "messages": [
                 {"role": "system", "content": "sys"},
@@ -1912,7 +1935,7 @@ class TestBackgroundAgentNode:
     @pytest.mark.asyncio
     async def test_format_with_force_format(self):
         node = BackgroundAgentNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.prepare.return_value = {"messages": []}
         graph.dispatch.return_value = "stream"
         fake = _FakeAcc(events=[], text="", tool_calls=[])
@@ -1928,7 +1951,7 @@ class TestBackgroundAgentNode:
     @pytest.mark.asyncio
     async def test_non_token_events_forwarded_unchanged(self):
         node = BackgroundAgentNode()
-        graph = MagicMock()
+        graph = _loop_graph()
         graph.prepare.return_value = {"messages": []}
         graph.dispatch.return_value = "stream"
         fake = _FakeAcc(
@@ -2725,3 +2748,62 @@ class TestLoadKnowledgeNodeWarnings:
         assert outputs["knowledge_context"] == ""
         assert len(warnings) == 1
         assert "a/b/doc" in warnings[0]["message"]
+
+
+# ==================================================================
+# Tool-round cap in node loops
+# ==================================================================
+
+class _LoopingGraph:
+    """Graph whose LLM always asks for another tool call."""
+
+    config = MagicMock()
+
+    def __init__(self):
+        self.dispatches = 0
+
+    async def dispatch(self, payload, **kw):
+        self.dispatches += 1
+        yield {"event_type": "tool_call_delta", "data": {
+            "index": 0, "id": f"c{self.dispatches}", "name": "t", "arguments": "{}",
+        }}
+
+    async def dispatch_tool(self, name, args):
+        return "r"
+
+    def agent(self, name):
+        return None
+
+    def prepare(self, agent_name, work, **kw):
+        return {"messages": [{"role": "system", "content": "s"}]}
+
+
+class TestNodeToolLimit:
+    @pytest.mark.asyncio
+    async def test_followup_loop_stops_at_max_iterations(self):
+        g = _loop_graph(_LoopingGraph())
+        ctx = NodeContext(
+            graph=g, node_id="n1", data={"max_iterations": 2},
+            inputs={
+                "response": {"role": "assistant", "content": ""},
+                "tool_calls": [{"id": "c0", "function": {"name": "t", "arguments": "{}"}}],
+                "payload": {"messages": []},
+            },
+            work={},
+        )
+        outputs, events = await _collect(ToolFollowUpLoopNode(), ctx)
+        assert [e for e in events if e.get("event_type") == "tool_limit"]
+        assert g.dispatches == 2
+        assert outputs["response"]["role"] == "assistant"
+
+    @pytest.mark.asyncio
+    async def test_background_agent_stops_at_max_iterations(self):
+        g = _loop_graph(_LoopingGraph())
+        ctx = NodeContext(
+            graph=g, node_id="n1", data={"max_iterations": 3, "agent": "x"},
+            inputs={}, work={},
+        )
+        outputs, events = await _collect(BackgroundAgentNode(), ctx)
+        assert [e for e in events if e.get("event_type") == "x_tool_limit"]
+        assert g.dispatches == 4  # initial + 3 follow-ups
+        assert "text" in outputs

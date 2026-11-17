@@ -1,0 +1,31 @@
+{
+  "id": "converse",
+  "name": "Converse",
+  "description": "Default conversation turn as a blueprint: compress history near the context limit, retrieve relevant memory, then run the agent with its full tool loop. Copy it to tweak the harness.",
+  "nodes": [
+    {"id": "start", "type": "start", "position": {"x": -600, "y": 0},
+     "data": {"label": "Start"}},
+    {"id": "compress", "type": "compress_context", "position": {"x": -300, "y": 0},
+     "data": {"label": "Compress Context"}},
+    {"id": "memory", "type": "retrieve_memory", "position": {"x": 0, "y": 0},
+     "data": {"label": "Retrieve Memory", "limit": "5"}},
+    {"id": "agent", "type": "agent_loop", "position": {"x": 300, "y": 0},
+     "data": {"label": "Agent + Tools", "persist": true}},
+    {"id": "output", "type": "output", "position": {"x": 600, "y": 0},
+     "data": {"label": "Output"}}
+  ],
+  "edges": [
+    {"id": "e-start-compress", "source": "start", "target": "compress",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-compress-memory", "source": "compress", "target": "memory",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-memory-agent", "source": "memory", "target": "agent",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-agent-output", "source": "agent", "target": "output",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "d-start-agent", "source": "start", "target": "agent",
+     "sourceHandle": "data_agent", "targetHandle": "data_agent", "type": "data"},
+    {"id": "d-memory-agent", "source": "memory", "target": "agent",
+     "sourceHandle": "data_knowledge_context", "targetHandle": "data_knowledge_context", "type": "data"}
+  ]
+}

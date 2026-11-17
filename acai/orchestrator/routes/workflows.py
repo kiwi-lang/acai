@@ -522,6 +522,7 @@ def create_workflows_router(
                         audit=audit,
                     )
                     async for event in graph.run(work):
+                        audit.observe(event)
                         yield _sse(
                             event.get("event_type", "message"),
                             event.get("data", {}),

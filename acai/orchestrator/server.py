@@ -274,7 +274,7 @@ def create_router(config: AcaiConfig | None = None,
     from acai.orchestrator.tts import TTSService, ingest_voice_catalog
     tts_service = TTSService(config.tts, workspace=config.workspace)
 
-    from acai.utils.audit import AuditTrail, NullAuditTrail
+    from acai.utils.audit import AuditTrail, NullAuditTrail, read_outcome, record_feedback
 
     def _make_audit(endpoint: str, **meta) -> AuditTrail | NullAuditTrail:
         """Create an AuditTrail for a request, or a no-op when disabled."""
@@ -394,6 +394,7 @@ def create_router(config: AcaiConfig | None = None,
                         audit=audit,
                     )
                     async for event in graph.run(work):
+                        audit.observe(event)
                         yield _sse(
                             event.get("event_type", "message"),
                             event.get("data", {}),
@@ -537,6 +538,7 @@ def create_router(config: AcaiConfig | None = None,
                         audit=audit,
                     )
                     async for event in graph.run(work):
+                        audit.observe(event)
                         yield _sse(
                             event.get("event_type", "message"),
                             event.get("data", {}),
@@ -647,6 +649,7 @@ def create_router(config: AcaiConfig | None = None,
                         audit=audit,
                     )
                     async for event in graph.run(work):
+                        audit.observe(event)
                         yield _sse(
                             event.get("event_type", "message"),
                             event.get("data", {}),
@@ -845,15 +848,42 @@ def create_router(config: AcaiConfig | None = None,
             try:
                 with open(p) as f:
                     data = json.load(f)
+                outcome = read_outcome(os.path.join(audit_dir, d)) or data.get("outcome") or {}
                 results.append({
                     "request_id": data.get("request_id", d),
                     "started_at_iso": data.get("started_at_iso", ""),
                     "total_duration_ms": data.get("total_duration_ms", 0),
                     "meta": data.get("meta", {}),
+                    "status": outcome.get("status", ""),
+                    "feedback": (outcome.get("feedback") or {}).get("rating"),
                 })
             except Exception:
                 continue
         return results
+
+    @router.post("/audit/{audit_id}/feedback")
+    async def audit_feedback(audit_id: str, request: Request):
+        """Attach user feedback (rating +1/-1, optional comment) to a run.
+
+        The rating lands in ``outcome.json`` and is used by the
+        self-improvement loop as a success signal.
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            rating = int(body.get("rating", 0))
+        except (TypeError, ValueError):
+            rating = 0
+        if rating not in (-1, 1):
+            return JSONResponse({"error": "rating must be 1 or -1"}, status_code=400)
+        comment = str(body.get("comment", "") or "")[:2000]
+        try:
+            outcome = record_feedback(config.audit.dir, audit_id, rating, comment)
+        except FileNotFoundError:
+            return JSONResponse({"error": "audit not found"}, status_code=404)
+        return outcome
 
     # ==================================================================
     # Task queue CRUD

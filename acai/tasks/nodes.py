@@ -906,6 +906,41 @@ class StreamTransformNode(NodeType):
         yield {"type": "output", "data": {"stream_out": transformed()}}
 
 
+def _max_iterations(ctx: "NodeContext", agent_name: str = "") -> int:
+    """Tool-round cap for a node: node data > agent definition > default."""
+    from acai.tasks.graph import _MAX_TOOL_ROUNDS
+
+    raw = ctx.data.get("max_iterations")
+    try:
+        if raw not in (None, ""):
+            return max(1, int(raw))
+    except (TypeError, ValueError):
+        pass
+    if agent_name:
+        try:
+            agent_def = ctx.graph.agent(agent_name)
+        except Exception:
+            agent_def = None
+        value = getattr(agent_def, "max_iterations", None)
+        if isinstance(value, int) and value > 0:
+            return value
+    value = getattr(ctx.graph, "_agent_max_iterations", None)
+    return value if isinstance(value, int) and value > 0 else _MAX_TOOL_ROUNDS
+
+
+def _truthy(value: Any) -> bool:
+    return value is True or str(value).lower() in ("true", "1", "yes", "on")
+
+
+def _tag_node(event: dict, node_id: str) -> dict:
+    """Attach the node id to tool events so the editor can highlight the node."""
+    etype = str(event.get("event_type", ""))
+    data = event.get("data")
+    if etype.startswith("tool_") and isinstance(data, dict) and "node_id" not in data:
+        return {**event, "data": {**data, "node_id": node_id}}
+    return event
+
+
 @register
 class ToolFollowUpLoopNode(NodeType):
     """Dispatch tool calls and re-call the agent until no tools remain.
@@ -941,19 +976,16 @@ class ToolFollowUpLoopNode(NodeType):
                  pin_type="message_list"),
     ]
 
-    async def execute(self, ctx: NodeContext):  # noqa: C901
-        from acai.tasks.graph import Acc
+    async def execute(self, ctx: NodeContext):
+        from acai.tasks.graph import CompletedAcc, ToolLoopResult
 
         response = ctx.inputs.get("response", {"role": "assistant", "content": ""})
         tool_calls = ctx.inputs.get("tool_calls", [])
         payload = ctx.inputs.get("payload", {})
         event_mode = (ctx.inputs.get("event_mode")
                       or ctx.data.get("event_mode", ""))
-        follow_up_raw = ctx.inputs.get("follow_up", ctx.data.get("follow_up", True))
-        follow_up = follow_up_raw is True or str(follow_up_raw).lower() in ("true", "1", "yes", "on")
-
-        base_messages = list(payload.get("messages", []))
-        new_messages: list[dict] = []
+        follow_up = _truthy(ctx.inputs.get("follow_up", ctx.data.get("follow_up", True)))
+        persist = _truthy(ctx.data.get("persist", False))
 
         if not tool_calls:
             yield {"type": "output", "data": {
@@ -963,81 +995,28 @@ class ToolFollowUpLoopNode(NodeType):
             return
 
         text = response.get("content", "") if isinstance(response, dict) else ""
-        new_messages.append({
-            "role": "assistant",
-            "content": text or None,
-            "tool_calls": tool_calls,
-        })
-
-        while tool_calls:
-            for call in tool_calls:
-                fn = call.get("function", {})
-                tool_name = fn.get("name", "")
-                try:
-                    tool_args = json.loads(fn.get("arguments", "{}"))
-                except (json.JSONDecodeError, TypeError):
-                    tool_args = {}
-
-                yield {"type": "event", "data": {
-                    "event_type": "tool_start",
-                    "data": {"node_id": ctx.node_id,
-                             "tool_name": tool_name, "args": tool_args},
-                }}
-
-                try:
-                    result_text = await ctx.graph.dispatch_tool(
-                        tool_name, tool_args,
-                    )
-                except Exception as exc:
-                    log.exception("tool dispatch error: %s", tool_name)
-                    result_text = (
-                        f"[Tool error] {type(exc).__name__}: {exc}"
-                    )
-
-                new_messages.append({
-                    "role": "tool",
-                    "tool_call_id": call.get("id", ""),
-                    "content": result_text,
-                })
-
-                yield {"type": "event", "data": {
-                    "event_type": "tool_end",
-                    "data": {"node_id": ctx.node_id,
-                             "tool_name": tool_name,
-                             "result_preview": result_text[:2000]},
-                }}
-
-            if not follow_up:
-                break
-
-            payload = dict(payload, messages=base_messages + new_messages)
-            acc = Acc(ctx.graph.dispatch(payload))
-            async for event in acc:
-                if event_mode and event.get("event_type") in ("token", "reasoning"):
-                    event = {**event, "event_type": event_mode}
-                yield {"type": "event", "data": event}
-
-            tool_calls = acc.tool_calls
-            text = acc.text
-
-            if tool_calls:
-                new_messages.append({
-                    "role": "assistant",
-                    "content": text or None,
-                    "tool_calls": tool_calls,
-                })
+        payload = dict(payload, messages=list(payload.get("messages", [])))
+        result = ToolLoopResult()
+        async for event in ctx.graph.tool_loop(
+            payload,
+            result=result,
+            max_iterations=_max_iterations(ctx),
+            initial_acc=CompletedAcc(text=text or "", tool_calls=list(tool_calls)),
+            persist=persist,
+            follow_up=follow_up,
+            token_event_type=event_mode,
+        ):
+            yield {"type": "event", "data": _tag_node(event, ctx.node_id)}
 
         if follow_up:
-            final_response = {"role": "assistant", "content": acc.text}
+            final_response = {"role": "assistant", "content": result.text}
         else:
             final_response = response
 
-        new_messages.append(final_response)
         yield {"type": "output", "data": {
             "response": final_response,
-            "messages": new_messages,
+            "messages": list(result.added) + [final_response],
         }}
-
 
 
 @register
@@ -1079,7 +1058,7 @@ class BackgroundAgentNode(NodeType):
     ]
 
     async def execute(self, ctx: NodeContext):  # noqa: C901
-        from acai.tasks.graph import Acc
+        from acai.tasks.graph import Acc, ToolLoopResult
 
         agent_name = (ctx.inputs.get("agent", "")
                       or ctx.data.get("agent", "default"))
@@ -1139,50 +1118,18 @@ class BackgroundAgentNode(NodeType):
             else:
                 yield {"type": "event", "data": event}
 
-        while acc.tool_calls:
-            followup = list(payload["messages"])
-            followup.append({
-                "role": "assistant",
-                "content": acc.text or None,
-                "tool_calls": acc.tool_calls,
-            })
-            for call in acc.tool_calls:
-                fn = call.get("function", {})
-                tool_name = fn.get("name", "")
-                try:
-                    tool_args = json.loads(fn.get("arguments", "{}"))
-                except (json.JSONDecodeError, TypeError):
-                    tool_args = {}
-
-                yield {"type": "event", "data": {
-                    "event_type": f"{phase}_tool_start",
-                    "data": {"tool_name": tool_name, "args": tool_args},
-                }}
-                try:
-                    result_text = await ctx.graph.dispatch_tool(
-                        tool_name, tool_args,
-                    )
-                except Exception as exc:
-                    log.exception("%s tool error: %s", phase, tool_name)
-                    result_text = (
-                        f"[Tool error] {type(exc).__name__}: {exc}"
-                    )
-
-                followup.append({
-                    "role": "tool",
-                    "tool_call_id": call.get("id", ""),
-                    "content": result_text,
-                })
-                yield {"type": "event", "data": {
-                    "event_type": f"{phase}_tool_end",
-                    "data": {"tool_name": tool_name,
-                             "result_preview": result_text[:2000]},
-                }}
-
-            payload = dict(payload, messages=followup)
-            acc = Acc(ctx.graph.dispatch(payload))
-            async for event in acc:
-                pass  # silent on follow-up rounds
+        result = ToolLoopResult()
+        async for event in ctx.graph.tool_loop(
+            payload,
+            result=result,
+            max_iterations=_max_iterations(ctx, agent_name),
+            initial_acc=acc,
+            persist=False,
+            event_prefix=phase,
+            silent_followups=True,
+        ):
+            yield {"type": "event", "data": event}
+        acc = result.acc or acc
 
         yield {"type": "event", "data": {
             "event_type": f"{phase}_end",
@@ -1430,6 +1377,179 @@ class PrintNode(NodeType):
                      "text": text},
         }}
         yield {"type": "output", "data": {}}
+
+
+@register
+class AgentLoopNode(NodeType):
+    """Agent with the full tool loop — the core of a conversation turn.
+
+    ``prepare`` (agent template + history + project context) → dispatch →
+    tool calls → re-dispatch until the agent answers, using the same
+    implementation as the Python graphs (:meth:`TaskGraph.tool_loop`):
+    iteration cap, checkpoints, sub-agents, interaction tools, context
+    budget and audit spans.
+
+    Any extra wired input (e.g. ``knowledge_context`` from
+    *Retrieve Memory*) is passed to the agent template.  With ``persist``
+    (default on) tool rows and the final answer are saved to the
+    conversation.
+    """
+
+    type = "agent_loop"
+    label = "Agent + Tools"
+    accent = "#2b6cb0"
+    description = "Agent turn with the full tool loop"
+    category = "Agent"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_agent", "agent", Colors.cyan, "left", pin_type="string",
+                 dynamic_choices="agents"),
+        Pin.data("data_knowledge_context", "knowledge_context", Colors.blue, "left",
+                 pin_type="string"),
+        Pin.data("data_max_iterations", "max_iterations", Colors.amber, "left",
+                 pin_type="string"),
+        Pin.data("data_persist", "persist", Colors.pink, "left", pin_type="bool"),
+        Pin.data("data_response", "response", Colors.amber, "right",
+                 pin_type="message"),
+        Pin.data("data_text", "text", Colors.green, "right", pin_type="string"),
+        Pin.data("data_reasoning", "reasoning", Colors.purple, "right",
+                 pin_type="string"),
+        Pin.data("data_messages", "messages", Colors.blue, "right",
+                 pin_type="message_list"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        import traceback as _tb
+
+        from acai.tasks.graph import ToolLoopResult
+
+        agent_name = (ctx.inputs.get("agent", "")
+                      or ctx.data.get("agent", "")
+                      or ctx.work.get("agent", "default"))
+        persist = _truthy(ctx.inputs.get("persist", ctx.data.get("persist", True)))
+
+        extra = {k: v for k, v in (_extra_context(ctx) or {}).items()
+                 if k not in ("persist", "max_iterations")}
+        if not extra.get("knowledge_context"):
+            extra.pop("knowledge_context", None)
+        try:
+            payload = ctx.graph.prepare(
+                agent_name, ctx.work,
+                **({"extra_context": extra} if extra else {}),
+            )
+        except Exception as exc:
+            log.exception("agent_loop prepare error")
+            yield {"type": "event", "data": ctx.graph._error_event(
+                f"Failed to prepare agent '{agent_name}': {exc}",
+                _tb.format_exc(),
+            )}
+            yield {"type": "output", "data": {"_abort": True}}
+            return
+
+        cap = ctx.inputs.get("max_iterations")
+        if cap not in (None, ""):
+            ctx = NodeContext(graph=ctx.graph, node_id=ctx.node_id,
+                              data={**ctx.data, "max_iterations": cap},
+                              inputs=ctx.inputs, work=ctx.work)
+
+        result = ToolLoopResult()
+        async for event in ctx.graph.tool_loop(
+            payload, result=result,
+            max_iterations=_max_iterations(ctx, agent_name),
+            persist=persist,
+        ):
+            yield {"type": "event", "data": _tag_node(event, ctx.node_id)}
+
+        if result.error:
+            yield {"type": "output", "data": {"_abort": True}}
+            return
+
+        acc = result.acc
+        text = acc.text if acc is not None else ""
+        reasoning = getattr(acc, "reasoning", "") if acc is not None else ""
+        out = {
+            "response": {"role": "assistant", "content": text},
+            "text": text,
+            "reasoning": reasoning,
+            "messages": list(result.added) + [{"role": "assistant", "content": text}],
+        }
+        if persist:
+            out["_final_text"] = text
+            out["_final_reasoning"] = reasoning
+        yield {"type": "output", "data": out}
+
+
+@register
+class CompressContextNode(NodeType):
+    """Summarise old conversation turns when nearing the context window.
+
+    Wraps :meth:`TaskGraph._try_compress_conversation` (75% threshold,
+    keeps the system prompt and recent turns, folds tool history into the
+    summary).  No-op when under budget.
+    """
+
+    type = "compress_context"
+    label = "Compress Context"
+    accent = Colors.purple
+    description = "Summarise history near the context limit"
+    category = "Memory"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_compressed", "compressed", Colors.pink, "right",
+                 pin_type="bool"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        ev = await ctx.graph._try_compress_conversation(ctx.work)
+        if ev:
+            yield {"type": "event", "data": ev}
+        yield {"type": "output", "data": {"compressed": bool(ev)}}
+
+
+@register
+class RetrieveMemoryNode(NodeType):
+    """Hybrid (FTS + vector) search over the knowledge store.
+
+    Queries with the wired ``query`` or, by default, the latest user
+    message of the conversation.  Outputs a ``knowledge_context`` string
+    ready to wire into an agent's template.
+    """
+
+    type = "retrieve_memory"
+    label = "Retrieve Memory"
+    accent = Colors.cyan
+    description = "Search knowledge for the current turn"
+    category = "Memory"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_query", "query", Colors.green, "left", pin_type="string"),
+        Pin.data("data_limit", "limit", Colors.amber, "left", pin_type="string"),
+        Pin.data("data_knowledge_context", "knowledge_context", Colors.blue,
+                 "right", pin_type="string"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        from acai.tasks.converse import _auto_knowledge_context
+
+        try:
+            limit = int(ctx.inputs.get("limit") or ctx.data.get("limit") or 5)
+        except (TypeError, ValueError):
+            limit = 5
+        query = ctx.inputs.get("query") or ctx.data.get("query") or ""
+        if query:
+            messages = [{"role": "user", "content": str(query)}]
+        else:
+            graph = ctx.graph
+            conv = getattr(graph, "conversation", "")
+            messages = graph.chat.read(conv) if conv and graph.chat else []
+        context = ""
+        if messages:
+            workspace = getattr(ctx.graph.config, "workspace", "")
+            context = _auto_knowledge_context(workspace, messages, limit=limit) if workspace else ""
+        yield {"type": "output", "data": {"knowledge_context": context}}
 
 
 @register

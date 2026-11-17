@@ -36,7 +36,7 @@ class Orchestrator(Command):
             config.dump_rendered_request = True
 
         app = FastAPI()
-        app, socketio, queue, events, chat, config, tracker = routes(
+        app, socketio, queue, events, chat, config, tracker, _lb = routes(
             app, config, prefix=args.prefix,
         )
 

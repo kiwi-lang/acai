@@ -269,7 +269,7 @@ class TestOrchestratorCommand:
         mock_fastapi_cls.return_value = mock_app
 
         mock_socketio = MagicMock()
-        mock_routes.return_value = (mock_app, mock_socketio, MagicMock(), MagicMock(), MagicMock(), mock_config, MagicMock())
+        mock_routes.return_value = (mock_app, mock_socketio, MagicMock(), MagicMock(), MagicMock(), mock_config, MagicMock(), MagicMock())
 
         @dataclass
         class FakeArgs:
@@ -307,7 +307,7 @@ class TestOrchestratorCommand:
         mock_fastapi_cls.return_value = mock_app
 
         mock_socketio = MagicMock()
-        mock_routes.return_value = (mock_app, mock_socketio, MagicMock(), MagicMock(), MagicMock(), mock_config, MagicMock())
+        mock_routes.return_value = (mock_app, mock_socketio, MagicMock(), MagicMock(), MagicMock(), mock_config, MagicMock(), MagicMock())
 
         @dataclass
         class FakeArgs:
@@ -338,7 +338,7 @@ class TestOrchestratorCommand:
         mock_fastapi_cls.return_value = mock_app
 
         mock_socketio = MagicMock()
-        mock_routes.return_value = (mock_app, mock_socketio, MagicMock(), MagicMock(), MagicMock(), mock_config, MagicMock())
+        mock_routes.return_value = (mock_app, mock_socketio, MagicMock(), MagicMock(), MagicMock(), mock_config, MagicMock(), MagicMock())
 
         @dataclass
         class FakeArgs:

@@ -542,11 +542,7 @@ def resolve_task(task, config: Any, chat: Any, projects: Any) -> dict:
             all_messages = json.loads(resolved["spec_content"])
         except (json.JSONDecodeError, TypeError):
             all_messages = []
-        _DISPLAY_ROLES = {"tool_call", "tool_result"}
-        resolved["messages"] = [
-            m for m in all_messages
-            if m.get("role") not in _DISPLAY_ROLES
-        ]
+        resolved["messages"] = fold_tool_history(all_messages)
 
     resolved["project_obj"] = None
     if resolved["project"] and projects is not None:
@@ -565,6 +561,183 @@ def resolve_task(task, config: Any, chat: Any, projects: Any) -> dict:
     resolved["prior_work"] = getattr(task, "prior_work", []) or []
 
     return resolved
+
+
+# ------------------------------------------------------------------
+# Tool history folding
+# ------------------------------------------------------------------
+
+_TOOL_ROLES = ("tool_call", "tool_result")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _call_signature(content: str, name: str) -> str:
+    try:
+        data = json.loads(content or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return f"{name}(...)"
+    tool = data.get("tool") or name or "tool"
+    args = data.get("args") or {}
+    parts = []
+    for key, value in args.items():
+        text = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else repr(value)
+        if len(text) > 120:
+            text = text[:117] + "..."
+        parts.append(f"{key}={text}")
+    return f"{tool}({', '.join(parts)})"
+
+
+def fold_tool_history(
+    messages: list[dict],
+    *,
+    full_turns: int | None = None,
+    max_result_chars: int | None = None,
+) -> list[dict]:
+    """Turn persisted ``tool_call``/``tool_result`` rows into prompt text.
+
+    Conversations store tool activity as display-only rows that are not
+    valid chat roles.  Dropping them makes the model forget everything it
+    learned from tools in earlier turns, so instead each turn's tool rows
+    are folded into a ``<tool_history>`` block prepended to the assistant
+    reply that followed them.  This keeps strict user/assistant
+    alternation (required by e.g. Gemma chat templates) and works with
+    templates that only render ``role``/``content``.
+
+    The last *full_turns* user turns keep truncated results
+    (*max_result_chars* each); older turns keep only call signatures.
+    Defaults: ``ACAI_HISTORY_TOOL_TURNS`` (3) and
+    ``ACAI_HISTORY_TOOL_RESULT_CHARS`` (1500).
+    """
+    if full_turns is None:
+        full_turns = _env_int("ACAI_HISTORY_TOOL_TURNS", 3)
+    if max_result_chars is None:
+        max_result_chars = _env_int("ACAI_HISTORY_TOOL_RESULT_CHARS", 1500)
+
+    # Index of the user message that starts each turn, to decide verbosity.
+    user_idx = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    full_from = user_idx[-full_turns] if full_turns > 0 and len(user_idx) >= full_turns else (
+        0 if full_turns > 0 else len(messages)
+    )
+
+    out: list[dict] = []
+    pending: list[str] = []
+
+    def flush_into(msg: dict) -> dict:
+        block = "<tool_history>\n" + "\n".join(pending) + "\n</tool_history>"
+        content = msg.get("content") or ""
+        return {**msg, "content": f"{block}\n\n{content}" if content else block}
+
+    for i, m in enumerate(messages):
+        role = m.get("role")
+        if role == "tool_call":
+            pending.append("- call " + _call_signature(m.get("content", ""), m.get("name", "")))
+            continue
+        if role == "tool_result":
+            if i >= full_from:
+                text = str(m.get("content") or "")
+                if len(text) > max_result_chars:
+                    text = text[:max_result_chars] + f"\n...[truncated {len(text) - max_result_chars} chars]"
+                pending.append("  result: " + text.replace("\n", "\n    "))
+            continue
+        if pending and role == "assistant":
+            out.append(flush_into(m))
+            pending = []
+            continue
+        if pending:
+            # Tools ran but no assistant reply followed (interrupted turn):
+            # attach to the previous assistant message or synthesise one.
+            if out and out[-1].get("role") == "assistant":
+                out[-1] = flush_into(out[-1])
+            else:
+                out.append(flush_into({"role": "assistant", "content": ""}))
+            pending = []
+        out.append(m)
+
+    if pending:
+        if out and out[-1].get("role") == "assistant":
+            out[-1] = flush_into(out[-1])
+        else:
+            out.append(flush_into({"role": "assistant", "content": ""}))
+    return out
+
+
+# ------------------------------------------------------------------
+# Project context files (AGENTS.md / CLAUDE.md / context_sources)
+# ------------------------------------------------------------------
+
+DEFAULT_CONTEXT_SOURCES = ("AGENTS.md", "CLAUDE.md")
+
+
+def _context_root(resolved: dict) -> str:
+    root = resolved.get("worktree") or ""
+    if not root:
+        project = resolved.get("project_obj")
+        root = getattr(project, "path", "") or ""
+    return root if root and os.path.isdir(root) else ""
+
+
+def load_context_sources(agent: AgentDef, resolved: dict) -> str:
+    """Read the agent's ``context_sources`` from the project root.
+
+    Entries are paths or glob patterns relative to the task worktree (or
+    the project path).  An empty list means the defaults (``AGENTS.md``,
+    ``CLAUDE.md``); ``["-"]`` disables loading.  The total size is capped
+    by ``ACAI_CONTEXT_SOURCES_CHARS`` (default 20000).
+    """
+    import glob
+
+    sources = list(agent.context_sources or DEFAULT_CONTEXT_SOURCES)
+    if sources == ["-"]:
+        return ""
+    root = _context_root(resolved)
+    if not root:
+        return ""
+
+    budget = _env_int("ACAI_CONTEXT_SOURCES_CHARS", 20000)
+    real_root = os.path.realpath(root)
+    seen: set[str] = set()
+    parts: list[str] = []
+    for pattern in sources:
+        for path in sorted(glob.glob(os.path.join(root, pattern))):
+            real = os.path.realpath(path)
+            # Stay inside the project root (no ../ or symlink escapes).
+            if real in seen or not os.path.isfile(real) or not (
+                real == real_root or real.startswith(real_root + os.sep)
+            ):
+                continue
+            seen.add(real)
+            try:
+                with open(real, encoding="utf-8", errors="replace") as f:
+                    text = f.read().strip()
+            except OSError:
+                continue
+            if not text:
+                continue
+            rel = os.path.relpath(real, real_root)
+            if len(text) > budget:
+                text = text[:budget] + f"\n...[truncated, see {rel}]"
+            parts.append(f"## {rel}\n\n{text}")
+            budget -= len(text)
+            if budget <= 0:
+                break
+        if budget <= 0:
+            break
+    if not parts:
+        return ""
+    return "# Project instructions\n\n" + "\n\n".join(parts)
+
+
+def _insert_after_system(messages: list[dict], msg: dict) -> list[dict]:
+    i = 0
+    while i < len(messages) and messages[i].get("role") == "system":
+        i += 1
+    return messages[:i] + [msg] + messages[i:]
 
 
 # ------------------------------------------------------------------
@@ -615,17 +788,27 @@ def hydrate_task(
         "datetime": datetime.now(timezone.utc).isoformat(),
         "node_registry": describe_registry(),
     }
+    project_context = load_context_sources(agent, resolved)
+    ctx["project_context"] = project_context
     if extra_context:
         ctx.update(extra_context)
 
     rendered = tpl.render(**ctx).strip()
 
     if agent.output_format == "text":
-        return [{"role": "system", "content": rendered}] + resolved.get("messages", [])
+        messages = [{"role": "system", "content": rendered}] + resolved.get("messages", [])
+    else:
+        try:
+            messages = json.loads(rendered)
+        except (json.JSONDecodeError, TypeError) as exc:
+            log.warning("Agent %s template did not produce valid JSON, "
+                         "falling back to text wrapping: %s", agent.name, exc)
+            messages = [{"role": "system", "content": rendered}] + resolved.get("messages", [])
 
-    try:
-        return json.loads(rendered)
-    except (json.JSONDecodeError, TypeError) as exc:
-        log.warning("Agent %s template did not produce valid JSON, "
-                     "falling back to text wrapping: %s", agent.name, exc)
-        return [{"role": "system", "content": rendered}] + resolved.get("messages", [])
+    # Templates may place ``project_context`` themselves; otherwise add it
+    # right after the leading system message(s).
+    if project_context and "project_context" not in template_src and isinstance(messages, list):
+        messages = _insert_after_system(
+            messages, {"role": "system", "content": project_context},
+        )
+    return messages

@@ -11,6 +11,7 @@ from acai.provider.base import (
     LLM,
     ContentToken,
     _error_or_raise,
+    post_with_retry,
     _parse_openai_sse,
     _strip_endpoint,
 )
@@ -119,9 +120,9 @@ class VLLMAdapter(LLM):
     def complete(self, messages, **kwargs):
         msgs = self._prepare_messages(messages, **kwargs)
         payload = self._payload(msgs, stream=False, **kwargs)
-        resp = requests.post(self._url(), json=payload,
+        resp = post_with_retry(self._url(), json=payload,
                              headers=self._headers(), timeout=self.timeout)
-        resp.raise_for_status()
+        _error_or_raise(resp)
         return resp.json()["choices"][0]["message"]["content"]
 
     def complete_raw(self, messages, tools=None, **kwargs):
@@ -129,15 +130,15 @@ class VLLMAdapter(LLM):
         if tools:
             kwargs["tools"] = tools
         payload = self._payload(msgs, stream=False, **kwargs)
-        resp = requests.post(self._url(), json=payload,
+        resp = post_with_retry(self._url(), json=payload,
                              headers=self._headers(), timeout=self.timeout)
-        resp.raise_for_status()
+        _error_or_raise(resp)
         return resp.json()["choices"][0]["message"]
 
     def stream(self, messages, **kwargs):
         msgs = self._prepare_messages(messages, **kwargs)
         payload = self._payload(msgs, stream=True, **kwargs)
-        resp = requests.post(self._url(), json=payload,
+        resp = post_with_retry(self._url(), json=payload,
                              headers=self._headers(), stream=True,
                              timeout=self.timeout)
         _error_or_raise(resp)

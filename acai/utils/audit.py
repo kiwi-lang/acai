@@ -46,6 +46,10 @@ class NullAuditTrail:
     def set_meta(self, **kwargs: Any) -> None: ...
     def record(self, event: str, *, phase: str = "", **data: Any) -> None: ...
     def save_payload(self, label: str, payload: Any) -> None: ...
+    def observe(self, event: dict) -> None: ...
+    def set_feedback(self, rating: int, comment: str = "") -> None: ...
+    def outcome(self) -> dict[str, Any]:
+        return {}
     def finalize(self) -> None: ...
 
     @contextmanager
@@ -91,6 +95,18 @@ class AuditTrail:
         self._t0: float = time.monotonic()
         self._wall_start: float = time.time()
         self._meta: dict[str, Any] = {}
+        self._tally: dict[str, Any] = {
+            "tool_calls": 0,
+            "tool_errors": 0,
+            "tools": {},
+            "errors": [],
+            "limit": None,
+            "done": False,
+            "compressed": 0,
+            "git": None,
+            "nodes": [],
+        }
+        self._feedback: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------
     # Metadata
@@ -106,6 +122,8 @@ class AuditTrail:
 
     def record(self, event: str, *, phase: str = "", **data: Any) -> None:
         """Append a single timestamped event."""
+        if event == "error" and len(self._tally["errors"]) < 20:
+            self._tally["errors"].append(str(data.get("error", ""))[:500])
         self.events.append({
             "ts": time.time(),
             "elapsed_ms": round((time.monotonic() - self._t0) * 1000, 2),
@@ -113,6 +131,85 @@ class AuditTrail:
             "phase": phase,
             **data,
         })
+
+    # ------------------------------------------------------------------
+    # Outcome tracking (feeds the self-improvement loop)
+    # ------------------------------------------------------------------
+
+    def observe(self, event: dict) -> None:
+        """Tally a streamed graph event (``{"event_type", "data"}``).
+
+        Called by the server for every event a graph yields, so the
+        outcome summary reflects what the client actually saw.
+        """
+        if not isinstance(event, dict):
+            return
+        etype = str(event.get("event_type", ""))
+        data = event.get("data") or {}
+        if not isinstance(data, dict):
+            data = {}
+        t = self._tally
+        if etype == "tool_end" or etype.endswith("_tool_end"):
+            t["tool_calls"] += 1
+            name = str(data.get("tool_name", "") or "?")
+            stats = t["tools"].setdefault(name, {"calls": 0, "errors": 0})
+            stats["calls"] += 1
+            preview = str(data.get("result_preview", "") or "")
+            if preview.startswith("[Tool error]"):
+                t["tool_errors"] += 1
+                stats["errors"] += 1
+                if data.get("node_id"):
+                    for node in reversed(t["nodes"]):
+                        if node["node_id"] == data["node_id"]:
+                            node["tool_errors"] = node.get("tool_errors", 0) + 1
+                            break
+        elif etype == "node_start":
+            if len(t["nodes"]) < 200:
+                t["nodes"].append({"node_id": data.get("node_id", ""), "type": data.get("type", "")})
+        elif etype == "tool_limit" or etype.endswith("_tool_limit"):
+            t["limit"] = data.get("max_iterations")
+        elif etype == "error":
+            msg = str(data.get("message", "") or "")[:500]
+            if len(t["errors"]) < 20:
+                t["errors"].append(msg)
+        elif etype == "done":
+            t["done"] = True
+        elif etype == "context_compressed":
+            t["compressed"] += 1
+        elif etype in ("git_finalize", "git"):
+            t["git"] = data
+
+    def set_feedback(self, rating: int, comment: str = "") -> None:
+        """Attach user feedback (+1 / -1) to this run."""
+        self._feedback = {"rating": int(rating), "comment": comment, "ts": time.time()}
+
+    def outcome(self) -> dict[str, Any]:
+        """Summarise the run: ``status`` is ok / limit / error / incomplete."""
+        t = self._tally
+        if t["limit"] is not None:
+            status = "limit"
+        elif t["errors"]:
+            status = "error"
+        elif t["done"]:
+            status = "ok"
+        else:
+            status = "incomplete"
+        out = {
+            "request_id": self.request_id,
+            "status": status,
+            "tool_calls": t["tool_calls"],
+            "tool_errors": t["tool_errors"],
+            "tools": t["tools"],
+            "errors": t["errors"],
+            "max_iterations_hit": t["limit"],
+            "compressed": t["compressed"],
+            "git": t["git"],
+            "nodes": t["nodes"],
+            "meta": self._meta,
+        }
+        if self._feedback is not None:
+            out["feedback"] = self._feedback
+        return out
 
     # ------------------------------------------------------------------
     # Context managers for tracking spans
@@ -203,11 +300,16 @@ class AuditTrail:
             "events": self.events,
         }
 
+        outcome = self.outcome()
+        outcome["total_duration_ms"] = total_ms
+        summary["outcome"] = outcome
+
         req_dir = self._ensure_dir()
         log_path = os.path.join(req_dir, "audit.json")
         try:
             with open(log_path, "w") as fh:
                 json.dump(summary, fh, indent=2, ensure_ascii=False, default=str)
+            write_outcome(req_dir, outcome)
         except Exception:
             log.warning("audit: failed to write %s", log_path, exc_info=True)
             return
@@ -252,3 +354,44 @@ class AuditTrail:
             os.replace(tmp, latest)
         except OSError:
             log.debug("audit: could not update latest symlink", exc_info=True)
+
+
+# ----------------------------------------------------------------------
+# Outcome files
+# ----------------------------------------------------------------------
+
+def write_outcome(req_dir: str, outcome: dict[str, Any]) -> None:
+    """Write ``outcome.json``, keeping feedback already on disk."""
+    path = os.path.join(req_dir, "outcome.json")
+    existing = read_outcome(req_dir)
+    if existing and "feedback" in existing and "feedback" not in outcome:
+        outcome = {**outcome, "feedback": existing["feedback"]}
+    tmp = path + f".{os.getpid()}"
+    with open(tmp, "w") as fh:
+        json.dump(outcome, fh, indent=2, ensure_ascii=False, default=str)
+    os.replace(tmp, path)
+
+
+def read_outcome(req_dir: str) -> dict[str, Any] | None:
+    path = os.path.join(req_dir, "outcome.json")
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def record_feedback(audit_dir: str, request_id: str, rating: int, comment: str = "") -> dict[str, Any]:
+    """Attach user feedback to a finished run's ``outcome.json``.
+
+    Raises ``FileNotFoundError`` when the run does not exist.
+    """
+    if not request_id or os.sep in request_id or request_id in (".", "..", "latest"):
+        raise FileNotFoundError(request_id)
+    req_dir = os.path.join(audit_dir, request_id)
+    if not os.path.isdir(req_dir):
+        raise FileNotFoundError(request_id)
+    outcome = read_outcome(req_dir) or {"request_id": request_id}
+    outcome["feedback"] = {"rating": int(rating), "comment": comment, "ts": time.time()}
+    write_outcome(req_dir, outcome)
+    return outcome

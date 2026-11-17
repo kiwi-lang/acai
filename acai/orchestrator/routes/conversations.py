@@ -151,6 +151,21 @@ def create_conversations_router(
         provider_name = data.get("provider", "auto")
         agent_name = data.get("agent", "") or _default_agent_for_project(project)
         graph_kind = data.get("graph", "converse")
+        if graph_kind == "converse":
+            # The default turn runs as the built-in ``converse`` blueprint
+            # (viewable/editable in the workflow editor).  Set
+            # ACAI_GRAPH_CONVERSE=converse to use the Python graph; it is
+            # also the fallback when the blueprint is missing.
+            alias = os.environ.get("ACAI_GRAPH_CONVERSE", "workflow:converse") or "converse"
+            if alias.startswith("workflow:"):
+                alias_id = alias[len("workflow:"):]
+                if any(
+                    os.path.isfile(os.path.join(base, alias_id, "definition.json"))
+                    for base in (workflows_dir, _builtin_wf_dir) if base
+                ):
+                    graph_kind = alias
+            else:
+                graph_kind = alias
 
         workflow_spec = None
         workflow_dir = None
@@ -301,6 +316,7 @@ def create_conversations_router(
                         input_queue=deps.input_queue,
                     )
                     async for event in graph.run(work):
+                        audit.observe(event)
                         yield _sse(
                             event.get("event_type", "message"),
                             event.get("data", {}),

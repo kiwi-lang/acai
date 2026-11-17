@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import time
 from dataclasses import dataclass
 from typing import Generator
 
@@ -105,6 +107,66 @@ def _error_or_raise(resp: requests.Response) -> None:
     else:
         msg = str(body)
     raise LLMRequestError(f"Failed: {resp.status_code} — {msg}")
+
+
+_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def post_with_retry(
+    url: str,
+    *,
+    attempts: int | None = None,
+    backoff: float | None = None,
+    **kwargs,
+) -> requests.Response:
+    """``requests.post`` with retry on transient failures.
+
+    Retries connection errors, timeouts and HTTP 429/502/503/504 with
+    exponential backoff (honouring ``Retry-After`` when present).  Only the
+    request itself is retried: once a response is returned (including a
+    streaming one) the caller owns it.  Non-transient errors are returned
+    as-is so :func:`_error_or_raise` can surface the provider's body.
+
+    Defaults come from ``ACAI_LLM_RETRY_ATTEMPTS`` (3) and
+    ``ACAI_LLM_RETRY_BACKOFF`` (1.0 s).
+    """
+    if attempts is None:
+        attempts = int(os.environ.get("ACAI_LLM_RETRY_ATTEMPTS", "3"))
+    if backoff is None:
+        backoff = float(os.environ.get("ACAI_LLM_RETRY_BACKOFF", "1.0"))
+    attempts = max(1, attempts)
+
+    for attempt in range(attempts):
+        last = attempt == attempts - 1
+        try:
+            resp = requests.post(url, **kwargs)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if last:
+                raise LLMRequestError(f"Failed: {type(exc).__name__} — {exc}") from exc
+            delay = backoff * (2 ** attempt)
+            log.warning("LLM request error (%s), retry %d/%d in %.1fs",
+                        type(exc).__name__, attempt + 1, attempts - 1, delay)
+            time.sleep(delay)
+            continue
+
+        if resp.status_code in _RETRY_STATUSES and not last:
+            delay = backoff * (2 ** attempt)
+            headers = getattr(resp, "headers", None) or {}
+            try:
+                retry_after = float(headers.get("Retry-After", ""))
+                delay = max(delay, min(retry_after, 60.0))
+            except (TypeError, ValueError, AttributeError):
+                pass
+            log.warning("LLM request status %s, retry %d/%d in %.1fs",
+                        resp.status_code, attempt + 1, attempts - 1, delay)
+            try:
+                resp.close()
+            except Exception:
+                pass
+            time.sleep(delay)
+            continue
+        return resp
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _parse_openai_sse(

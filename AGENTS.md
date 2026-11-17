@@ -1,0 +1,132 @@
+# AGENTS.md: notes for agents working on ACAI
+
+ACAI ("Açaí", package `acai-swarm`) is an agent harness with sandboxing. It runs on a DGX Spark homelab: a FastAPI
+orchestrator plus HTTP workers, an OpenAI-compatible LLM backend, and tools that run either in-process or in a Podman
+sandbox. The goal is for it to become the single place for homelab inference: agents, image generation, LoRA, TTS and
+embeddings.
+
+## Layout (paths relative to `acai/`)
+
+| Area | Where | Notes |
+|---|---|---|
+| CLI | `cli/` (argklass, auto-discovered) | `acai uber` = orchestrator + in-process worker (the production entry). Also `orchestrator`, `worker`, `serve`, `mcp`, `knowledge`, `audit` |
+| Server / REST | `orchestrator/server.py` `routes()`, `orchestrator/routes/*` | `POST /agent/converse` → `lb.acquire()` → `tasks.registry.get_graph(kind).run(work)` → SSE |
+| Agent loop | `tasks/graph.py` `TaskGraph` | `prepare()` → `dispatch()` → `_run_with_tools()` (capped by `_MAX_TOOL_ROUNDS=20`), checkpoint/resume, subagent tools, `_try_compress_conversation()` |
+| Graphs | `tasks/{converse,think,converse_scribe,uber}.py`, `tasks/dynamic.py` + `tasks/nodes.py` (JSON workflows) | registry in `tasks/registry.py` |
+| Agents (data) | `agents/<name>/{definition.json,system.j2}` | `AgentDef` in `orchestrator/agent_store.py`. Copy-on-write overrides go in `workspace/agents/`. Workflow-local agents live in `workflows/<wf>/agents/` |
+| Prompt build | `orchestrator/agent_store.py` `resolve_task()` / `hydrate_task()` / `compress_messages()` | see `docs/agent-resolution.md` |
+| Tools | `tools/*.py`, discovered by `orchestrator/tools.py` | each public function becomes a tool named `<module>_<fn>`, with a schema built from type hints and the docstring. `@tool(permissions, resources, sandbox, scope)` |
+| Skills (data) | `workspace/skills/<ns>/<name>/{tool.json,run.py,README.md}` | `orchestrator/skill_store.py`. Agents can edit them via `tools/skills.py` |
+| Providers | `provider/{config,registry,base,server}.py` | `vllm` / `llamacpp` / unknown → `VLLMAdapter` (OpenAI-compatible); also `openai`, `anthropic`. Tool calling is native only. The tool-call parser is guessed from the model name (`_MODEL_PARSER_MAP`) |
+| Sandbox | `worker/sandbox/{base,container}.py`, `worker/sandbox_proxy.py`, `Containerfile` | rootless Podman `acai-sandbox` image, entrypoint `acai mcp`. bubblewrap/nsjail are stubs |
+| Knowledge / memory | `knowledge/{store,db,vectors}.py`, `tools/knowledge.py` | Markdown files + SQLite tags/PMEST + FTS5 (`knowledge_fts`, BM25) + `VectorStore` (numpy cosine, `.knowledge_vectors.db`, OpenAI `/v1/embeddings`). `converse.py` does hybrid FTS+vector retrieval (RRF) |
+| Audit | `utils/audit.py` `AuditTrail` | `{audit_dir}/{request_id}/audit.json` + `payload-*.json`. This is the trace source for self-improvement |
+| Queue | `queue/work.py` | SQLAlchemy, `workspace/work.db` |
+| UI | `ui/` | React + Vite + Chakra v3 + React Flow |
+| Legacy (broken) | `server/`, `models/`, `retired/` | old Flask model server: wrong imports, many empty files. Don't build on it |
+
+## Runtime
+
+- systemd `acai.service`: `/opt/acai/.venv/bin/acai uber --host 0.0.0.0 --port 5050 --extern_llm 1` with
+  `ACAI_WORKSPACE=/opt/acai/workspace`.
+- Workspace contents: `acai.yaml` (absent, so the default provider is used: vLLM `Qwen/Qwen3-Coder-Next-FP8` at
+  127.0.0.1:9123), `conversations/`, `projects/<p>/`, `knowledge/`, `agents/`, `skills/`, `logs/llm_server_*.log`,
+  `work.db`, `.audit/`.
+- Config precedence: env `ACAI_<SECTION>_<KEY>` > YAML > default (`orchestrator/config.py::option`).
+- `orchestrator/env.py` points the HF and flashinfer caches at `/opt/milabench/...` when that directory exists, so it
+  shares the model cache with milabench.
+
+## Tests
+
+- The production venv `/opt/acai/.venv` has **no pytest**. Don't install dev tools into it. Instead, install them
+  into a separate directory and put that on `PYTHONPATH`:
+  `uv pip install --python /opt/acai/.venv/bin/python --target <dir> pytest pytest-timeout pytest-asyncio pytest-xdist`,
+  then `PYTHONPATH=<dir> /opt/acai/.venv/bin/python -m pytest tests/<area>`.
+- `tox.ini` addopts use `-n auto --dist loadfile` (xdist required) and `xfail_strict`.
+- Graph tests use the mock worker in `tests/tasks/conftest.py`. They need no GPU or model, so new agent-loop code
+  should be tested this way.
+- **Line endings: LF only.** `.gitattributes` (`* text=auto eol=lf`), `.editorconfig`, a pre-commit `mixed-line-ending --fix=lf`
+  hook and local `core.autocrlf=input` / `core.eol=lf` enforce it. Never write CRLF.
+- Integration tests live in `tests/integrations/` and need a live model and/or Podman.
+
+## Homelab rules (shared machine: read before running anything)
+
+- **The GPU belongs to the milabench homelab queue**, run by a separate Claude session (see `/opt/milabench/runs/QUEUE.md`).
+  Never start a model server, download or GPU job on the Spark from ACAI work while that queue is running. Develop
+  against mocks, recorded traces and CPU-only embeddings.
+- **The milabench config is read-only from ACAI.** `/opt/work/benchdevenv/milabench/config/homelab/*.yaml` is edited
+  live by the runner session. ACAI only *reads* it (model catalog).
+- Spark GB10 unified memory: cap GPU memory fraction at **0.65**. At 0.75 the driver hit `NV_ERR_NO_MEMORY` and froze
+  the machine. memguard kills jobs below 6 GiB free. Use `MAX_JOBS=4` for FlashInfer JIT.
+- The 2 TB USB SSD crashed the machine on 2026-11-16. Put nothing ACAI or queue related on it.
+- Deleting anything under `/opt/milabench/data/hub` (shared model cache) needs the user's explicit OK.
+
+## Milabench as a model catalog
+
+- Configs: `/opt/work/benchdevenv/milabench/config/homelab/` (`_base.yaml` bases, plus text, toolcall, coding-agent,
+  thinking, embeddings, image, image-edit, tts, finetune, finetune-diffusion, vision, ocr, …). An entry has
+  `inherits`, `definition` (bench dir), `server.backend` (vllm / vllm-omni / sglang / trtllm / raw command),
+  `server.argv` (the model as a bare key, plus engine flags) and `client.argv.--model`.
+- Server launch code: `milabench/commands/serving.py` (`InferenceServer`, `VLLMServer`, `OmniServer`, …,
+  `cap_memory_fraction`, `kv_cache_budget`). The machine-wide environment is in `scripts/homelab/run.sh`.
+- Results: `/opt/milabench/runs/homelab.2026-11-11_00-11-41/report/{report.md,report.json,report.csv}`. Quarantine
+  list: `/opt/milabench/homelab-quarantine.json`.
+
+### Current best models (2026-11-17, from report.md; quick-tier scores are small samples)
+
+- Agent/coding: **Gemma4-26B-A4B NVFP4+MTP** (LiveCodeBench 69.1, 779 tok/s at 32 users) or **Gemma4-31B NVFP4+MTP**
+  (LiveCodeBench 70.3, IFEval 92.7).
+- Fast single user: **Qwen3.6-35B-A3B NVFP4+MTP** (113 tok/s, TTFT 183 ms).
+- Reasoning (thinking on): **Qwen3.8-27B NVFP4+DFlash2** (quick average 83).
+- Image: FLUX schnell fp8 (vLLM-Omni 0.20 img/s), Z-Image-Turbo.
+- Not yet benchmarked: tool calling (BFCL), SWE-bench, Terminal-Bench, embeddings, TTS, LoRA. Re-pick once those run.
+
+## Known issues / roadmap
+
+The plan is: foundations → **blueprint parity** → hybrid memory → self-improvement loop → inference hub.
+Full plan: `~/.claude/plans/alright-so-opt-acai-source-acai-unified-jellyfish.md`.
+
+**Design rule: harness logic lives in node graphs (blueprints).** It should be possible to display and tweak it in the
+React Flow editor. New behaviour (memory retrieval, compaction, git finalize, the self-improvement loop) ships as
+node types in `tasks/nodes.py` plus workflow JSON in `acai/workflows/`, not as new hard-coded Python graphs. The Python
+graphs (`converse`, `think`, `converse_scribe`, `uber`) are legacy and are to be replaced by built-in blueprints with
+event-sequence parity tests.
+
+1. **Foundations** (done 2026-11-17)
+   - Tool-loop caps everywhere, with a `tool_limit` event.
+   - `fold_tool_history` keeps earlier tool results as `<tool_history>` text.
+   - `context_sources` / AGENTS.md loading (`load_context_sources`).
+   - `post_with_retry`.
+   - `outcome.json` per run plus `POST /audit/{id}/feedback`, and run meta (provider/model/prompt_hash).
+   - Still open: a UI feedback button.
+   - Other open issues:
+     - The README mentions `scheduler/` and `agent-server`, which don't exist.
+     - `tests/utils/test_utils.py::test_load_state_dict` was already failing.
+     - `tests/unit/test_sandbox_e2e.py` is flaky under xdist but passes when run serially.
+2. **Blueprint parity** (mostly done 2026-11-17)
+   - `TaskGraph.tool_loop()` in `tasks/graph.py` is the **only** tool-loop implementation. `_run_with_tools` and the
+     `tool_followup_loop` / `background_agent` / `agent_loop` nodes all call it. Options: `persist`, `initial_acc`
+     (`CompletedAcc`), `event_prefix`, `token_event_type`, `silent_followups`, `follow_up`.
+   - New nodes: `agent_loop` (Agent + Tools), `compress_context`, `retrieve_memory`.
+   - `DynamicGraph` now supports checkpoint resume, `_final_text` (persist the exact answer) and `_abort` outputs.
+   - Built-in blueprint `acai/workflows/converse/`. `tests/tasks/test_blueprint_parity.py` checks it emits the same
+     events and persists the same messages as `ConverseGraph`.
+   - `graph: "converse"` now runs `workflow:converse`. `ACAI_GRAPH_CONVERSE=converse` switches back to the Python
+     graph, which is also the automatic fallback if the blueprint is missing.
+   - Workflow overrides: `workspace/workflows/<id>/` shadows the built-in with the same id.
+   - Outcomes record the node path and which node each tool error came from.
+   - To do: `think` / `converse_scribe` / `uber` blueprints with parity tests; a `write_memory` node; the UI 👍/👎
+     button; retiring the Python graphs.
+3. **Memory**
+   - Put the index behind one `MemoryIndex` interface with two backends, SQLite (FTS5 + vectors) and LanceDB.
+     Pick the default with a retrieval eval (recall@5 / MRR / latency).
+   - Dedupe before writes.
+   - Ingest lessons and conversation summaries.
+4. **Self-improvement** (itself a blueprint)
+   - Turn traces plus `outcome.json` into scores.
+   - A reflector writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
+   - Gate each proposal on an offline eval set before promoting it.
+5. **Inference hub**
+   - A read-only milabench catalog with "activate as provider" that keeps the same launch argv and the 0.65 cap.
+   - Service kinds: embedding, image, TTS, LoRA jobs.
+   - A single-GPU service manager with a GPU-busy guard.

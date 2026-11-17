@@ -136,6 +136,17 @@ class DynamicGraph(TaskGraph):
             yield self._error_event("Workflow has no start node")
             return
 
+        # Resume an interrupted tool loop (same behaviour as ConverseGraph).
+        if self.conversation and self._has_checkpoint():
+            async for event in self._resume_from_checkpoint():
+                yield event
+                if event.get("event_type") == "error":
+                    return
+            self._save_response(self._last_acc)
+            git = await self._finalize_git(work)
+            yield self._done_event(git)
+            return
+
         yield {
             "event_type": "workflow_start",
             "data": {"workflow_id": spec.id, "name": spec.name,
@@ -145,6 +156,9 @@ class DynamicGraph(TaskGraph):
         outputs: dict[str, dict[str, Any]] = {}
         final_text = ""
         final_reasoning = ""
+        # Nodes that own persistence (e.g. ``agent_loop``) report the exact
+        # final answer, so pre-tool text streamed earlier isn't saved twice.
+        final_override: tuple[str, str] | None = None
         current_id: str | None = start["id"]
         max_steps = len(spec.nodes) * 4 + 20
         foreach_stack: list[_ForEachFrame] = []
@@ -339,6 +353,15 @@ class DynamicGraph(TaskGraph):
 
             outputs[current_id] = node_out
 
+            if "_final_text" in node_out:
+                final_override = (
+                    str(node_out.get("_final_text") or ""),
+                    str(node_out.get("_final_reasoning") or ""),
+                )
+            if node_out.get("_abort"):
+                # The node already reported the error; stop without ``done``.
+                return
+
             # -- build preview for node_end event ------------------------
             preview = ""
             for v in node_out.values():
@@ -384,7 +407,13 @@ class DynamicGraph(TaskGraph):
             )
 
         # -- persist final response to conversation ----------------------
-        if final_text and self.conversation:
+        if final_override is not None:
+            from acai.tasks.graph import CompletedAcc
+            self._save_response(CompletedAcc(
+                text=final_override[0], reasoning=final_override[1],
+            ))
+            final_text = final_override[0]
+        elif final_text and self.conversation:
             msg: dict = {"role": "assistant", "content": final_text}
             if final_reasoning:
                 msg["reasoning"] = final_reasoning

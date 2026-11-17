@@ -10,6 +10,7 @@ import requests
 from acai.provider.base import (
     LLM,
     _error_or_raise,
+    post_with_retry,
     _parse_openai_sse,
     _strip_endpoint,
 )
@@ -66,7 +67,7 @@ class OpenAIAdapter(LLM):
 
     def complete(self, messages, **kwargs):
         payload = self._payload(messages, stream=False, **kwargs)
-        resp = requests.post(self._url(), json=payload,
+        resp = post_with_retry(self._url(), json=payload,
                              headers=self._headers(), timeout=self.timeout)
         _error_or_raise(resp)
         return resp.json()["choices"][0]["message"]["content"]
@@ -75,14 +76,14 @@ class OpenAIAdapter(LLM):
         if tools:
             kwargs["tools"] = tools
         payload = self._payload(messages, stream=False, **kwargs)
-        resp = requests.post(self._url(), json=payload,
+        resp = post_with_retry(self._url(), json=payload,
                              headers=self._headers(), timeout=self.timeout)
         _error_or_raise(resp)
         return resp.json()["choices"][0]["message"]
 
     def stream(self, messages, **kwargs):
         payload = self._payload(messages, stream=True, **kwargs)
-        resp = requests.post(self._url(), json=payload,
+        resp = post_with_retry(self._url(), json=payload,
                              headers=self._headers(), stream=True,
                              timeout=self.timeout)
         _error_or_raise(resp)

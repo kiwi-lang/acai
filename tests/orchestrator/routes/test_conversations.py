@@ -1013,3 +1013,57 @@ class TestContextStatsEdgeCases:
         assert resp.status_code == 200
         assert resp.json()["estimated_tokens"] == 0
         assert resp.json()["message_count"] == 0
+
+
+class TestConverseBlueprintDefault:
+    """``graph: converse`` runs the built-in converse blueprint when present."""
+
+    def _post(self, mock_deps, mock_audit, tmp_path, with_blueprint, env=None, monkeypatch=None):
+        if with_blueprint:
+            d = tmp_path / "builtin" / "converse"
+            d.mkdir(parents=True)
+            (d / "definition.json").write_text(json.dumps({"id": "converse", "name": "Converse"}))
+        mock_deps.workflows_dir = str(tmp_path / "workflows")
+        mock_deps.builtin_wf_dir = str(tmp_path / "builtin")
+        if env is not None:
+            monkeypatch.setenv("ACAI_GRAPH_CONVERSE", env)
+
+        seen = {}
+
+        async def capture_run(work):
+            yield {"event_type": "message", "data": {}}
+
+        def fake_get_graph(kind, worker, work, **deps):
+            seen["kind"] = kind
+            seen["work"] = work
+            g = MagicMock()
+            g.run = capture_run
+            return g
+
+        mock_worker = MagicMock(url="http://w:8000")
+        mock_acm = AsyncMock()
+        mock_acm.__aenter__.return_value = mock_worker
+        mock_acm.__aexit__.return_value = False
+        mock_deps.load_balancer.acquire.return_value = mock_acm
+        mock_deps.chat.create.return_value = MagicMock(id="c1")
+        with patch("acai.orchestrator.routes.conversations.get_graph", side_effect=fake_get_graph):
+            cl = _streaming_client(mock_deps, mock_audit)
+            resp = cl.post("/converse", json={"message": "hello", "graph": "converse"})
+        assert resp.status_code == 200
+        return seen
+
+    def test_uses_blueprint_when_present(self, mock_deps, mock_audit, tmp_path, monkeypatch):
+        monkeypatch.delenv("ACAI_GRAPH_CONVERSE", raising=False)
+        seen = self._post(mock_deps, mock_audit, tmp_path, with_blueprint=True)
+        assert seen["kind"] == "workflow"
+        assert seen["work"]["workflow_spec"]["id"] == "converse"
+
+    def test_falls_back_without_blueprint(self, mock_deps, mock_audit, tmp_path, monkeypatch):
+        monkeypatch.delenv("ACAI_GRAPH_CONVERSE", raising=False)
+        seen = self._post(mock_deps, mock_audit, tmp_path, with_blueprint=False)
+        assert seen["kind"] == "converse"
+
+    def test_env_forces_python_graph(self, mock_deps, mock_audit, tmp_path, monkeypatch):
+        seen = self._post(mock_deps, mock_audit, tmp_path, with_blueprint=True,
+                          env="converse", monkeypatch=monkeypatch)
+        assert seen["kind"] == "converse"

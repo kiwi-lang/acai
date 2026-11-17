@@ -152,6 +152,33 @@ def enforce_context_limit(
 # Acc — pass-through stream accumulator
 # ------------------------------------------------------------------
 
+
+@dataclass
+class CompletedAcc:
+    """An already-finished response (e.g. from an upstream accumulate node).
+
+    Quacks like a consumed :class:`Acc` for :meth:`TaskGraph.tool_loop`.
+    """
+
+    text: str = ""
+    tool_calls: list = field(default_factory=list)
+    reasoning: str = ""
+
+@dataclass
+class ToolLoopResult:
+    """Outcome of :meth:`TaskGraph.tool_loop` (filled in place)."""
+
+    acc: "Acc | None" = None
+    messages: list = field(default_factory=list)   # full message list after the loop
+    added: list = field(default_factory=list)      # assistant tool_calls + tool messages appended
+    rounds: int = 0
+    limit_hit: bool = False
+    error: bool = False
+
+    @property
+    def text(self) -> str:
+        return self.acc.text if self.acc is not None else ""
+
 class Acc:
     """Accumulate a stream of token/reasoning events so we can use the results.
 
@@ -438,6 +465,9 @@ class TaskGraph:
             self._agent_uses_sandbox = bool(
                 agent_def and agent_def.uses_sandbox
             )
+            self._agent_max_iterations = (
+                getattr(agent_def, "max_iterations", 0) or _MAX_TOOL_ROUNDS
+            )
 
             self._agent_scope = (agent_def.scope if agent_def else "global") or "global"
             self._scope_context = self._build_scope_context(work, kwargs)
@@ -549,7 +579,51 @@ class TaskGraph:
             if task_proxy.enable_thinking is not None:
                 payload["enable_thinking"] = task_proxy.enable_thinking
 
+            self._record_run_meta(agent_name, agent_def, messages, provider_info, work)
+
         return payload
+
+    def _record_run_meta(self, agent_name, agent_def, messages, provider_info, work) -> None:
+        """Attach provider/model/prompt-version metadata to the audit trail.
+
+        Lets the self-improvement loop group traces by (model, agent,
+        prompt version).  Never raises.
+        """
+        try:
+            import hashlib
+
+            prov = self.config.active_provider()
+            prov_name = getattr(prov, "name", "")
+            model = ""
+            if isinstance(provider_info, dict):
+                prov_name = provider_info.get("name") or prov_name
+                model = provider_info.get("model") or ""
+            if not model:
+                models = getattr(prov, "models", None) or []
+                if models:
+                    model = getattr(models[0], "slug", "") or getattr(models[0], "name", "")
+            # Version = agent definition + template source (not the rendered
+            # prompt, which varies with retrieved context).
+            try:
+                from dataclasses import asdict
+                tpl = self.agent_store.read_template(agent_def.name) if agent_def else ""
+                system_text = json.dumps(asdict(agent_def), sort_keys=True, default=str) + (tpl or "")
+            except Exception:
+                system_text = "\n".join(
+                    str(m.get("content", "")) for m in messages
+                    if isinstance(m, dict) and m.get("role") == "system"
+                )
+            self.audit.set_meta(
+                agent=agent_name,
+                provider=prov_name,
+                model=model,
+                project=work.get("project", ""),
+                graph=type(self).__name__,
+                prompt_hash=hashlib.sha1(system_text.encode()).hexdigest()[:12],
+                max_iterations=getattr(self, "_agent_max_iterations", None),
+            )
+        except Exception:
+            log.debug("could not record run metadata", exc_info=True)
 
     # ------------------------------------------------------------------
     # dispatch — stream a payload through the worker
@@ -1308,47 +1382,126 @@ class TaskGraph:
 
         return acc.text or ""
 
-    async def _run_with_tools(self, payload: dict, *, max_iterations: int = _MAX_TOOL_ROUNDS) -> AsyncIterator[dict]:
+    async def _run_with_tools(self, payload: dict, *, max_iterations: int | None = None) -> AsyncIterator[dict]:
         """Dispatch a payload and handle the tool-call follow-up loop.
 
         Yields SSE event dicts.  After iteration the final ``Acc`` is
         available as ``self._last_acc`` for callers that need the text.
         Does NOT yield ``done`` — the caller decides when the graph ends.
+
+        Thin wrapper over :meth:`tool_loop` (the single tool-loop
+        implementation shared with the blueprint nodes).
         """
-        _tool_round = 0
-        acc = Acc(self.dispatch(payload))
-        async for event in acc:
+        result = ToolLoopResult()
+        async for event in self.tool_loop(payload, result=result, max_iterations=max_iterations):
             yield event
-            if event.get("event_type") == "error":
-                self._last_acc = acc
-                return
+        self._last_acc = result.acc
+
+    async def tool_loop(  # noqa: C901
+        self,
+        payload: dict,
+        *,
+        result: "ToolLoopResult",
+        max_iterations: int | None = None,
+        initial_acc: "Acc | None" = None,
+        persist: bool = True,
+        follow_up: bool = True,
+        event_prefix: str = "",
+        token_event_type: str = "",
+        silent_followups: bool = False,
+    ) -> AsyncIterator[dict]:
+        """The tool-call loop: dispatch → run tools → re-dispatch, until done.
+
+        Used by the Python graphs (via :meth:`_run_with_tools`) and by the
+        ``tool_followup_loop`` / ``background_agent`` blueprint nodes, so
+        every path gets the same limits, checkpoints, sub-agent and
+        interaction handling, context budgeting and audit spans.
+
+        Parameters
+        ----------
+        result:
+            Filled in place: final ``acc``, full ``messages``, the ``added``
+            assistant/tool messages, ``rounds`` and ``limit_hit``.
+        max_iterations:
+            Tool-round cap; defaults to the agent's ``max_iterations``.
+        initial_acc:
+            An already-consumed first response (nodes receive one from an
+            upstream accumulate node).  When ``None`` the payload is
+            dispatched first.
+        persist:
+            Write tool rows / checkpoints to the conversation and push
+            events to the stream tracker.
+        follow_up:
+            When ``False`` the first round of tools runs and the loop stops
+            without re-calling the LLM.
+        event_prefix:
+            Prefix for ``tool_start`` / ``tool_end`` / ``tool_limit``
+            (``"planner"`` → ``planner_tool_start``).
+        token_event_type:
+            Rename follow-up ``token`` / ``reasoning`` events.
+        silent_followups:
+            Drop follow-up stream events (errors are still yielded).
+        """
+        if max_iterations is None:
+            max_iterations = getattr(self, "_agent_max_iterations", _MAX_TOOL_ROUNDS)
+        conversation = self.conversation if persist else ""
+
+        def _name(base: str) -> str:
+            return f"{event_prefix}_{base}" if event_prefix else base
+
+        def _push(ev: dict) -> None:
+            if persist and self.tracker and self.stream_id:
+                self.tracker.push(self.stream_id, ev)
+
+        _tool_round = 0
+        if initial_acc is not None:
+            acc = initial_acc
+        else:
+            acc = Acc(self.dispatch(payload))
+            async for event in acc:
+                yield event
+                if event.get("event_type") == "error":
+                    result.acc = acc
+                    result.messages = list(payload.get("messages", []))
+                    result.error = True
+                    return
+        result.acc = acc
+        result.messages = list(payload.get("messages", []))
 
         while acc.tool_calls:
             if _tool_round >= max_iterations:
                 log.warning("tool loop hit max_iterations=%d, stopping", max_iterations)
-                yield self._error_event(
-                    f"Tool loop exceeded maximum iterations ({max_iterations})"
-                )
+                result.limit_hit = True
+                yield {"event_type": _name("tool_limit"), "data": {
+                    "max_iterations": max_iterations,
+                    "conversation": self.conversation,
+                }}
+                if persist:
+                    yield self._error_event(
+                        f"Tool loop exceeded maximum iterations ({max_iterations})"
+                    )
                 break
 
             followup = list(payload["messages"])
-            followup.append({
+            assistant_msg = {
                 "role": "assistant",
                 "content": acc.text or None,
                 "tool_calls": acc.tool_calls,
-            })
+            }
+            followup.append(assistant_msg)
+            result.added.append(assistant_msg)
 
             # Persist intermediate assistant text so it's not lost
-            if acc.text and self.conversation:
-                self.chat.append(self.conversation, {
+            if acc.text and conversation:
+                self.chat.append(conversation, {
                     "role": "assistant",
                     "content": acc.text,
                 })
 
             # Save checkpoint at start of tool round (before executing tools)
             # so we can resume even if a tool crashes in round 0.
-            if self.conversation and self.chat:
-                self.chat.save_checkpoint(self.conversation, {
+            if conversation and self.chat:
+                self.chat.save_checkpoint(conversation, {
                     "tool_round": _tool_round,
                     "payload": {**payload, "messages": followup},
                 })
@@ -1362,15 +1515,14 @@ class TaskGraph:
                     tool_args = {}
 
                 start_ev = {
-                    "event_type": "tool_start",
+                    "event_type": _name("tool_start"),
                     "data": {
                         "conversation": self.conversation,
                         "tool_name": tool_name,
                         "args": tool_args,
                     },
                 }
-                if self.tracker and self.stream_id:
-                    self.tracker.push(self.stream_id, start_ev)
+                _push(start_ev)
                 yield start_ev
 
                 if not tool_name:
@@ -1411,7 +1563,7 @@ class TaskGraph:
 
                 # Interaction tools execute on the user's browser — emit
                 # the UI widget, then block until the user answers.
-                if is_interaction and self.input_queue and self.conversation:
+                if is_interaction and self.input_queue and conversation:
                     ui_element = None
                     try:
                         parsed = json.loads(result_text)
@@ -1422,7 +1574,7 @@ class TaskGraph:
 
                     if ui_element:
                         # Persist tool_call NOW (before blocking) so refresh shows the question
-                        self.chat.append(self.conversation, {
+                        self.chat.append(conversation, {
                             "role": "tool_call",
                             "content": json.dumps(
                                 {"tool": tool_name, "args": tool_args},
@@ -1432,7 +1584,7 @@ class TaskGraph:
                         })
 
                         # Save checkpoint before blocking so a crash can resume
-                        self.chat.save_checkpoint(self.conversation, {
+                        self.chat.save_checkpoint(conversation, {
                             "tool_round": _tool_round,
                             "payload": {**payload, "messages": followup},
                             "pending_interaction": {
@@ -1447,8 +1599,7 @@ class TaskGraph:
                             "event_type": "interaction",
                             "data": {"ui_element": ui_element},
                         }
-                        if self.tracker and self.stream_id:
-                            self.tracker.push(self.stream_id, interaction_ev)
+                        _push(interaction_ev)
                         yield interaction_ev
 
                         # Tell frontend we're waiting on the user, not processing
@@ -1456,8 +1607,7 @@ class TaskGraph:
                             "event_type": "waiting_for_input",
                             "data": {"conversation": self.conversation},
                         }
-                        if self.tracker and self.stream_id:
-                            self.tracker.push(self.stream_id, wait_ev)
+                        _push(wait_ev)
                         yield wait_ev
 
                         # Wait for the user's answer
@@ -1477,39 +1627,42 @@ class TaskGraph:
                             result_text = "[No response — timed out]"
 
                         # Now persist the tool_result with the user's answer
-                        self.chat.append(self.conversation, {
+                        self.chat.append(conversation, {
                             "role": "tool_result",
                             "content": result_text,
                             "name": tool_name,
                         })
 
-                        followup.append({
+                        tool_msg = {
                             "role": "tool",
                             "tool_call_id": call.get("id", ""),
                             "content": result_text,
-                        })
+                        }
+                        followup.append(tool_msg)
+                        result.added.append(tool_msg)
 
                         end_ev = {
-                            "event_type": "tool_end",
+                            "event_type": _name("tool_end"),
                             "data": {
                                 "conversation": self.conversation,
                                 "tool_name": tool_name,
                                 "result_preview": result_text[:2000],
                             },
                         }
-                        if self.tracker and self.stream_id:
-                            self.tracker.push(self.stream_id, end_ev)
+                        _push(end_ev)
                         yield end_ev
                         continue
 
-                followup.append({
+                tool_msg = {
                     "role": "tool",
                     "tool_call_id": call.get("id", ""),
                     "content": result_text,
-                })
+                }
+                followup.append(tool_msg)
+                result.added.append(tool_msg)
 
-                if self.conversation:
-                    self.chat.append(self.conversation, {
+                if conversation:
+                    self.chat.append(conversation, {
                         "role": "tool_call",
                         "content": json.dumps(
                             {"tool": tool_name, "args": tool_args},
@@ -1517,23 +1670,27 @@ class TaskGraph:
                         ),
                         "name": tool_name,
                     })
-                    self.chat.append(self.conversation, {
+                    self.chat.append(conversation, {
                         "role": "tool_result",
                         "content": result_text,
                         "name": tool_name,
                     })
 
                 end_ev = {
-                    "event_type": "tool_end",
+                    "event_type": _name("tool_end"),
                     "data": {
                         "conversation": self.conversation,
                         "tool_name": tool_name,
                         "result_preview": result_text[:2000],
                     },
                 }
-                if self.tracker and self.stream_id:
-                    self.tracker.push(self.stream_id, end_ev)
+                _push(end_ev)
                 yield end_ev
+
+            if not follow_up:
+                result.messages = followup
+                result.rounds = _tool_round + 1
+                break
 
             followup_payload = dict(payload)
             # Enforce context limit on the growing followup messages
@@ -1560,9 +1717,9 @@ class TaskGraph:
                         "tool_round": _tool_round,
                     },
                 }
-                if self.tracker and self.stream_id:
-                    self.tracker.push(self.stream_id, budget_ev)
-                yield budget_ev
+                _push(budget_ev)
+                if persist:
+                    yield budget_ev
 
             followup, was_truncated = enforce_context_limit(
                 followup, ctx_window, max_out, keep_recent=12,
@@ -1577,25 +1734,35 @@ class TaskGraph:
             _tool_round += 1
 
             # Checkpoint: save state so the loop can resume after a crash
-            if self.conversation and self.chat:
-                self.chat.save_checkpoint(self.conversation, {
+            if conversation and self.chat:
+                self.chat.save_checkpoint(conversation, {
                     "tool_round": _tool_round,
                     "payload": followup_payload,
                 })
 
+            result.messages = followup
+            result.rounds = _tool_round
             acc = Acc(self.dispatch(followup_payload))
             async for event in acc:
-                yield event
-                if event.get("event_type") == "error":
-                    self._last_acc = acc
-                    if self.conversation and self.chat:
-                        self.chat.clear_checkpoint(self.conversation)
+                etype = event.get("event_type")
+                if etype == "error":
+                    yield event
+                    result.acc = acc
+                    result.error = True
+                    if conversation and self.chat:
+                        self.chat.clear_checkpoint(conversation)
                     return
+                if silent_followups:
+                    continue
+                if token_event_type and etype in ("token", "reasoning"):
+                    event = {**event, "event_type": token_event_type}
+                yield event
+            result.acc = acc
 
         # Tool loop finished normally — clear checkpoint
-        if self.conversation and self.chat:
-            self.chat.clear_checkpoint(self.conversation)
-        self._last_acc = acc
+        if conversation and self.chat:
+            self.chat.clear_checkpoint(conversation)
+        result.acc = acc
 
     # ------------------------------------------------------------------
     # Context compression
@@ -1609,7 +1776,9 @@ class TaskGraph:
         version.  Returns an SSE event dict if compression occurred,
         or ``None`` if skipped.
         """
-        from acai.orchestrator.agent_store import needs_compression, compress_messages
+        from acai.orchestrator.agent_store import (
+            compress_messages, fold_tool_history, needs_compression,
+        )
         from acai.provider import create_llm
 
         conv = self.conversation or work.get("conversation", "")
@@ -1623,9 +1792,9 @@ class TaskGraph:
         active_prov = self.config.active_provider()
         ctx_window = active_prov.context_window or 128000
 
-        # Filter out display-only roles (same as resolve_task)
-        _DISPLAY_ROLES = {"tool_call", "tool_result"}
-        eligible = [m for m in messages if m.get("role") not in _DISPLAY_ROLES]
+        # Fold display-only tool rows into text (same as resolve_task) so the
+        # summary keeps what the agent learned from its tools.
+        eligible = fold_tool_history(messages)
 
         if not needs_compression(eligible, ctx_window):
             return None
