@@ -47,10 +47,14 @@ Components
     to the ``StreamTracker``, enters a blocking loop on the queue, and
     yields each event as an SSE frame.
 
-**Direct SSE endpoints** (``POST /converse``, ``POST /think/converse``, ``POST /uber/converse``)
-    All three conversation endpoints return an SSE ``StreamingResponse``
-    directly.  The response iterates ``TaskGraph.run()`` and formats
-    each event as an SSE frame.  The frontend consumes the stream from
+**Direct stream endpoints** (``POST /converse``, ``POST /uber/converse``, ``POST /workflows/<id>/run``, ``POST /tasks/<id>/run``)
+    The endpoints return a streaming response built by
+    ``acai/orchestrator/transport.py``: ``graph_events()`` iterates
+    ``TaskGraph.run()`` in a dedicated producer task and
+    ``stream_response()`` encodes each event as SSE (default) or NDJSON
+    (``?transport=ndjson``), with sequence ids and keepalives.
+    ``/converse/ws`` sends the same events over a WebSocket.  The think
+    and scribe flows are ``graph`` values of ``/converse``.  The frontend consumes the stream from
     the POST response body using a custom ``SSEStream`` class (since
     ``EventSource`` only supports GET).
 
@@ -121,7 +125,8 @@ just executes one call at a time.
 
   Frontend                 Server / ThinkGraph        Worker
      │                       │                          │
-     │  POST /think/converse │                          │
+     │  POST /converse       │                          │
+     │  (graph: think)       │                          │
      │ ───────────────────>  │                          │
      │                       │  lb.acquire() worker     │
      │                       │  ThinkGraph.run()        │

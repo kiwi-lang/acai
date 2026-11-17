@@ -7,10 +7,10 @@ import logging
 import os
 from typing import TYPE_CHECKING, Any, Callable
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from starlette.responses import StreamingResponse
 
+from acai.orchestrator import transport
 from acai.queue.work import TaskStatus
 from acai.tasks import get_graph, list_graphs
 
@@ -144,11 +144,12 @@ def create_conversations_router(
                     pass
         return graphs
 
-    @router.post("/converse")
-    async def agent_converse(request: Request):
-        import traceback as _tb
+    def _start_converse(data: dict):
+        """Validate a converse request and build its event stream.
 
-        data = await _json_body(request)
+        Returns ``(events, conversation)`` or an error ``JSONResponse``.
+        Shared by the HTTP (SSE / NDJSON) and WebSocket endpoints.
+        """
         message = data.get("message", "")
         conversation = data.get("conversation", "")
         project = data.get("project", "")
@@ -288,67 +289,131 @@ def create_conversations_router(
         if extra_ctx:
             work["extra_context"] = extra_ctx
 
-        def _sse(event: str, data_payload: dict) -> str:
-            return f"event: {event}\ndata: {json.dumps(data_payload, ensure_ascii=False)}\n\n"
-
         audit = make_audit(
             "converse", conversation=conversation,
             agent=agent_name, project=project,
             graph=graph_kind,
         )
 
-        async def generate():
-            yield _sse("meta", {"conversation": conversation})
-            # If we just resolved a pending interaction, tell the frontend
-            # so it can mark the question widget as answered.
-            if _resolved_interaction:
-                yield _sse("tool_end", {
-                    "conversation": conversation,
-                    "tool_name": _resolved_interaction,
-                    "result_preview": message[:2000],
-                })
-            try:
-                async with lb.acquire() as worker:
-                    audit.record("worker.acquired", phase="server", worker=worker.url)
-                    graph = get_graph(
-                        graph_kind, worker, work,
-                        agent_store=agent_store,
-                        chat=chat,
-                        config=config,
-                        tracker=tracker,
-                        projects=projects,
-                        tool_registry=tool_registry,
-                        audit=audit,
-                        task_runner=deps.task_runner,
-                        input_queue=deps.input_queue,
-                    )
-                    async for event in graph.run(work):
-                        audit.observe(event)
-                        yield _sse(
-                            event.get("event_type", "message"),
-                            event.get("data", {}),
-                        )
-            except TimeoutError:
-                audit.record("error", phase="server", error="worker timeout")
-                yield _sse("error", {"message": "No worker available (timeout waiting for a free worker)."})
-            except Exception as exc:
-                log.exception("converse stream error")
-                audit.record("error", phase="server", error=str(exc))
-                yield _sse("error", {
-                    "message": f"{type(exc).__name__}: {exc}",
-                    "traceback": _tb.format_exc(),
-                })
-            finally:
-                audit.finalize()
-                summary = audit.client_summary()
-                if summary.get("request_id"):
-                    yield _sse("audit_complete", summary)
+        preamble = [transport.event("meta", {"conversation": conversation})]
+        # If we just resolved a pending interaction, tell the frontend
+        # so it can mark the question widget as answered.
+        if _resolved_interaction:
+            preamble.append(transport.event("tool_end", {
+                "conversation": conversation,
+                "tool_name": _resolved_interaction,
+                "result_preview": message[:2000],
+            }))
 
-        return StreamingResponse(
-            generate(),
-            media_type="text/event-stream",
+        def _make_graph(worker):
+            return get_graph(
+                graph_kind, worker, work,
+                agent_store=agent_store,
+                chat=chat,
+                config=config,
+                tracker=tracker,
+                projects=projects,
+                tool_registry=tool_registry,
+                audit=audit,
+                task_runner=deps.task_runner,
+                input_queue=deps.input_queue,
+            )
+
+        events = transport.graph_events(
+            lb=lb, make_graph=_make_graph, work=work, audit=audit,
+            preamble=preamble, label="converse",
+        )
+        return events, conversation
+
+    @router.post("/converse")
+    async def agent_converse(request: Request):
+        started = _start_converse(await _json_body(request))
+        if isinstance(started, JSONResponse):
+            return started
+        events, conversation = started
+        return transport.stream_response(
+            events, transport.negotiate(request),
             headers={"X-Conversation": conversation},
         )
+
+    @router.websocket("/converse/ws")
+    async def agent_converse_ws(websocket: WebSocket):
+        """Converse over a WebSocket.
+
+        Client → server JSON messages:
+          ``{"type": "converse", ...same body as POST /converse}`` starts a turn;
+          ``{"type": "cancel"}`` stops the running turn.
+        Server → client: ``{"id", "event", "data"}`` per graph event (same
+        events as the SSE stream), ``{"event": "keepalive"}`` during silence,
+        and ``{"event": "cancelled"}`` after a cancel.  One turn at a time;
+        the socket stays open for the next one.
+        """
+        import asyncio
+
+        await websocket.accept()
+        inbox: asyncio.Queue = asyncio.Queue()
+
+        async def _reader():
+            try:
+                while True:
+                    await inbox.put(await websocket.receive_json())
+            except WebSocketDisconnect:
+                await inbox.put(None)
+            except Exception as exc:  # malformed JSON etc.
+                await inbox.put({"type": "_invalid", "error": str(exc)})
+
+        async def _send(evt: str, payload: dict):
+            await websocket.send_text(json.dumps({"event": evt, "data": payload}))
+
+        reader = asyncio.create_task(_reader())
+        seq = 0
+        nothing = object()
+        pending: Any = nothing  # a message that arrived just as a turn finished
+        try:
+            while True:
+                msg, pending = (pending if pending is not nothing else await inbox.get()), nothing
+                if msg is None:
+                    return
+                kind = msg.get("type", "converse") if isinstance(msg, dict) else ""
+                if kind == "cancel":
+                    continue  # nothing running
+                if kind != "converse":
+                    await _send("error", {"message": f"unknown message type {kind!r}",
+                                          "detail": msg.get("error", "") if isinstance(msg, dict) else ""})
+                    continue
+                started = _start_converse({k: v for k, v in msg.items() if k != "type"})
+                if isinstance(started, JSONResponse):
+                    await _send("error", json.loads(started.body))
+                    continue
+                events, _conv = started
+                turn = asyncio.create_task(
+                    transport.send_ws(websocket, events, seq_start=seq))
+                while not turn.done():
+                    getter = asyncio.create_task(inbox.get())
+                    done, _ = await asyncio.wait({turn, getter},
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if getter in done:
+                        nxt = getter.result()
+                        if turn.done() and not (isinstance(nxt, dict) and nxt.get("type") == "cancel"):
+                            pending = nxt
+                            break
+                        if nxt is None or (isinstance(nxt, dict) and nxt.get("type") == "cancel"):
+                            turn.cancel()
+                            try:
+                                await turn
+                            except (asyncio.CancelledError, Exception):
+                                pass
+                            if nxt is None:
+                                return
+                            await _send("cancelled", {})
+                            break
+                        await _send("error", {"message": "a turn is already running"})
+                    else:
+                        getter.cancel()
+                if turn.done() and not turn.cancelled() and turn.exception() is None:
+                    seq = turn.result()
+        finally:
+            reader.cancel()
 
     @router.get("/conversations/{conv_id}/context-stats")
     def conversation_context_stats(conv_id: str):

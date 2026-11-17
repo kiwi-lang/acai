@@ -57,8 +57,19 @@ export async function submitInteractionInput(convId: string, text: string): Prom
     });
 }
 
+// Transport-neutral event stream: what components listen on.  The server
+// sends the same events over SSE (default), NDJSON (?transport=ndjson) or a
+// WebSocket (/converse/ws); see acai/orchestrator/transport.py.
+export interface EventStream {
+    addEventListener(event: string, cb: (e: MessageEvent) => void): void;
+    close(): void;
+    onerror: ((reason?: string) => void) | null;
+}
+
 // SSE stream from a POST response (EventSource only supports GET)
-export class SSEStream {
+export class SSEStream implements EventStream {
+    /** Sequence id of the last event (server sends `id:`), for resuming later. */
+    lastEventId = '';
     private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     private decoder = new TextDecoder();
     private listeners: Record<string, Array<(e: MessageEvent) => void>> = {};
@@ -117,11 +128,15 @@ export class SSEStream {
         const dataLines: string[] = [];
 
         for (const line of frame.split('\n')) {
+            if (line.startsWith(':')) continue; // comment / keepalive
             if (line.startsWith('event: ')) eventType = line.slice(7).trim();
             else if (line.startsWith('data: ')) dataLines.push(line.slice(6));
             else if (line.startsWith('data:')) dataLines.push(line.slice(5));
+            else if (line.startsWith('id: ')) this.lastEventId = line.slice(4).trim();
         }
 
+        // Keepalive-only frames carry no data: don't surface them as events.
+        if (dataLines.length === 0) return;
         const data = dataLines.join('\n');
         const me = new MessageEvent(eventType, { data });
         for (const cb of this.listeners[eventType] || []) cb(me);
@@ -163,36 +178,6 @@ export async function converse(
     if (model) body.model = model;
 
     const response = await fetch(`${API_BASE}/converse`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-    });
-
-    if (!response.ok) {
-        const err = await response.json().catch(() => ({}));
-        throw new Error(err.error || err.message || `HTTP ${response.status}`);
-    }
-
-    const convId = response.headers.get('X-Conversation') || conversation;
-    return { conversation: convId, stream: new SSEStream(response) };
-}
-
-// Think-then-converse (emulated reasoning for models without native thinking)
-export async function thinkConverse(
-    message: string,
-    conversation = '',
-    project = '',
-    parent_task = '',
-    provider = '',
-    agent = '',
-    task_id?: string,
-    model?: string,
-): Promise<{ conversation: string; stream: SSEStream }> {
-    const body: Record<string, unknown> = { message, conversation, project, parent_task, provider, agent };
-    if (task_id) body.task_id = task_id;
-    if (model) body.model = model;
-
-    const response = await fetch(`${API_BASE}/think/converse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),

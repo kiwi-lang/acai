@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from starlette.responses import StreamingResponse
+
+from acai.orchestrator import transport
 
 if TYPE_CHECKING:
     from acai.orchestrator.routes import RouterDeps
@@ -445,7 +446,6 @@ def create_workflows_router(
 
     @router.post("/workflows/{workflow_id}/run")
     async def run_workflow(workflow_id: str, request: Request):
-        import traceback as _tb
         from acai.tasks import DynamicGraph
 
         wf_dir = os.path.join(workflows_dir, workflow_id)
@@ -497,55 +497,31 @@ def create_workflows_router(
         if test_conversation and isinstance(test_conversation, list):
             work["test_conversation"] = test_conversation
 
-        def _sse(event: str, data_payload: dict) -> str:
-            return f"event: {event}\ndata: {json.dumps(data_payload, ensure_ascii=False)}\n\n"
-
         audit = make_audit(
             "workflow/run", workflow=workflow_id,
             workflow_name=spec.get("name", workflow_id),
             conversation=conversation_id,
         )
 
-        async def generate():
-            yield _sse("meta", {"conversation": conversation_id})
-            try:
-                async with lb.acquire() as worker:
-                    audit.record("worker.acquired", phase="server", worker=worker.url)
-                    graph = DynamicGraph.from_work(
-                        worker, work,
-                        agent_store=agent_store,
-                        chat=chat,
-                        config=config,
-                        tracker=tracker,
-                        projects=projects,
-                        tool_registry=tool_registry,
-                        audit=audit,
-                    )
-                    async for event in graph.run(work):
-                        audit.observe(event)
-                        yield _sse(
-                            event.get("event_type", "message"),
-                            event.get("data", {}),
-                        )
-            except TimeoutError:
-                audit.record("error", phase="server", error="worker timeout")
-                yield _sse("error", {"message": "No worker available (timeout)."})
-            except Exception as exc:
-                log.exception("workflow run error")
-                audit.record("error", phase="server", error=str(exc))
-                yield _sse("error", {
-                    "message": f"{type(exc).__name__}: {exc}",
-                    "traceback": _tb.format_exc(),
-                })
-            finally:
-                audit.finalize()
-                summary = audit.client_summary()
-                if summary.get("request_id"):
-                    yield _sse("audit_complete", summary)
+        def _make_graph(worker):
+            return DynamicGraph.from_work(
+                worker, work,
+                agent_store=agent_store,
+                chat=chat,
+                config=config,
+                tracker=tracker,
+                projects=projects,
+                tool_registry=tool_registry,
+                audit=audit,
+            )
 
-        return StreamingResponse(
-            generate(),
-            media_type="text/event-stream",
+        events = transport.graph_events(
+            lb=lb, make_graph=_make_graph, work=work, audit=audit,
+            preamble=[transport.event("meta", {"conversation": conversation_id})],
+            label="workflow run", timeout_message="No worker available (timeout).",
+        )
+        return transport.stream_response(
+            events, transport.negotiate(request),
             headers={"X-Conversation": conversation_id},
         )
 

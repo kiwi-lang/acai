@@ -40,8 +40,7 @@ What the orchestrator does
 --------------------------
 
 **Agent execution**
-    For each incoming conversation (``/converse``, ``/think/converse``,
-    ``/uber/converse``), the endpoint acquires a worker from the
+    For each incoming conversation (``/converse``, ``/uber/converse``), the endpoint acquires a worker from the
     ``LoadBalancer`` and runs the appropriate ``TaskGraph``:
 
     ``POST /converse`` → ``ConverseGraph``
@@ -49,7 +48,7 @@ What the orchestrator does
         tool-call follow-ups, persists the assistant message.  Returns
         an SSE stream directly.
 
-    ``POST /think/converse`` → ``ThinkGraph``
+    ``POST /converse`` with ``graph: think`` → ``workflows/think`` blueprint (``ThinkGraph`` fallback)
         Two-phase flow: dispatches the *thinker* agent (tokens streamed
         as ``reasoning`` events), then dispatches the main agent with
         reasoning injected (tokens streamed normally).  Tool follow-ups
@@ -130,8 +129,7 @@ Converse                          ``POST /converse`` — SSE stream via
                                   ``ConverseGraph``.
 Uber routing                      ``POST /uber/converse`` — SSE stream via
                                   ``UberGraph`` (route-only).
-Think-then-generate               ``POST /think/converse`` — SSE stream via
-                                  ``ThinkGraph``.
+Think-then-generate               ``POST /converse`` with ``graph: think``.
 History                           Message history for a conversation.
 Work results                      ``POST /work/result/<id>`` — legacy task
                                   result handler for standalone tasks.

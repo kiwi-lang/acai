@@ -4,7 +4,7 @@ The orchestrator is a FastAPI + SocketIO app that:
 
 * Accepts user conversation messages and streams LLM responses via SSE.
 * Acquires workers from the ``LoadBalancer`` and dispatches work via
-  ``TaskGraph`` subclasses (``ConverseGraph``, ``ThinkGraph``).
+  ``TaskGraph`` subclasses (via ``acai.tasks.get_graph``).
 * Manages the ``LoadBalancer`` — workers register on startup and send
   periodic health telemetry over WebSocket.
 * Relays SSE streams from workers to UI clients via ``StreamTracker``.
@@ -25,6 +25,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response, StreamingResponse
 
+from acai.orchestrator import transport
 from acai.orchestrator.compat import SocketIO, join_room, leave_room
 
 from acai.orchestrator.agent_store import AgentDef, AgentStore, hydrate_task, resolve_task
@@ -38,7 +39,7 @@ from acai.provider import (
     create_provider_router,
 )
 from acai.orchestrator.projects import Project, ProjectStore, scaffold, clone
-from acai.tasks import ConverseGraph, ConverseScribeGraph, ThinkGraph, UberGraph, DynamicGraph, get_graph, list_graphs
+from acai.tasks import UberGraph, get_graph
 from acai.orchestrator.events import EventBus
 from acai.queue.work import TaskStatus, WorkQueue
 from acai.tracker.git import GitTracker
@@ -371,50 +372,29 @@ def create_router(config: AcaiConfig | None = None,
             "provider_override": provider_override,
         }
 
-        def _sse(event: str, data: dict) -> str:
-            return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
         audit = _make_audit(
             "uber/converse", agent=agent_name,
             current_conversation=current_conversation,
         )
 
-        async def generate():
-            try:
-                async with lb.acquire() as worker:
-                    audit.record("worker.acquired", phase="server", worker=worker.url)
-                    graph = UberGraph.from_work(
-                        worker, work,
-                        agent_store=agent_store,
-                        chat=chat,
-                        config=config,
-                        tracker=tracker,
-                        projects=projects,
-                        tool_registry=tool_registry,
-                        audit=audit,
-                    )
-                    async for event in graph.run(work):
-                        audit.observe(event)
-                        yield _sse(
-                            event.get("event_type", "message"),
-                            event.get("data", {}),
-                        )
-            except TimeoutError:
-                audit.record("error", phase="server", error="worker timeout")
-                yield _sse("error", {"message": "No worker available (timeout waiting for a free worker)."})
-            except Exception as exc:
-                log.exception("uber converse stream error")
-                audit.record("error", phase="server", error=str(exc))
-                yield _sse("error", {
-                    "message": f"{type(exc).__name__}: {exc}",
-                    "traceback": _tb.format_exc(),
-                })
-            finally:
-                audit.finalize()
+        def _make_graph(worker):
+            return UberGraph.from_work(
+                    worker, work,
+                    agent_store=agent_store,
+                    chat=chat,
+                    config=config,
+                    tracker=tracker,
+                    projects=projects,
+                    tool_registry=tool_registry,
+                    audit=audit,
+            )
 
-        return StreamingResponse(
-            generate(),
-            media_type="text/event-stream",
+        events = transport.graph_events(
+            lb=lb, make_graph=_make_graph, work=work, audit=audit,
+            preamble=(), label="uber converse",
+        )
+        return transport.stream_response(
+            events, transport.negotiate(request),
         )
 
     # ==================================================================
@@ -451,228 +431,6 @@ def create_router(config: AcaiConfig | None = None,
             _extra_wf_dirs.append(_pwd)
 
     # NOTE: Workflows routes moved to routes/workflows.py
-    # ==================================================================
-    # Think-then-generate conversation
-    # ==================================================================
-
-    @router.post("/think/converse")
-    async def think_converse(request: Request):
-        import traceback as _tb
-
-        data = await _json_body(request)
-        message = data.get("message", "")
-        conversation = data.get("conversation", "")
-        project = data.get("project", "")
-        task_id = data.get("task_id", "")
-        provider_name = data.get("provider", "")
-        agent_name = data.get("agent", "")
-        model_slug = data.get("model", "")
-        if not message:
-            return JSONResponse({"error": "message is required"}, status_code=400)
-
-        if not conversation:
-            default_agent = _default_agent_for_project(project)
-            meta = chat.create(
-                title=message[:80], project=project,
-                task_id=task_id,
-                provider=provider_name or "auto",
-                agent=agent_name or default_agent,
-            )
-            conversation = meta.id
-        else:
-            updates: dict = {}
-            if provider_name:
-                updates["provider"] = provider_name
-            if agent_name:
-                updates["agent"] = agent_name
-            if updates:
-                chat.update_meta(conversation, **updates)
-
-        chat.append(conversation, {"role": "user", "content": message})
-
-        conv_meta = chat.get_meta(conversation) or {}
-        proj = (project or conv_meta.get("project") or "").strip()
-        default_agent = _default_agent_for_project(proj)
-        meta_agent = (conv_meta.get("agent") or "").strip()
-        effective_agent = agent_name or meta_agent or default_agent
-
-        provider_override = None
-        if provider_name and provider_name != "auto":
-            prov = config.get_provider(provider_name)
-            if prov:
-                provider_override = {"name": prov.name}
-                if model_slug:
-                    provider_override["model"] = model_slug
-
-        work = {
-            "message": message,
-            "conversation": conversation,
-            "agent": effective_agent,
-            "project": project or proj,
-            "spec_path": chat._msg_path(conversation),
-            "stream_id": conversation,
-            "provider_override": provider_override,
-        }
-
-        def _sse(event: str, data: dict) -> str:
-            return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-        audit = _make_audit(
-            "think/converse", conversation=conversation,
-            agent=effective_agent, project=project or proj,
-        )
-
-        async def generate():
-            yield _sse("meta", {"conversation": conversation})
-            try:
-                async with lb.acquire() as worker:
-                    audit.record("worker.acquired", phase="server", worker=worker.url)
-                    graph = ThinkGraph.from_work(
-                        worker, work,
-                        agent_store=agent_store,
-                        chat=chat,
-                        config=config,
-                        tracker=tracker,
-                        projects=projects,
-                        tool_registry=tool_registry,
-                        audit=audit,
-                    )
-                    async for event in graph.run(work):
-                        audit.observe(event)
-                        yield _sse(
-                            event.get("event_type", "message"),
-                            event.get("data", {}),
-                        )
-            except TimeoutError:
-                audit.record("error", phase="server", error="worker timeout")
-                yield _sse("error", {"message": "No worker available (timeout waiting for a free worker)."})
-            except Exception as exc:
-                log.exception("think/converse stream error")
-                audit.record("error", phase="server", error=str(exc))
-                yield _sse("error", {
-                    "message": f"{type(exc).__name__}: {exc}",
-                    "traceback": _tb.format_exc(),
-                })
-            finally:
-                audit.finalize()
-
-        return StreamingResponse(
-            generate(),
-            media_type="text/event-stream",
-            headers={"X-Conversation": conversation},
-        )
-
-    # ==================================================================
-    # Scribe conversation (converse + silent knowledge update)
-    # ==================================================================
-
-    @router.post("/scribe/converse")
-    async def scribe_converse(request: Request):
-        import traceback as _tb
-
-        data = await _json_body(request)
-        message = data.get("message", "")
-        conversation = data.get("conversation", "")
-        project = data.get("project", "")
-        task_id = data.get("task_id", "")
-        provider_name = data.get("provider", "")
-        agent_name = data.get("agent", "")
-        model_slug = data.get("model", "")
-        if not message:
-            return JSONResponse({"error": "message is required"}, status_code=400)
-
-        if not conversation:
-            default_agent = _default_agent_for_project(project)
-            meta = chat.create(
-                title=message[:80], project=project,
-                task_id=task_id,
-                provider=provider_name or "auto",
-                agent=agent_name or default_agent,
-            )
-            conversation = meta.id
-        else:
-            updates: dict = {}
-            if provider_name:
-                updates["provider"] = provider_name
-            if agent_name:
-                updates["agent"] = agent_name
-            if updates:
-                chat.update_meta(conversation, **updates)
-
-        chat.append(conversation, {"role": "user", "content": message})
-
-        conv_meta = chat.get_meta(conversation) or {}
-        proj = (project or conv_meta.get("project") or "").strip()
-        default_agent = _default_agent_for_project(proj)
-        meta_agent = (conv_meta.get("agent") or "").strip()
-        effective_agent = agent_name or meta_agent or default_agent
-
-        provider_override = None
-        if provider_name and provider_name != "auto":
-            prov = config.get_provider(provider_name)
-            if prov:
-                provider_override = {"name": prov.name}
-                if model_slug:
-                    provider_override["model"] = model_slug
-
-        work = {
-            "message": message,
-            "conversation": conversation,
-            "agent": effective_agent,
-            "project": project or proj,
-            "spec_path": chat._msg_path(conversation),
-            "stream_id": conversation,
-            "provider_override": provider_override,
-        }
-
-        def _sse(event: str, data: dict) -> str:
-            return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-        audit = _make_audit(
-            "scribe/converse", conversation=conversation,
-            agent=effective_agent, project=project or proj,
-        )
-
-        async def generate():
-            yield _sse("meta", {"conversation": conversation})
-            try:
-                async with lb.acquire() as worker:
-                    audit.record("worker.acquired", phase="server", worker=worker.url)
-                    graph = ConverseScribeGraph.from_work(
-                        worker, work,
-                        agent_store=agent_store,
-                        chat=chat,
-                        config=config,
-                        tracker=tracker,
-                        projects=projects,
-                        tool_registry=tool_registry,
-                        audit=audit,
-                    )
-                    async for event in graph.run(work):
-                        audit.observe(event)
-                        yield _sse(
-                            event.get("event_type", "message"),
-                            event.get("data", {}),
-                        )
-            except TimeoutError:
-                audit.record("error", phase="server", error="worker timeout")
-                yield _sse("error", {"message": "No worker available (timeout waiting for a free worker)."})
-            except Exception as exc:
-                log.exception("scribe/converse stream error")
-                audit.record("error", phase="server", error=str(exc))
-                yield _sse("error", {
-                    "message": f"{type(exc).__name__}: {exc}",
-                    "traceback": _tb.format_exc(),
-                })
-            finally:
-                audit.finalize()
-
-        return StreamingResponse(
-            generate(),
-            media_type="text/event-stream",
-            headers={"X-Conversation": conversation},
-        )
-
     # ==================================================================
     # History
     # ==================================================================
@@ -781,17 +539,21 @@ def create_router(config: AcaiConfig | None = None,
     # ==================================================================
 
     @router.get("/stream/{stream_id}")
-    def stream_sse(stream_id: str):
-        """SSE endpoint — UI subscribes by root task id."""
+    def stream_sse(stream_id: str, request: Request):
+        """Live stream of a running conversation — UI subscribes by stream id.
+
+        Fed by :class:`StreamTracker` (graphs push to it), so a client can
+        re-attach after a reload.  Encoding follows the same negotiation as
+        the POST streams (SSE by default).
+        """
+        encoder = transport.negotiate(request)
         q = tracker.subscribe(stream_id)
 
         active_task, partial = tracker.get_partial(stream_id)
         replay = ""
         if active_task is not None and partial:
-            replay = (
-                f"event: token\n"
-                f"data: {json.dumps({'task_id': active_task, 'token': partial, 'index': -1})}\n\n"
-            )
+            replay = encoder.encode(
+                "token", {"task_id": active_task, "token": partial, "index": -1})
 
         def generate():
             if replay:
@@ -799,21 +561,22 @@ def create_router(config: AcaiConfig | None = None,
             try:
                 while True:
                     try:
-                        event = q.get(timeout=30)
+                        event = q.get(timeout=transport.KEEPALIVE_SECONDS)
                     except Exception:
-                        yield ": keepalive\n\n"
+                        yield encoder.keepalive()
                         continue
 
                     etype = event.get("event_type", "message")
-                    edata = event.get("data", {})
-                    yield f"event: {etype}\ndata: {json.dumps(edata, ensure_ascii=False)}\n\n"
+                    yield encoder.encode(etype, event.get("data", {}))
 
                     if etype in ("done", "error"):
                         break
             finally:
                 tracker.unsubscribe(stream_id, q)
 
-        return StreamingResponse(generate(), media_type="text/event-stream")
+        return StreamingResponse(generate(), media_type=encoder.media_type,
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
 
     # ==================================================================
     # Audit trail endpoints
@@ -957,7 +720,7 @@ def create_router(config: AcaiConfig | None = None,
         return _task_json(task)
 
     @router.post("/tasks/{task_id}/run")
-    async def run_task(task_id: str):
+    async def run_task(task_id: str, request: Request):
         import subprocess as _sp
         import traceback as _tb
 
@@ -1086,9 +849,6 @@ def create_router(config: AcaiConfig | None = None,
             retry=is_retry,
         )
 
-        def _sse(event: str, data: dict) -> str:
-            return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
         def _commit_and_push(cwd: str, tid: str, msg: str) -> str | None:
             """Fallback: commit partial work when the graph crashes.
 
@@ -1142,75 +902,69 @@ def create_router(config: AcaiConfig | None = None,
             except Exception as exc:
                 log.warning("failed to clean up clone for %s: %s", tid, exc)
 
-        async def generate():
+        async def task_events():
             import asyncio
 
-            yield _sse("meta", {
+            ev = transport.event
+            yield ev("meta", {
                 "task_id": task_id, "conversation": conv_id,
                 "status": "in_progress", "retry": is_retry,
             })
             try:
-                async with lb.acquire() as worker:
-                    audit.record("worker.acquired", phase="server", worker=worker.url)
-                    graph = get_graph(
-                        "converse", worker, work,
-                        agent_store=agent_store,
-                        chat=chat,
-                        config=config,
-                        tracker=tracker,
-                        projects=projects,
-                        tool_registry=tool_registry,
-                        audit=audit,
-                    )
-                    heartbeat_interval = 15
-                    ait = graph.run(work).__aiter__()
-                    while True:
-                        next_task = asyncio.ensure_future(ait.__anext__())
-                        while not next_task.done():
-                            done, _ = await asyncio.wait(
-                                {next_task}, timeout=heartbeat_interval,
-                            )
-                            if not done:
-                                yield _sse("heartbeat", {
-                                    "task_id": task_id,
-                                    "status": "in_progress",
-                                })
-                        try:
-                            event = next_task.result()
-                        except StopAsyncIteration:
-                            break
-                        yield _sse(
-                            event.get("event_type", "message"),
-                            event.get("data", {}),
+                try:
+                    async with lb.acquire() as worker:
+                        audit.record("worker.acquired", phase="server", worker=worker.url)
+                        graph = get_graph(
+                            "converse", worker, work,
+                            agent_store=agent_store,
+                            chat=chat,
+                            config=config,
+                            tracker=tracker,
+                            projects=projects,
+                            tool_registry=tool_registry,
+                            audit=audit,
                         )
+                        async for event in graph.run(work):
+                            audit.observe(event)
+                            yield event
 
-                queue.update(task_id, status=TaskStatus.COMPLETED)
-                _cleanup_clone(clone_path, task_id)
-                yield _sse("task_status", {"task_id": task_id, "status": "completed"})
-            except TimeoutError:
-                audit.record("error", phase="server", error="worker timeout")
-                sha = _commit_and_push(
-                    effective_path, task_id,
-                    f"acai: partial work for task {task_id[:8]} (timeout)",
-                )
-                if sha:
-                    yield _sse("info", {"message": f"Partial work committed: {sha}"})
-                queue.update(task_id, status=TaskStatus.FAILED, error_log="No worker available (timeout)")
-                yield _sse("error", {"message": "No worker available (timeout waiting for a free worker)."})
-                yield _sse("task_status", {"task_id": task_id, "status": "failed"})
-            except Exception as exc:
-                log.exception("task run error for %s", task_id)
-                error_msg = f"{type(exc).__name__}: {exc}"
-                audit.record("error", phase="server", error=error_msg)
-                sha = _commit_and_push(
-                    effective_path, task_id,
-                    f"acai: partial work for task {task_id[:8]} (error)",
-                )
-                if sha:
-                    yield _sse("info", {"message": f"Partial work committed: {sha}"})
-                queue.update(task_id, status=TaskStatus.FAILED, error_log=error_msg)
-                yield _sse("error", {"message": error_msg, "traceback": _tb.format_exc()})
-                yield _sse("task_status", {"task_id": task_id, "status": "failed"})
+                    queue.update(task_id, status=TaskStatus.COMPLETED)
+                    _cleanup_clone(clone_path, task_id)
+                    yield ev("task_status", {"task_id": task_id, "status": "completed"})
+                except TimeoutError:
+                    audit.record("error", phase="server", error="worker timeout")
+                    sha = _commit_and_push(
+                        effective_path, task_id,
+                        f"acai: partial work for task {task_id[:8]} (timeout)",
+                    )
+                    if sha:
+                        yield ev("info", {"message": f"Partial work committed: {sha}"})
+                    queue.update(task_id, status=TaskStatus.FAILED, error_log="No worker available (timeout)")
+                    yield ev("error", {"message": "No worker available (timeout waiting for a free worker)."})
+                    yield ev("task_status", {"task_id": task_id, "status": "failed"})
+                except asyncio.CancelledError:
+                    # Client went away: don't leave the task "in progress".
+                    audit.record("error", phase="server", error="client disconnected")
+                    _commit_and_push(
+                        effective_path, task_id,
+                        f"acai: partial work for task {task_id[:8]} (disconnected)",
+                    )
+                    queue.update(task_id, status=TaskStatus.FAILED,
+                                 error_log="Client disconnected during the run")
+                    raise
+                except Exception as exc:
+                    log.exception("task run error for %s", task_id)
+                    error_msg = f"{type(exc).__name__}: {exc}"
+                    audit.record("error", phase="server", error=error_msg)
+                    sha = _commit_and_push(
+                        effective_path, task_id,
+                        f"acai: partial work for task {task_id[:8]} (error)",
+                    )
+                    if sha:
+                        yield ev("info", {"message": f"Partial work committed: {sha}"})
+                    queue.update(task_id, status=TaskStatus.FAILED, error_log=error_msg)
+                    yield ev("error", {"message": error_msg, "traceback": _tb.format_exc()})
+                    yield ev("task_status", {"task_id": task_id, "status": "failed"})
             finally:
                 # Persist the ephemeral conversation to conv_N.json
                 # in the task dir and clean up the tmp directory.
@@ -1225,12 +979,14 @@ def create_router(config: AcaiConfig | None = None,
                 except Exception:
                     log.warning("failed to persist task conversation for %s", task_id, exc_info=True)
                 audit.finalize()
-                yield _sse("done", {"task_id": task_id})
+            yield ev("done", {"task_id": task_id})
 
-        return StreamingResponse(
-            generate(),
-            media_type="text/event-stream",
+        return transport.stream_response(
+            task_events(), transport.negotiate(request),
             headers={"X-Task-Id": task_id, "X-Conversation": conv_id},
+            heartbeat=transport.event("heartbeat", {
+                "task_id": task_id, "status": "in_progress",
+            }),
         )
 
 

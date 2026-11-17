@@ -6,8 +6,7 @@ It is primarily used for standalone tasks (created via ``POST /tasks``
 or internal routing calls) and provides task lineage tracking for the
 UI tree view.
 
-**Note:** Conversation endpoints (``/converse``, ``/think/converse``,
-``/uber/converse``) no longer route through the work queue.  They
+**Note:** Conversation endpoints (``/converse``, ``/uber/converse``) no longer route through the work queue.  They
 use ``TaskGraph`` subclasses that dispatch directly to workers via
 ``LoadBalancer``.  See ``docs/orchestrator.md``.
 

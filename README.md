@@ -103,7 +103,7 @@ for real-time events. It owns:
 | Group | Examples |
 |-------|----------|
 | Conversations | CRUD, history, context stats, inflight check |
-| Chat | `/converse`, `/think/converse`, `/uber/converse`, `/scribe/converse` |
+| Chat | `/converse` (`graph`: `converse`, `think`, `converse_scribe`, `workflow:<id>`; SSE, NDJSON or `/converse/ws` WebSocket), `/uber/converse` |
 | Workflows | CRUD, node-type registry, validate, run |
 | Tasks | CRUD, tree queries |
 | Knowledge | CRUD, search, append |

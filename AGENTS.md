@@ -10,7 +10,8 @@ embeddings.
 | Area | Where | Notes |
 |---|---|---|
 | CLI | `cli/` (argklass, auto-discovered) | `acai uber` = orchestrator + in-process worker (the production entry). Also `orchestrator`, `worker`, `serve`, `mcp`, `knowledge`, `audit` |
-| Server / REST | `orchestrator/server.py` `routes()`, `orchestrator/routes/*` | `POST /agent/converse` → `lb.acquire()` → `tasks.registry.get_graph(kind).run(work)` → SSE |
+| Server / REST | `orchestrator/server.py` `routes()`, `orchestrator/routes/*` | `POST /agent/converse` → `lb.acquire()` → `tasks.registry.get_graph(kind).run(work)` → event stream |
+| Event transport | `orchestrator/transport.py` | Graphs yield transport-free `{"event_type","data"}` dicts. `graph_events()` (meta/error/audit_complete, audit) + `stream_response()` (SSE default, NDJSON via `?transport=ndjson` or `Accept`, sequence `id`s, keepalive every `ACAI_STREAM_KEEPALIVE`=15 s) + `send_ws()`; WebSocket turn endpoint `/agent/converse/ws` (`{"type":"converse",...}` / `{"type":"cancel"}`). Never hand-write SSE in a route |
 | Agent loop | `tasks/graph.py` `TaskGraph` | `prepare()` → `dispatch()` → `_run_with_tools()` (capped by `_MAX_TOOL_ROUNDS=20`), checkpoint/resume, subagent tools, `_try_compress_conversation()` |
 | Graphs | `tasks/{converse,think,converse_scribe,uber}.py`, `tasks/dynamic.py` + `tasks/nodes.py` (JSON workflows) | registry in `tasks/registry.py` |
 | Agents (data) | `agents/<name>/{definition.json,system.j2}` | `AgentDef` in `orchestrator/agent_store.py`. Copy-on-write overrides go in `workspace/agents/`. Workflow-local agents live in `workflows/<wf>/agents/` |
@@ -24,6 +25,18 @@ embeddings.
 | Queue | `queue/work.py` | SQLAlchemy, `workspace/work.db` |
 | UI | `ui/` | React + Vite + Chakra v3 + React Flow |
 | Legacy (broken) | `server/`, `models/`, `retired/` | old Flask model server: wrong imports, many empty files. Don't build on it |
+
+### Event transport rules
+
+- The producer (the graph) runs in **one dedicated task** feeding a bounded queue (`transport.pumped`). Never drive a
+  graph generator with per-step `ensure_future(__anext__())`: steps would run in different tasks, which breaks aiohttp
+  timeouts and contextvars.
+- Never `yield` inside a `finally` of a streaming generator: on client disconnect it raises `RuntimeError` (async
+  generator ignored GeneratorExit). Finalise in `finally`, yield after it.
+- A client disconnect cancels the run. Tool loops resume from their checkpoint on the next turn; task runs are marked
+  failed ("Client disconnected") with partial work committed.
+- Worker ↔ orchestrator (`/llm/complete`, `/tools/call`, sandbox proxy) is still SSE parsed by
+  `orchestrator/iterator.py`. That is an internal protocol, separate from the client transport.
 
 ## Runtime
 
