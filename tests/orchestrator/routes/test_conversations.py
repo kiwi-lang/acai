@@ -1018,15 +1018,16 @@ class TestContextStatsEdgeCases:
 class TestConverseBlueprintDefault:
     """``graph: converse`` runs the built-in converse blueprint when present."""
 
-    def _post(self, mock_deps, mock_audit, tmp_path, with_blueprint, env=None, monkeypatch=None):
+    def _post(self, mock_deps, mock_audit, tmp_path, with_blueprint, env=None, monkeypatch=None,
+              kind="converse"):
         if with_blueprint:
-            d = tmp_path / "builtin" / "converse"
+            d = tmp_path / "builtin" / kind
             d.mkdir(parents=True)
-            (d / "definition.json").write_text(json.dumps({"id": "converse", "name": "Converse"}))
+            (d / "definition.json").write_text(json.dumps({"id": kind, "name": kind}))
         mock_deps.workflows_dir = str(tmp_path / "workflows")
         mock_deps.builtin_wf_dir = str(tmp_path / "builtin")
         if env is not None:
-            monkeypatch.setenv("ACAI_GRAPH_CONVERSE", env)
+            monkeypatch.setenv(f"ACAI_GRAPH_{kind.upper()}", env)
 
         seen = {}
 
@@ -1048,7 +1049,7 @@ class TestConverseBlueprintDefault:
         mock_deps.chat.create.return_value = MagicMock(id="c1")
         with patch("acai.orchestrator.routes.conversations.get_graph", side_effect=fake_get_graph):
             cl = _streaming_client(mock_deps, mock_audit)
-            resp = cl.post("/converse", json={"message": "hello", "graph": "converse"})
+            resp = cl.post("/converse", json={"message": "hello", "graph": kind})
         assert resp.status_code == 200
         return seen
 
@@ -1063,7 +1064,31 @@ class TestConverseBlueprintDefault:
         seen = self._post(mock_deps, mock_audit, tmp_path, with_blueprint=False)
         assert seen["kind"] == "converse"
 
+    def test_think_uses_blueprint(self, mock_deps, mock_audit, tmp_path, monkeypatch):
+        monkeypatch.delenv("ACAI_GRAPH_THINK", raising=False)
+        seen = self._post(mock_deps, mock_audit, tmp_path, with_blueprint=True, kind="think")
+        assert seen["kind"] == "workflow"
+        assert seen["work"]["workflow_spec"]["id"] == "think"
+        assert seen["work"]["workflow_dir"].endswith("think")
+
+    def test_think_env_forces_python_graph(self, mock_deps, mock_audit, tmp_path, monkeypatch):
+        seen = self._post(mock_deps, mock_audit, tmp_path, with_blueprint=True,
+                          env="think", monkeypatch=monkeypatch, kind="think")
+        assert seen["kind"] == "think"
+
     def test_env_forces_python_graph(self, mock_deps, mock_audit, tmp_path, monkeypatch):
         seen = self._post(mock_deps, mock_audit, tmp_path, with_blueprint=True,
                           env="converse", monkeypatch=monkeypatch)
         assert seen["kind"] == "converse"
+
+    def test_think_uses_blueprint(self, mock_deps, mock_audit, tmp_path, monkeypatch):
+        monkeypatch.delenv("ACAI_GRAPH_THINK", raising=False)
+        seen = self._post(mock_deps, mock_audit, tmp_path, with_blueprint=True, kind="think")
+        assert seen["kind"] == "workflow"
+        assert seen["work"]["workflow_spec"]["id"] == "think"
+        assert seen["work"]["workflow_dir"].endswith("think")
+
+    def test_think_env_forces_python_graph(self, mock_deps, mock_audit, tmp_path, monkeypatch):
+        seen = self._post(mock_deps, mock_audit, tmp_path, with_blueprint=True,
+                          env="think", monkeypatch=monkeypatch, kind="think")
+        assert seen["kind"] == "think"

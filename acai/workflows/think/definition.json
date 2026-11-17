@@ -1,0 +1,37 @@
+{
+  "id": "think",
+  "name": "Think",
+  "description": "Think-then-reply turn as a blueprint: compress history near the context limit, a thinker agent streams its reasoning, then the agent answers with that reasoning and its full tool loop. Copy it to tweak the harness.",
+  "nodes": [
+    {"id": "start", "type": "start", "position": {"x": -600, "y": 0},
+     "data": {"label": "Start"}},
+    {"id": "compress", "type": "compress_context", "position": {"x": -300, "y": 0},
+     "data": {"label": "Compress Context"}},
+    {"id": "think", "type": "simple_agent", "position": {"x": 0, "y": 0},
+     "data": {"label": "Thinker", "agent": "thinker", "stream_mode": "reasoning"}},
+    {"id": "reasoning", "type": "reasoning_message", "position": {"x": 300, "y": 0},
+     "data": {"label": "Reasoning Message"}},
+    {"id": "agent", "type": "agent_loop", "position": {"x": 600, "y": 0},
+     "data": {"label": "Agent + Tools", "persist": true}},
+    {"id": "output", "type": "output", "position": {"x": 900, "y": 0},
+     "data": {"label": "Output"}}
+  ],
+  "edges": [
+    {"id": "e-start-compress", "source": "start", "target": "compress",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-compress-think", "source": "compress", "target": "think",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-think-reasoning", "source": "think", "target": "reasoning",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-reasoning-agent", "source": "reasoning", "target": "agent",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-agent-output", "source": "agent", "target": "output",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "d-think-reasoning", "source": "think", "target": "reasoning",
+     "sourceHandle": "data_reasoning", "targetHandle": "data_reasoning", "type": "data"},
+    {"id": "d-reasoning-agent", "source": "reasoning", "target": "agent",
+     "sourceHandle": "data_message", "targetHandle": "data_system_message", "type": "data"},
+    {"id": "d-start-agent", "source": "start", "target": "agent",
+     "sourceHandle": "data_agent", "targetHandle": "data_agent", "type": "data"}
+  ]
+}

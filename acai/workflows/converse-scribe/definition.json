@@ -1,354 +1,55 @@
 {
   "id": "converse-scribe",
   "name": "Converse + Knowledge",
-  "description": "Curates knowledge before replying, then updates the knowledge base after.",
+  "description": "Curator picks knowledge documents, the agent answers with them and its full tool loop, then a scribe silently updates the knowledge base. Blueprint twin of the converse_scribe graph.",
   "nodes": [
-    {
-      "id": "start",
-      "type": "start",
-      "position": {
-        "x": -2631.448918869952,
-        "y": -405.3907079444959
-      },
-      "data": {
-        "label": "Start",
-        "preview_message": "Tell me about milabench in 2 sentences"
-      }
-    },
-    {
-      "id": "curator",
-      "type": "background_agent",
-      "position": {
-        "x": -2058.496271625464,
-        "y": -697.190836421234
-      },
-      "data": {
-        "label": "Curator",
-        "agent": "curator",
-        "phase": "curator"
-      }
-    },
-    {
-      "id": "read_curator",
-      "type": "read_reply",
-      "position": {
-        "x": -1816.3740407723208,
-        "y": -639.5974911452233
-      },
-      "data": {
-        "label": "Read Curator Reply"
-      }
-    },
-    {
-      "id": "load_knowledge",
-      "type": "load_knowledge",
-      "position": {
-        "x": -1569.90199307974,
-        "y": -636.937018666448
-      },
-      "data": {
-        "label": "Load Knowledge"
-      }
-    },
-    {
-      "id": "print_knowledge",
-      "type": "print",
-      "position": {
-        "x": -1229.5034977714138,
-        "y": -635.9090787443903
-      },
-      "data": {
-        "label": "Print Knowledge"
-      }
-    },
-    {
-      "id": "converse",
-      "type": "simple_agent",
-      "position": {
-        "x": -862.8283467288442,
-        "y": -386.9089758880805
-      },
-      "data": {
-        "label": "Simple Agent",
-        "agent": "default"
-      }
-    },
-    {
-      "id": "tool_loop",
-      "type": "tool_followup_loop",
-      "position": {
-        "x": -456.54551205595976,
-        "y": -639.2695019156047
-      },
-      "data": {
-        "label": "Tool Loop",
-        "follow_up": true
-      }
-    },
-    {
-      "id": "append_response",
-      "type": "append",
-      "position": {
-        "x": -100,
-        "y": -500
-      },
-      "data": {
-        "label": "Append Response"
-      }
-    },
-    {
-      "id": "extend_messages",
-      "type": "extend",
-      "position": {
-        "x": 200,
-        "y": -500
-      },
-      "data": {
-        "label": "Extend"
-      }
-    },
-    {
-      "id": "scribe",
-      "type": "background_agent",
-      "position": {
-        "x": 475.9158004206098,
-        "y": -589.0068245325292
-      },
-      "data": {
-        "label": "Scribe",
-        "agent": "scribe",
-        "phase": "scribe"
-      }
-    },
-    {
-      "id": "n_1_monn6fhy",
-      "type": "reply_type",
-      "position": {
-        "x": -2359.1432958532864,
-        "y": -701.6170383181519
-      },
-      "data": {
-        "label": "Reply Type",
-        "fields": "[{\"name\":\"paths\",\"type\":\"str[]\"}]"
-      }
-    }
+    {"id": "start", "type": "start", "position": {"x": -900, "y": 0},
+     "data": {"label": "Start", "preview_message": "Tell me about milabench in 2 sentences"}},
+    {"id": "compress", "type": "compress_context", "position": {"x": -650, "y": 0},
+     "data": {"label": "Compress Context"}},
+    {"id": "paths_format", "type": "reply_type", "position": {"x": -400, "y": 0},
+     "data": {"label": "Reply Type", "fields": "[{\"name\":\"paths\",\"type\":\"str[]\"}]"}},
+    {"id": "curator", "type": "background_agent", "position": {"x": -150, "y": 0},
+     "data": {"label": "Curator", "agent": "curator", "phase": "curator"}},
+    {"id": "read_curator", "type": "read_reply", "position": {"x": 100, "y": 0},
+     "data": {"label": "Read Reply"}},
+    {"id": "load_knowledge", "type": "load_knowledge", "position": {"x": 350, "y": 0},
+     "data": {"label": "Load Knowledge"}},
+    {"id": "agent", "type": "agent_loop", "position": {"x": 600, "y": 0},
+     "data": {"label": "Agent + Tools", "persist": true}},
+    {"id": "scribe", "type": "background_agent", "position": {"x": 850, "y": 0},
+     "data": {"label": "Scribe", "agent": "scribe", "phase": "scribe"}},
+    {"id": "output", "type": "output", "position": {"x": 1100, "y": 0},
+     "data": {"label": "Output"}}
   ],
   "edges": [
-    {
-      "id": "e_start_curator_context",
-      "source": "start",
-      "target": "curator",
-      "sourceHandle": "data_conversation",
-      "targetHandle": "data_context",
-      "type": "data"
-    },
-    {
-      "id": "e_curator_read_exec",
-      "source": "curator",
-      "target": "read_curator",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "e_curator_read_reply",
-      "source": "curator",
-      "target": "read_curator",
-      "sourceHandle": "data_response",
-      "targetHandle": "data_reply",
-      "type": "data"
-    },
-    {
-      "id": "e_read_load_exec",
-      "source": "read_curator",
-      "target": "load_knowledge",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "e_read_load_paths",
-      "source": "read_curator",
-      "target": "load_knowledge",
-      "sourceHandle": "data_paths",
-      "targetHandle": "data_paths",
-      "type": "data"
-    },
-    {
-      "id": "e_load_print_exec",
-      "source": "load_knowledge",
-      "target": "print_knowledge",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "e_load_print_value",
-      "source": "load_knowledge",
-      "target": "print_knowledge",
-      "sourceHandle": "data_knowledge_context",
-      "targetHandle": "data_value",
-      "type": "data"
-    },
-    {
-      "id": "e_print_converse_exec",
-      "source": "print_knowledge",
-      "target": "converse",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "e_start_converse_context",
-      "source": "start",
-      "target": "converse",
-      "sourceHandle": "data_conversation",
-      "targetHandle": "data_context",
-      "type": "data"
-    },
-    {
-      "id": "e_start_converse_agent",
-      "source": "start",
-      "target": "converse",
-      "sourceHandle": "data_agent",
-      "targetHandle": "data_agent",
-      "type": "data"
-    },
-    {
-      "id": "e_load_converse_knowledge",
-      "source": "load_knowledge",
-      "target": "converse",
-      "sourceHandle": "data_knowledge_context",
-      "targetHandle": "data_knowledge_context",
-      "type": "data"
-    },
-    {
-      "id": "e_converse_tool_exec",
-      "source": "converse",
-      "target": "tool_loop",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "e_converse_tool_payload",
-      "source": "converse",
-      "target": "tool_loop",
-      "sourceHandle": "data_payload",
-      "targetHandle": "data_payload",
-      "type": "data"
-    },
-    {
-      "id": "e_converse_tool_response",
-      "source": "converse",
-      "target": "tool_loop",
-      "sourceHandle": "data_response",
-      "targetHandle": "data_response_in",
-      "type": "data"
-    },
-    {
-      "id": "e_converse_tool_calls",
-      "source": "converse",
-      "target": "tool_loop",
-      "sourceHandle": "data_tool_calls",
-      "targetHandle": "data_tool_calls",
-      "type": "data"
-    },
-    {
-      "id": "e_tool_append_exec",
-      "source": "tool_loop",
-      "target": "append_response",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "e_start_append_a",
-      "source": "start",
-      "target": "append_response",
-      "sourceHandle": "data_conversation",
-      "targetHandle": "data_a",
-      "type": "data"
-    },
-    {
-      "id": "e_converse_append_b",
-      "source": "converse",
-      "target": "append_response",
-      "sourceHandle": "data_response",
-      "targetHandle": "data_b",
-      "type": "data"
-    },
-    {
-      "id": "e_append_extend_exec",
-      "source": "append_response",
-      "target": "extend_messages",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "e_append_extend_a",
-      "source": "append_response",
-      "target": "extend_messages",
-      "sourceHandle": "data_result",
-      "targetHandle": "data_a",
-      "type": "data"
-    },
-    {
-      "id": "e_tool_extend_b",
-      "source": "tool_loop",
-      "target": "extend_messages",
-      "sourceHandle": "data_messages",
-      "targetHandle": "data_b",
-      "type": "data"
-    },
-    {
-      "id": "e_extend_scribe_exec",
-      "source": "extend_messages",
-      "target": "scribe",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "e_extend_scribe_context",
-      "source": "extend_messages",
-      "target": "scribe",
-      "sourceHandle": "data_result",
-      "targetHandle": "data_context",
-      "type": "data"
-    },
-    {
-      "id": "xy-edge__startexec_out-n_1_monn6fhyexec_in",
-      "source": "start",
-      "target": "n_1_monn6fhy",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "xy-edge__n_1_monn6fhyexec_out-curatorexec_in",
-      "source": "n_1_monn6fhy",
-      "target": "curator",
-      "sourceHandle": "exec_out",
-      "targetHandle": "exec_in",
-      "type": "exec"
-    },
-    {
-      "id": "xy-edge__n_1_monn6fhydata_format-curatordata_format",
-      "source": "n_1_monn6fhy",
-      "target": "curator",
-      "sourceHandle": "data_format",
-      "targetHandle": "data_format",
-      "type": "data"
-    },
-    {
-      "id": "xy-edge__n_1_monn6fhydata_format-read_curatordata_reply_type",
-      "source": "n_1_monn6fhy",
-      "target": "read_curator",
-      "sourceHandle": "data_format",
-      "targetHandle": "data_reply_type",
-      "type": "data"
-    }
+    {"id": "e-start-compress", "source": "start", "target": "compress",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-compress-format", "source": "compress", "target": "paths_format",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-format-curator", "source": "paths_format", "target": "curator",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-curator-read", "source": "curator", "target": "read_curator",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-read-load", "source": "read_curator", "target": "load_knowledge",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-load-agent", "source": "load_knowledge", "target": "agent",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-agent-scribe", "source": "agent", "target": "scribe",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-scribe-output", "source": "scribe", "target": "output",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "d-format-curator", "source": "paths_format", "target": "curator",
+     "sourceHandle": "data_format", "targetHandle": "data_format", "type": "data"},
+    {"id": "d-format-read", "source": "paths_format", "target": "read_curator",
+     "sourceHandle": "data_format", "targetHandle": "data_reply_type", "type": "data"},
+    {"id": "d-curator-read", "source": "curator", "target": "read_curator",
+     "sourceHandle": "data_response", "targetHandle": "data_reply", "type": "data"},
+    {"id": "d-read-load", "source": "read_curator", "target": "load_knowledge",
+     "sourceHandle": "data_paths", "targetHandle": "data_paths", "type": "data"},
+    {"id": "d-load-agent", "source": "load_knowledge", "target": "agent",
+     "sourceHandle": "data_knowledge_context", "targetHandle": "data_knowledge_context", "type": "data"},
+    {"id": "d-start-agent", "source": "start", "target": "agent",
+     "sourceHandle": "data_agent", "targetHandle": "data_agent", "type": "data"}
   ]
 }

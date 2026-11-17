@@ -20,6 +20,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# Python graph kind -> built-in blueprint that replaces it (see AGENTS.md,
+# "Blueprint parity").  Override per kind with ACAI_GRAPH_<KIND>.
+_BLUEPRINT_GRAPHS = {"converse": "converse", "think": "think",
+                     "converse_scribe": "converse-scribe"}
+
 
 async def _json_body(request: Request) -> dict:
     try:
@@ -151,12 +156,14 @@ def create_conversations_router(
         provider_name = data.get("provider", "auto")
         agent_name = data.get("agent", "") or _default_agent_for_project(project)
         graph_kind = data.get("graph", "converse")
-        if graph_kind == "converse":
-            # The default turn runs as the built-in ``converse`` blueprint
-            # (viewable/editable in the workflow editor).  Set
+        if graph_kind in _BLUEPRINT_GRAPHS:
+            # Graphs with a built-in blueprint twin run as that blueprint
+            # (viewable/editable in the workflow editor).  Set e.g.
             # ACAI_GRAPH_CONVERSE=converse to use the Python graph; it is
             # also the fallback when the blueprint is missing.
-            alias = os.environ.get("ACAI_GRAPH_CONVERSE", "workflow:converse") or "converse"
+            env_key = f"ACAI_GRAPH_{graph_kind.upper()}"
+            alias = (os.environ.get(env_key, f"workflow:{_BLUEPRINT_GRAPHS[graph_kind]}")
+                     or graph_kind)
             if alias.startswith("workflow:"):
                 alias_id = alias[len("workflow:"):]
                 if any(

@@ -159,6 +159,7 @@ class DynamicGraph(TaskGraph):
         # Nodes that own persistence (e.g. ``agent_loop``) report the exact
         # final answer, so pre-tool text streamed earlier isn't saved twice.
         final_override: tuple[str, str] | None = None
+        final_saved = False  # the node already persisted its answer
         current_id: str | None = start["id"]
         max_steps = len(spec.nodes) * 4 + 20
         foreach_stack: list[_ForEachFrame] = []
@@ -358,6 +359,7 @@ class DynamicGraph(TaskGraph):
                     str(node_out.get("_final_text") or ""),
                     str(node_out.get("_final_reasoning") or ""),
                 )
+                final_saved = bool(node_out.get("_final_saved"))
             if node_out.get("_abort"):
                 # The node already reported the error; stop without ``done``.
                 return
@@ -408,10 +410,11 @@ class DynamicGraph(TaskGraph):
 
         # -- persist final response to conversation ----------------------
         if final_override is not None:
-            from acai.tasks.graph import CompletedAcc
-            self._save_response(CompletedAcc(
-                text=final_override[0], reasoning=final_override[1],
-            ))
+            if not final_saved:
+                from acai.tasks.graph import CompletedAcc
+                self._save_response(CompletedAcc(
+                    text=final_override[0], reasoning=final_override[1],
+                ))
             final_text = final_override[0]
         elif final_text and self.conversation:
             msg: dict = {"role": "assistant", "content": final_text}

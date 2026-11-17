@@ -103,24 +103,34 @@ event-sequence parity tests.
      - The README mentions `scheduler/` and `agent-server`, which don't exist.
      - `tests/utils/test_utils.py::test_load_state_dict` was already failing.
      - `tests/unit/test_sandbox_e2e.py` is flaky under xdist but passes when run serially.
-2. **Blueprint parity** (mostly done 2026-11-17)
+2. **Blueprint parity** (done 2026-11-17, except `uber`)
    - `TaskGraph.tool_loop()` in `tasks/graph.py` is the **only** tool-loop implementation. `_run_with_tools` and the
      `tool_followup_loop` / `background_agent` / `agent_loop` nodes all call it. Options: `persist`, `initial_acc`
      (`CompletedAcc`), `event_prefix`, `token_event_type`, `silent_followups`, `follow_up`.
-   - New nodes: `agent_loop` (Agent + Tools), `compress_context`, `retrieve_memory`.
-   - `DynamicGraph` now supports checkpoint resume, `_final_text` (persist the exact answer) and `_abort` outputs.
-   - Built-in blueprint `acai/workflows/converse/`. `tests/tasks/test_blueprint_parity.py` checks it emits the same
-     events and persists the same messages as `ConverseGraph`.
-   - `graph: "converse"` now runs `workflow:converse`. `ACAI_GRAPH_CONVERSE=converse` switches back to the Python
-     graph, which is also the automatic fallback if the blueprint is missing.
+   - New nodes: `agent_loop` (Agent + Tools, with a `system_message` input), `compress_context`, `retrieve_memory`.
+     `agent_loop` with `persist` saves its answer right away (later nodes such as a scribe see it in history).
+     `simple_agent` aborts the workflow on a dispatch error (`abort_on_error`, default on). `read_reply` warns when
+     the reply is not JSON.
+   - `DynamicGraph` supports checkpoint resume and the `_final_text` / `_final_saved` / `_abort` outputs.
+   - Built-in blueprints with parity tests (`tests/tasks/test_blueprint_parity.py`: same client events, same
+     persisted messages as the Python graph, on plain / tool / error turns):
+
+     | `graph` kind | Blueprint | Revert with |
+     |---|---|---|
+     | `converse` | `workflows/converse` | `ACAI_GRAPH_CONVERSE=converse` |
+     | `think` | `workflows/think` (own `agents/thinker`) | `ACAI_GRAPH_THINK=think` |
+     | `converse_scribe` | `workflows/converse-scribe` (own `agents/curator`, `agents/scribe`) | `ACAI_GRAPH_CONVERSE_SCRIBE=converse_scribe` |
+
+     Mapping: `_BLUEPRINT_GRAPHS` in `orchestrator/routes/conversations.py`. A missing blueprint falls back to
+     the Python graph.
+   - `uber` stays Python: it is a single routing call (no tool loop), not a conversation turn.
    - Workflow overrides: `workspace/workflows/<id>/` shadows the built-in with the same id.
    - Outcomes record the node path and which node each tool error came from.
-   - To do: `think` / `converse_scribe` / `uber` blueprints with parity tests; a `write_memory` node; the UI 👍/👎
-     button; retiring the Python graphs.
+   - To do: the UI 👍/👎 button; delete the Python graphs after the blueprints have run in production for a while.
 3. **Memory**
    - Put the index behind one `MemoryIndex` interface with two backends, SQLite (FTS5 + vectors) and LanceDB.
      Pick the default with a retrieval eval (recall@5 / MRR / latency).
-   - Dedupe before writes.
+   - Dedupe before writes, via a `write_memory` node.
    - Ingest lessons and conversation summaries.
 4. **Self-improvement** (itself a blueprint)
    - Turn traces plus `outcome.json` into scores.

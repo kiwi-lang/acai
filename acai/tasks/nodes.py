@@ -850,10 +850,21 @@ class SimpleAgentNode(NodeType):
         stream = ctx.graph.dispatch(payload, stream_mode=stream_mode)
 
         acc = Acc(stream)
+        failed = False
         async for event in acc:
+            if event.get("event_type") == "error":
+                failed = True
+                yield {"type": "event", "data": event}
+                continue
             if stream_mode == "silent":
                 continue
             yield {"type": "event", "data": event}
+
+        if failed and _truthy(ctx.data.get("abort_on_error", True)):
+            # The error was already reported; stop the workflow like the
+            # Python graphs do instead of feeding an empty reply downstream.
+            yield {"type": "output", "data": {"_abort": True}}
+            return
 
         yield {"type": "output", "data": {
             "response": {"role": "assistant", "content": acc.text},
@@ -1410,6 +1421,8 @@ class AgentLoopNode(NodeType):
         Pin.data("data_max_iterations", "max_iterations", Colors.amber, "left",
                  pin_type="string"),
         Pin.data("data_persist", "persist", Colors.pink, "left", pin_type="bool"),
+        Pin.data("data_system_message", "system_message", Colors.purple, "left",
+                 pin_type="message"),
         Pin.data("data_response", "response", Colors.amber, "right",
                  pin_type="message"),
         Pin.data("data_text", "text", Colors.green, "right", pin_type="string"),
@@ -1430,7 +1443,7 @@ class AgentLoopNode(NodeType):
         persist = _truthy(ctx.inputs.get("persist", ctx.data.get("persist", True)))
 
         extra = {k: v for k, v in (_extra_context(ctx) or {}).items()
-                 if k not in ("persist", "max_iterations")}
+                 if k not in ("persist", "max_iterations", "system_message")}
         if not extra.get("knowledge_context"):
             extra.pop("knowledge_context", None)
         try:
@@ -1446,6 +1459,16 @@ class AgentLoopNode(NodeType):
             )}
             yield {"type": "output", "data": {"_abort": True}}
             return
+
+        # Extra system message(s) (e.g. *Reasoning Message*) go right after
+        # the agent's own system prompt.
+        sys_in = ctx.inputs.get("system_message")
+        sys_msgs = [m for m in (sys_in if isinstance(sys_in, list) else [sys_in])
+                    if isinstance(m, dict) and m.get("content")]
+        if sys_msgs:
+            msgs = payload.setdefault("messages", [])
+            pos = 1 if msgs and msgs[0].get("role") == "system" else 0
+            msgs[pos:pos] = sys_msgs
 
         cap = ctx.inputs.get("max_iterations")
         if cap not in (None, ""):
@@ -1475,8 +1498,13 @@ class AgentLoopNode(NodeType):
             "messages": list(result.added) + [{"role": "assistant", "content": text}],
         }
         if persist:
+            # Save now (like the Python graphs) so later nodes — e.g. a
+            # scribe — see the answer in the conversation history.
+            if acc is not None:
+                ctx.graph._save_response(acc)
             out["_final_text"] = text
             out["_final_reasoning"] = reasoning
+            out["_final_saved"] = acc is not None
         yield {"type": "output", "data": out}
 
 
@@ -2022,6 +2050,9 @@ class ReadReplyNode(NodeType):
             parsed = json.loads(raw_json)
         except (json.JSONDecodeError, TypeError):
             log.warning("ReadReply: could not parse JSON from response: %.200s", raw_json)
+            msg = (f"Reply is not valid JSON: {str(raw_json)[:200]}" if str(raw_json).strip()
+                   else "Reply was empty — no structured fields extracted.")
+            yield {"type": "warning", "data": {"node_id": ctx.node_id, "message": msg}}
             parsed = {}
 
         out: dict[str, Any] = {}
