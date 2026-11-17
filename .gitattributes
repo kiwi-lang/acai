@@ -1,0 +1,17 @@
+# Normalize all text files to LF, in the repo and in working trees, on every OS.
+* text=auto eol=lf
+
+# Binary assets: never touch.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.webp binary
+*.pdf  binary
+*.whl  binary
+*.gz   binary
+*.zip  binary
+*.safetensors binary
+*.gguf binary
+.local/bin/* binary
