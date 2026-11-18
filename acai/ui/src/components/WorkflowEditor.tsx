@@ -1073,7 +1073,14 @@ interface ContextMenuProps {
   onClose: () => void;
 }
 
-const CATEGORY_ORDER = ['Flow', 'Agent', 'Data', 'Debug', 'General'];
+const CATEGORY_ORDER = ['Flow', 'Agent', 'Data', 'Memory', 'Improve', 'Debug', 'General'];
+
+/** Known categories in a fixed order, then any others the backend sends (alphabetical). */
+function nodeCategories(): string[] {
+  const present = new Set(_nodeDefs.map(d => d.category || 'General'));
+  const extra = [...present].filter(c => !CATEGORY_ORDER.includes(c)).sort();
+  return [...CATEGORY_ORDER.filter(c => present.has(c)), ...extra];
+}
 
 function ContextMenu({ x, y, flowX, flowY, onAddNode, onClose }: ContextMenuProps) {
   const [openCat, setOpenCat] = useState<string | null>(null);
@@ -1090,7 +1097,7 @@ function ContextMenu({ x, y, flowX, flowY, onAddNode, onClose }: ContextMenuProp
       const cat = def.category || 'General';
       (map[cat] ||= []).push(def);
     }
-    return CATEGORY_ORDER.filter(c => map[c]).map(c => ({ category: c, defs: map[c] }));
+    return nodeCategories().map(c => ({ category: c, defs: map[c] }));
   }, []);
 
   const menuH = grouped.length * 32 + 32;
@@ -2024,7 +2031,7 @@ const WorkflowEditor: FC = () => {
             <Text fontSize="13px" fontWeight="bold" color={C.muted} mb={1} textTransform="uppercase" flexShrink={0}>Nodes</Text>
             <Box overflowY="auto" flex={1} minH={0}>
               <VStack gap={0} align="stretch">
-                {CATEGORY_ORDER.filter(cat => _nodeDefs.some(d => (d.category || 'General') === cat)).map(cat => {
+                {nodeCategories().map(cat => {
                   const isOpen = expandedCat === cat;
                   return (
                     <Box key={cat}>

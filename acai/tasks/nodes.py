@@ -1645,6 +1645,114 @@ class WriteMemoryNode(NodeType):
         }}
 
 
+def _num(value, default, cast=float):
+    try:
+        return cast(value)
+    except (TypeError, ValueError):
+        return default
+
+
+@register
+class LoadTracesNode(NodeType):
+    """Load recent audit runs as normalised traces (see :mod:`acai.improve.traces`).
+
+    Config: ``days`` (0 = all), ``limit`` (default 200), ``agent`` / ``model``
+    filters (also settable through the pins), ``audit_dir`` (defaults to the
+    orchestrator's audit directory).
+    """
+
+    type = "load_traces"
+    label = "Load Traces"
+    accent = Colors.purple
+    description = "Load recent runs from the audit trail"
+    category = "Improve"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_agent", "agent", Colors.amber, "left", pin_type="string"),
+        Pin.data("data_model", "model", Colors.amber, "left", pin_type="string"),
+        Pin.data("data_traces", "traces", Colors.green, "right", pin_type="json"),
+        Pin.data("data_count", "count", Colors.pink, "right", pin_type="any"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        import asyncio
+        import time
+
+        from acai.improve import iter_traces
+
+        audit_cfg = getattr(getattr(ctx.graph, "config", None), "audit", None)
+        audit_dir = str(ctx.data.get("audit_dir") or getattr(audit_cfg, "dir", "") or "")
+        days = _num(ctx.data.get("days"), 0.0)
+        limit = _num(ctx.data.get("limit"), 200, int)
+        agent = str(ctx.inputs.get("agent") or ctx.data.get("agent") or "")
+        model = str(ctx.inputs.get("model") or ctx.data.get("model") or "")
+        since = time.time() - days * 86400 if days > 0 else None
+
+        def load():
+            return [t.as_dict() for t in iter_traces(audit_dir, since=since, limit=limit,
+                                                     agent=agent, model=model)]
+
+        traces = await asyncio.to_thread(load)
+        if not traces:
+            yield {"type": "warning", "data": {
+                "node_id": ctx.node_id, "message": f"Load Traces: no runs in {audit_dir or '(unset)'}"}}
+        yield {"type": "output", "data": {"traces": traces, "count": len(traces)}}
+
+
+@register
+class ScoreTracesNode(NodeType):
+    """Score traces with deterministic rules and summarise per (agent, model).
+
+    ``failures`` lists the non-good runs (trace + score), worst first, for a
+    reflector agent.  ``report`` is markdown; with ``reply`` (default on) it
+    becomes the run's reply.
+    """
+
+    type = "score_traces"
+    label = "Score Traces"
+    accent = Colors.purple
+    description = "Score runs and summarise per agent/model"
+    category = "Improve"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_traces", "traces", Colors.green, "left", pin_type="json",
+                 optional=False),
+        Pin.data("data_summary", "summary", Colors.green, "right", pin_type="json"),
+        Pin.data("data_failures", "failures", Colors.green, "right", pin_type="json"),
+        Pin.data("data_report", "report", Colors.green, "right", pin_type="string"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        from dataclasses import fields
+
+        from acai.improve import Trace, format_report, score_trace, summarize
+
+        names = {f.name for f in fields(Trace)}
+        traces = []
+        for d in ctx.inputs.get("traces") or []:
+            if isinstance(d, Trace):
+                traces.append(d)
+            elif isinstance(d, dict) and d.get("request_id"):
+                traces.append(Trace(**{k: v for k, v in d.items() if k in names}))
+        scored = [(t, score_trace(t)) for t in traces]
+        groups = summarize(scored)
+        report = format_report(groups, scored)
+        failures = [{"trace": t.as_dict(), "score": s.as_dict()}
+                    for t, s in sorted(scored, key=lambda ts: ts[1].value)
+                    if s.label in ("bad", "mixed")]
+        yield {"type": "event", "data": {"event_type": "improve_scores", "data": {
+            "node_id": ctx.node_id, "runs": len(scored),
+            "groups": [g.as_dict() for g in groups]}}}
+        out = {"summary": [g.as_dict() for g in groups], "failures": failures, "report": report}
+        if ctx.data.get("reply", True):
+            yield {"type": "event", "data": {"event_type": "token", "data": {"token": report}}}
+            out["_final_text"] = report
+            out["_final_reasoning"] = ""
+        yield {"type": "output", "data": out}
+
+
 @register
 class LoadKnowledgeNode(NodeType):
     """Load knowledge documents by path and build a knowledge_context string.

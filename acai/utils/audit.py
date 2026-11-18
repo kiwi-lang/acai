@@ -105,6 +105,7 @@ class AuditTrail:
             "compressed": 0,
             "git": None,
             "nodes": [],
+            "waiting": False,
         }
         self._feedback: dict[str, Any] | None = None
 
@@ -174,6 +175,8 @@ class AuditTrail:
                 t["errors"].append(msg)
         elif etype == "done":
             t["done"] = True
+        elif etype == "waiting_for_input":
+            t["waiting"] = True
         elif etype == "context_compressed":
             t["compressed"] += 1
         elif etype in ("git_finalize", "git"):
@@ -184,7 +187,10 @@ class AuditTrail:
         self._feedback = {"rating": int(rating), "comment": comment, "ts": time.time()}
 
     def outcome(self) -> dict[str, Any]:
-        """Summarise the run: ``status`` is ok / limit / error / incomplete."""
+        """Summarise the run: ``status`` is ok / limit / error / waiting / incomplete.
+
+        ``waiting`` means the turn paused on a question to the user.
+        """
         t = self._tally
         if t["limit"] is not None:
             status = "limit"
@@ -192,6 +198,8 @@ class AuditTrail:
             status = "error"
         elif t["done"]:
             status = "ok"
+        elif t.get("waiting"):
+            status = "waiting"
         else:
             status = "incomplete"
         out = {

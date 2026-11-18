@@ -1,0 +1,25 @@
+{
+  "id": "self-improve",
+  "name": "Self-Improve",
+  "description": "Self-improvement loop, first stage: load recent runs from the audit trail and score them with deterministic rules (user 👍/👎, run status, tool errors, test tools), summarised per agent and model. The report is the reply; `failures` feeds a reflector agent in the next stage. Set `days`/`limit`/`agent`/`model` on Load Traces.",
+  "nodes": [
+    {"id": "start", "type": "start", "position": {"x": -600, "y": 0},
+     "data": {"label": "Start"}},
+    {"id": "load", "type": "load_traces", "position": {"x": -300, "y": 0},
+     "data": {"label": "Load Traces", "days": 7, "limit": 500}},
+    {"id": "score", "type": "score_traces", "position": {"x": 0, "y": 0},
+     "data": {"label": "Score Traces", "reply": true}},
+    {"id": "output", "type": "output", "position": {"x": 300, "y": 0},
+     "data": {"label": "Output"}}
+  ],
+  "edges": [
+    {"id": "e-start-load", "source": "start", "target": "load",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-load-score", "source": "load", "target": "score",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-score-output", "source": "score", "target": "output",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "d-load-score", "source": "load", "target": "score",
+     "sourceHandle": "data_traces", "targetHandle": "data_traces", "type": "data"}
+  ]
+}

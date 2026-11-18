@@ -21,6 +21,7 @@ embeddings.
 | Providers | `provider/{config,registry,base,server}.py` | `vllm` / `llamacpp` / unknown → `VLLMAdapter` (OpenAI-compatible); also `openai`, `anthropic`. Tool calling is native only. The tool-call parser is guessed from the model name (`_MODEL_PARSER_MAP`) |
 | Sandbox | `worker/sandbox/{base,container}.py`, `worker/sandbox_proxy.py`, `Containerfile` | rootless Podman `acai-sandbox` image, entrypoint `acai mcp`. bubblewrap/nsjail are stubs |
 | Memory (retrieval) | `memory/` (`index.py` `MemoryIndex`, `sqlite_index.py`, `lance_index.py`, `embed.py`, `chunk.py`, `ingest.py`, `service.py`, `bench.py`), `orchestrator/routes/memory.py`, `tools/memory.py` | Chunked hybrid index (keyword + vector, RRF) over `workspace/knowledge`, agent notes (`workspace/memory/notes/`) and the current project's AGENTS.md/README/docs. Used for every `knowledge_context` (`_auto_knowledge_context` → `memory.service.knowledge_context`, legacy lookup as fallback) |
+| Self-improvement | `improve/` (`traces.py` `Trace`/`iter_traces`, `score.py` `score_trace`/`summarize`/`format_report`, `__main__.py`), nodes `load_traces`/`score_traces`, `workflows/self-improve/` | Audit runs → normalised traces (runs without `outcome.json` are derived from events) → rule-based scores per (agent, model). `python -m acai.improve --dir $ACAI_WORKSPACE/.audit [--days N] [--json]` |
 | Knowledge (documents) | `knowledge/{store,db,vectors}.py`, `tools/knowledge.py` | Markdown files + SQLite tags/PMEST + FTS5 + legacy `VectorStore`. The documents memory indexes; the scribe/curator edit them |
 | Audit | `utils/audit.py` `AuditTrail` | `{audit_dir}/{request_id}/audit.json` + `payload-*.json`. This is the trace source for self-improvement |
 | Queue | `queue/work.py` | SQLAlchemy, `workspace/work.db` |
@@ -178,9 +179,15 @@ event-sequence parity tests.
      instead of creating a new one. Knowledge writes call `memory.mark_stale()` so the next search re-syncs.
    - To do: ingest conversation summaries from compaction;
      a real-embedder bench run; a UI memory page.
-4. **Self-improvement** (itself a blueprint)
-   - Turn traces plus `outcome.json` into scores.
-   - A reflector writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
+4. **Self-improvement** (itself a blueprint; first stage done 2026-11-18)
+   - Done: `acai/improve/` trace store and scorer; `load_traces` → `score_traces` nodes (category
+     Improve) in the `self-improve` blueprint, whose reply is the markdown report.
+   - Score rules: 👍 → 1.0, 👎 → 0.0; status `error` 0.1, `limit` 0.2, `incomplete` 0.3; `ok` = 0.9 −
+     0.6 × tool-error ratio − 0.2 if a test/CI tool errored. `good` ≥ 0.7, `bad` ≤ 0.3. Status `waiting`
+     (turn paused on `interaction_*`, from the `waiting_for_input` event) is `pending` and not averaged.
+   - The running service writes no audits until it is restarted on this code (the June runs in
+     `/opt/work/acai/workspace/.audit` are the only real data: 44 good, 8 pending, 1 bad).
+   - Next: a reflector writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
    - Gate each proposal on an offline eval set before promoting it.
 5. **Inference hub**
    - A read-only milabench catalog with "activate as provider" that keeps the same launch argv and the 0.65 cap.
