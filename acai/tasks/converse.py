@@ -12,12 +12,14 @@ from acai.tasks.graph import Acc, TaskGraph
 log = logging.getLogger(__name__)
 
 
-def _auto_knowledge_context(workspace: str, messages: list[dict], limit: int = 5) -> str:
-    """Run hybrid (vector + FTS) search on the last user message and return context.
+def _auto_knowledge_context(workspace: str, messages: list[dict], limit: int = 5,
+                            *, project: str = "", project_path: str = "") -> str:
+    """Retrieve memory relevant to the last user message, as context text.
 
-    Tries vector search first for semantic matching.  Falls back to FTS
-    if embeddings are not available.  When both are available, uses
-    reciprocal rank fusion to combine results.
+    Uses the hybrid memory index (:mod:`acai.memory.service`: chunked
+    knowledge, notes and project docs; keyword + vector, RRF).  When memory
+    is disabled or fails, falls back to the legacy whole-document lookup
+    (``.knowledge.db`` FTS, plus vectors if an embedding endpoint is set).
     """
     last_user = ""
     for msg in reversed(messages):
@@ -29,6 +31,13 @@ def _auto_knowledge_context(workspace: str, messages: list[dict], limit: int = 5
 
     if not last_user or len(last_user) < 5:
         return ""
+
+    from acai.memory import service as memory
+
+    ctx = memory.knowledge_context(workspace, last_user, limit=limit,
+                                   project=project, project_path=project_path)
+    if ctx is not None:
+        return ctx
 
     knowledge_dir = os.path.join(workspace, "knowledge")
     db_path = os.path.join(knowledge_dir, ".knowledge.db")
@@ -103,7 +112,12 @@ class ConverseGraph(TaskGraph):
             extra_context = None
             messages = self.chat.read(self.conversation) if self.conversation else []
             if messages:
-                kc = _auto_knowledge_context(self.config.workspace, messages)
+                project = work.get("project", "")
+                proj = self.projects.get(project) if project and self.projects else None
+                kc = _auto_knowledge_context(
+                    self.config.workspace, messages, project=project,
+                    project_path=getattr(proj, "path", "") or "",
+                )
                 if kc:
                     extra_context = {"knowledge_context": kc}
 

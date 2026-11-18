@@ -339,7 +339,12 @@ class TestToolStreamHandling:
 
 
 class TestAutoKnowledgeContext:
-    """Unit tests for _auto_knowledge_context failure modes."""
+    """Unit tests for the legacy _auto_knowledge_context path (memory index
+    disabled; the memory path is tested in tests/memory)."""
+
+    @pytest.fixture(autouse=True)
+    def _legacy_path(self, monkeypatch):
+        monkeypatch.setenv("ACAI_MEMORY_ENABLED", "false")
 
     @pytest.fixture
     def knowledge_ws(self, tmp_path):
@@ -406,8 +411,10 @@ class TestAutoKnowledgeContext:
         mock_db_cls.return_value = mock_db
 
         messages = [{"role": "user", "content": "Tell me about chess"}]
-        with patch.dict("sys.modules", {}):
-            result = _auto_knowledge_context(str(tmp_path), messages)
+        # (no ``patch.dict("sys.modules", {})`` here: on exit it unloads
+        # modules first imported inside the block, so acai.knowledge.db gets
+        # imported twice and SQLAlchemy sees two registries in later tests)
+        result = _auto_knowledge_context(str(tmp_path), messages)
         assert result == ""
 
     def test_fts_exception_real_import_returns_empty(self, tmp_path):

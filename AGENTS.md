@@ -20,7 +20,8 @@ embeddings.
 | Skills (data) | `workspace/skills/<ns>/<name>/{tool.json,run.py,README.md}` | `orchestrator/skill_store.py`. Agents can edit them via `tools/skills.py` |
 | Providers | `provider/{config,registry,base,server}.py` | `vllm` / `llamacpp` / unknown → `VLLMAdapter` (OpenAI-compatible); also `openai`, `anthropic`. Tool calling is native only. The tool-call parser is guessed from the model name (`_MODEL_PARSER_MAP`) |
 | Sandbox | `worker/sandbox/{base,container}.py`, `worker/sandbox_proxy.py`, `Containerfile` | rootless Podman `acai-sandbox` image, entrypoint `acai mcp`. bubblewrap/nsjail are stubs |
-| Knowledge / memory | `knowledge/{store,db,vectors}.py`, `tools/knowledge.py` | Markdown files + SQLite tags/PMEST + FTS5 (`knowledge_fts`, BM25) + `VectorStore` (numpy cosine, `.knowledge_vectors.db`, OpenAI `/v1/embeddings`). `converse.py` does hybrid FTS+vector retrieval (RRF) |
+| Memory (retrieval) | `memory/` (`index.py` `MemoryIndex`, `sqlite_index.py`, `lance_index.py`, `embed.py`, `chunk.py`, `ingest.py`, `service.py`, `bench.py`), `orchestrator/routes/memory.py`, `tools/memory.py` | Chunked hybrid index (keyword + vector, RRF) over `workspace/knowledge`, agent notes (`workspace/memory/notes/`) and the current project's AGENTS.md/README/docs. Used for every `knowledge_context` (`_auto_knowledge_context` → `memory.service.knowledge_context`, legacy lookup as fallback) |
+| Knowledge (documents) | `knowledge/{store,db,vectors}.py`, `tools/knowledge.py` | Markdown files + SQLite tags/PMEST + FTS5 + legacy `VectorStore`. The documents memory indexes; the scribe/curator edit them |
 | Audit | `utils/audit.py` `AuditTrail` | `{audit_dir}/{request_id}/audit.json` + `payload-*.json`. This is the trace source for self-improvement |
 | Queue | `queue/work.py` | SQLAlchemy, `workspace/work.db` |
 | UI | `ui/` | React + Vite + Chakra v3 + React Flow |
@@ -61,6 +62,11 @@ embeddings.
 - **Line endings: LF only.** `.gitattributes` (`* text=auto eol=lf`), `.editorconfig`, a pre-commit `mixed-line-ending --fix=lf`
   hook and local `core.autocrlf=input` / `core.eol=lf` enforce it. Never write CRLF.
 - Integration tests live in `tests/integrations/` and need a live model and/or Podman.
+- The memory tests run the Lance backend only when `lancedb` is importable. Install the optional deps into a separate
+  `--target` dir as well, then **delete the copies of packages the venv already has** (numpy, pydantic, …) so they
+  don't shadow the production versions.
+- Never use `patch.dict("sys.modules", {})` in tests: on exit it unloads modules first imported inside the block, and
+  a second import of `acai.knowledge.db` breaks SQLAlchemy in later tests (it only fails under some xdist orderings).
 
 ## Homelab rules (shared machine: read before running anything)
 
@@ -140,11 +146,34 @@ event-sequence parity tests.
    - Workflow overrides: `workspace/workflows/<id>/` shadows the built-in with the same id.
    - Outcomes record the node path and which node each tool error came from.
    - To do: the UI 👍/👎 button; delete the Python graphs after the blueprints have run in production for a while.
-3. **Memory**
-   - Put the index behind one `MemoryIndex` interface with two backends, SQLite (FTS5 + vectors) and LanceDB.
-     Pick the default with a retrieval eval (recall@5 / MRR / latency).
-   - Dedupe before writes, via a `write_memory` node.
-   - Ingest lessons and conversation summaries.
+3. **Memory** (first cut done 2026-11-17; `acai/memory/`)
+   - One `MemoryIndex` interface (`upsert` replaces a document's chunks, `delete`, `search(mode=hybrid|fts|vector,
+     where=…)`, `doc_hashes`, `stats`). Hybrid fusion (RRF) and stop-word handling live in the base class, so
+     backends differ only in storage plus their two primitive searches.
+   - Backends: `sqlite`, the **default** (FTS5 porter + sqlite-vec KNN, numpy fallback without the extension;
+     needs no extra dependency), and `lance` (LanceDB native FTS + vectors; `pip install acai-swarm[memory]`).
+   - Embedders: `hash[:dim]` (deterministic feature hashing, no model; the offline baseline),
+     `openai:<endpoint>|<model>` (vLLM pooling / any `/v1/embeddings`), `local:<model-id>` (transformers from the
+     local cache only, never downloads). Each index records its embedder; a mismatch raises `EmbedderMismatch`.
+     The service keeps one index file per backend+embedder in `workspace/memory/`.
+   - Config: `ACAI_MEMORY_{ENABLED,BACKEND,EMBEDDER,SYNC_INTERVAL,CONTEXT_CHARS,DUP_THRESHOLD}` or `memory:` in
+     `acai.yaml`. Sync is incremental by content hash (at most every `sync_interval` s, on retrieval).
+   - Nodes: `retrieve_memory` (via `_auto_knowledge_context`), `write_memory` (deduplicated note; `status`
+     `stored|duplicate`, event `memory_write`). Tools: `memory_search`, `memory_remember`. REST: `/agent/memory/
+     {stats,search,remember,sync}`.
+   - Benchmark: `python -m acai.memory.bench [--embedders hash,openai:…] [--show-misses]`. It uses the 48 labeled
+     queries in `tests/memory/data/retrieval_queries.json` over the repo docs. Results on 2026-11-17 with `hash-512`:
+     both backends reach R@5 0.98 for hybrid and FTS. SQLite answers in about 1 ms against 10–25 ms for Lance;
+     Lance's index is about 9× smaller (0.8 MB vs 6.7 MB; sqlite-vec preallocates). With the hashing embedder,
+     vector-only search gets R@5 0.83, and that number says nothing about semantic quality. **Re-run with a real
+     embedder (bge-m3 / Qwen3-Embedding) once the GPU is free**, then pick the default embedder.
+   - `tests/memory/test_memory.py` runs one contract suite against `sqlite`, `sqlite-numpy` and `lance` (skipped
+     without lancedb). `test_bench_baseline` is a recall regression gate.
+   - Known limit: dedupe (cosine ≥ 0.92 on note bodies) catches near-identical notes only. A short summary and a
+     long document on the same topic (e.g. the two UNO docs in the live knowledge store) need a semantic
+     embedder, plus a scribe that calls `memory_search` before writing and updates instead of creating.
+   - To do: point the scribe at `memory_search`/`write_memory`; ingest conversation summaries from compaction;
+     a real-embedder bench run; a UI memory page.
 4. **Self-improvement** (itself a blueprint)
    - Turn traces plus `outcome.json` into scores.
    - A reflector writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.

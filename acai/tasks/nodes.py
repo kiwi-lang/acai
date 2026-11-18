@@ -1575,9 +1575,74 @@ class RetrieveMemoryNode(NodeType):
             messages = graph.chat.read(conv) if conv and graph.chat else []
         context = ""
         if messages:
-            workspace = getattr(ctx.graph.config, "workspace", "")
-            context = _auto_knowledge_context(workspace, messages, limit=limit) if workspace else ""
+            graph = ctx.graph
+            workspace = getattr(graph.config, "workspace", "")
+            project = ctx.work.get("project", "")
+            projects = getattr(graph, "projects", None)
+            proj = projects.get(project) if project and projects else None
+            context = _auto_knowledge_context(
+                workspace, messages, limit=limit, project=project,
+                project_path=getattr(proj, "path", "") or "",
+            ) if workspace else ""
         yield {"type": "output", "data": {"knowledge_context": context}}
+
+
+@register
+class WriteMemoryNode(NodeType):
+    """Store a note in memory unless a near-duplicate already exists.
+
+    Writes ``memory/notes/<project|_global>/<name>.md`` and indexes it
+    (see :func:`acai.memory.service.remember`).  ``status`` is ``stored``
+    or ``duplicate`` (then ``duplicate_of`` names the existing entry), so a
+    blueprint can branch on it.
+    """
+
+    type = "write_memory"
+    label = "Write Memory"
+    accent = Colors.cyan
+    description = "Save a deduplicated note to memory"
+    category = "Memory"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_text", "text", Colors.green, "left", pin_type="string",
+                 optional=False),
+        Pin.data("data_name", "name", Colors.amber, "left", pin_type="string"),
+        Pin.data("data_title", "title", Colors.amber, "left", pin_type="string"),
+        Pin.data("data_status", "status", Colors.pink, "right", pin_type="string"),
+        Pin.data("data_doc_id", "doc_id", Colors.cyan, "right", pin_type="string"),
+        Pin.data("data_duplicate_of", "duplicate_of", Colors.cyan, "right",
+                 pin_type="string"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        import asyncio
+
+        from acai.memory import service as memory
+
+        text = ctx.inputs.get("text", ctx.data.get("text", ""))
+        if isinstance(text, dict):  # a message
+            text = text.get("content", "")
+        text = str(text or "").strip()
+        if not text:
+            yield {"type": "warning", "data": {"node_id": ctx.node_id,
+                                                "message": "Write Memory: empty text, nothing stored"}}
+            yield {"type": "output", "data": {"status": "empty", "doc_id": "", "duplicate_of": ""}}
+            return
+        workspace = getattr(ctx.graph.config, "workspace", "")
+        res = await asyncio.to_thread(
+            memory.remember, workspace, text,
+            str(ctx.inputs.get("name") or ctx.data.get("name") or ""),
+            project=ctx.work.get("project", "") or "",
+            title=str(ctx.inputs.get("title") or ctx.data.get("title") or ""),
+        )
+        yield {"type": "event", "data": {"event_type": "memory_write", "data": {
+            "node_id": ctx.node_id, **{k: res.get(k) for k in ("status", "doc_id", "duplicate_of", "score")},
+        }}}
+        yield {"type": "output", "data": {
+            "status": res.get("status", ""), "doc_id": res.get("doc_id", ""),
+            "duplicate_of": res.get("duplicate_of", ""),
+        }}
 
 
 @register

@@ -69,6 +69,12 @@ models = [
     "imageio-ffmpeg",
     "av",
 ]
+memory = [
+    # Optional memory backends (acai/memory): sqlite works without them
+    # (numpy vector scan); sqlite-vec adds KNN in SQLite, lancedb the Lance backend.
+    "sqlite-vec>=0.1.6",
+    "lancedb>=0.25",
+]
 dev = [
     "pytest",
     "pytest-cov",
