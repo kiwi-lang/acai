@@ -45,6 +45,7 @@ def _detect_mode(body: dict) -> tuple[str, str]:
       through to normal tokens so the follow-up loop terminates).
     - Message containing "[error:" → return an error event with the text
       after the colon.
+    - Message containing "[echo]X[/echo]" → return X as a single token.
     - Otherwise → return 3 word tokens.
     """
     messages = body.get("messages", [])
@@ -57,6 +58,8 @@ def _detect_mode(body: dict) -> tuple[str, str]:
             last_user = m.get("content", "")
             break
 
+    if "[echo]" in last_user and "[/echo]" in last_user:
+        return "echo", last_user.split("[echo]", 1)[1].split("[/echo]", 1)[0]
     if "[tool]" in last_user and not has_tool_results:
         return "with-tools", ""
     if "[error:" in last_user:
@@ -80,6 +83,10 @@ async def llm_complete(request: Request):
         mode, error = _detect_mode(body)
 
     async def generate():
+        if mode == "echo":
+            yield _sse_event("token", {"task_id": task_id, "token": error, "index": 0})
+            yield _sse_event("done", {"task_id": task_id})
+            return
         if mode == "with-tools":
             yield _sse_event("token", {"task_id": task_id, "token": "calling tool", "index": 0})
             yield _sse_event("tool_call_delta", {

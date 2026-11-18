@@ -1,0 +1,24 @@
+{
+  "name": "reflector",
+  "description": "reviews low-scoring runs and writes lessons and override proposals",
+  "role": "system",
+  "provider": "auto",
+  "output_format": "messages",
+  "model_overrides": {
+    "temperature": 0.3,
+    "max_tokens": 4096
+  },
+  "tools": [
+    "memory"
+  ],
+  "tool_permissions": [
+    "read"
+  ],
+  "resource_permissions": [
+    "memory:read"
+  ],
+  "max_iterations": 6,
+  "approval_required": false,
+  "uses_sandbox": false,
+  "scope": "global"
+}

@@ -496,6 +496,7 @@ class TaskGraph:
                 if os.path.isfile(tpl_path):
                     with open(tpl_path) as _f:
                         wf_template_src = _f.read()
+            self._last_template_src = wf_template_src
 
             messages = hydrate_task(
                 agent_def,
@@ -606,7 +607,9 @@ class TaskGraph:
             # prompt, which varies with retrieved context).
             try:
                 from dataclasses import asdict
-                tpl = self.agent_store.read_template(agent_def.name) if agent_def else ""
+                tpl = getattr(self, "_last_template_src", None)  # workflow-local agent
+                if tpl is None:
+                    tpl = self.agent_store.read_template(agent_def.name) if agent_def else ""
                 system_text = json.dumps(asdict(agent_def), sort_keys=True, default=str) + (tpl or "")
             except Exception:
                 system_text = "\n".join(

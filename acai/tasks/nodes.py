@@ -1754,6 +1754,123 @@ class ScoreTracesNode(NodeType):
 
 
 @register
+class FormatFailuresNode(NodeType):
+    """Turn scored failures into a digest message for a reflector agent.
+
+    Config: ``max_runs`` (default 10), ``max_chars`` per field (400).
+    """
+
+    type = "format_failures"
+    label = "Format Failures"
+    accent = Colors.purple
+    description = "Digest low-scoring runs for reflection"
+    category = "Improve"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_failures", "failures", Colors.green, "left", pin_type="json",
+                 optional=False),
+        Pin.data("data_summary", "summary", Colors.green, "left", pin_type="json"),
+        Pin.data("data_context", "context", Colors.blue, "right", pin_type="message_list"),
+        Pin.data("data_digest", "digest", Colors.green, "right", pin_type="string"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        from acai.improve.reflect import failure_digest
+
+        failures = [f for f in ctx.inputs.get("failures") or [] if isinstance(f, dict)]
+        digest = failure_digest(
+            failures, ctx.inputs.get("summary") or [],
+            max_runs=_num(ctx.data.get("max_runs"), 10, int),
+            max_chars=_num(ctx.data.get("max_chars"), 400, int),
+        )
+        yield {"type": "output", "data": {
+            "digest": digest, "context": [{"role": "user", "content": digest}]}}
+
+
+@register
+class SaveReflectionNode(NodeType):
+    """Validate a reflector reply; save lessons to memory and queue proposals.
+
+    Lessons go through :func:`acai.memory.service.remember` (deduplicated,
+    retrieved like any memory).  Proposals are stored as ``pending`` under
+    ``workspace/improve/proposals/`` and never applied here.  Items that
+    cite no run from ``failures`` are dropped.  The run's reply becomes
+    ``report`` plus a reflection summary.
+    """
+
+    type = "save_reflection"
+    label = "Save Reflection"
+    accent = Colors.purple
+    description = "Store lessons in memory, queue override proposals"
+    category = "Improve"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_reply", "reply", Colors.blue, "left", pin_type="message",
+                 optional=False),
+        Pin.data("data_failures", "failures", Colors.green, "left", pin_type="json"),
+        Pin.data("data_report", "report", Colors.green, "left", pin_type="string"),
+        Pin.data("data_lessons", "lessons", Colors.green, "right", pin_type="json"),
+        Pin.data("data_proposals", "proposals", Colors.green, "right", pin_type="json"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        import asyncio
+
+        from acai.improve.proposals import ProposalStore
+        from acai.improve.reflect import lesson_note, parse_reflection
+        from acai.memory import service as memory
+
+        reply = ctx.inputs.get("reply", "")
+        text = reply.get("content", "") if isinstance(reply, dict) else str(reply or "")
+        known = {str((f.get("trace") or {}).get("request_id"))
+                 for f in ctx.inputs.get("failures") or [] if isinstance(f, dict)}
+        lessons, proposals, warnings = parse_reflection(text, known)
+        for w in warnings:
+            yield {"type": "warning", "data": {"node_id": ctx.node_id, "message": f"Save Reflection: {w}"}}
+
+        workspace = getattr(ctx.graph.config, "workspace", "")
+        saved_lessons = []
+        for lesson in lessons:
+            name, title, body = lesson_note(lesson)
+            res = await asyncio.to_thread(memory.remember, workspace, body, name, title=title)
+            saved_lessons.append({**lesson, "status": res.get("status", ""),
+                                  "doc_id": res.get("doc_id", ""),
+                                  "duplicate_of": res.get("duplicate_of", "")})
+        store = ProposalStore(workspace)
+        source = getattr(getattr(ctx.graph, "audit", None), "request_id", "") or ""
+        saved_props = []
+        for prop in proposals:
+            p, created = await asyncio.to_thread(store.add, prop, source=source)
+            saved_props.append({"id": p["id"], "created": created, **prop})
+
+        yield {"type": "event", "data": {"event_type": "improve_reflection", "data": {
+            "node_id": ctx.node_id,
+            "lessons": [{k: x[k] for k in ("name", "status", "doc_id")} for x in saved_lessons],
+            "proposals": [{"id": p["id"], "created": p["created"]} for p in saved_props],
+            "warnings": warnings}}}
+
+        lines = ["", "", "**Reflection**", ""]
+        if not saved_lessons and not saved_props:
+            lines.append("No clear pattern; nothing stored.")
+        for x in saved_lessons:
+            state = {"stored": "saved", "duplicate": f"already known ({x['duplicate_of']})"}.get(
+                x["status"], x["status"])
+            lines.append(f"- lesson **{x['title'] or x['name']}**: {state}")
+        for p in saved_props:
+            lines.append(f"- proposal `{p['id']}` for {p['agent']} ({p['kind']}): "
+                         + ("queued for the eval gate" if p["created"] else "already pending"))
+        summary = "\n".join(lines)
+        report = str(ctx.inputs.get("report") or "")
+        yield {"type": "event", "data": {"event_type": "token", "data": {"token": summary}}}
+        yield {"type": "output", "data": {
+            "lessons": saved_lessons, "proposals": saved_props,
+            "_final_text": report + summary, "_final_reasoning": "",
+        }}
+
+
+@register
 class LoadKnowledgeNode(NodeType):
     """Load knowledge documents by path and build a knowledge_context string.
 

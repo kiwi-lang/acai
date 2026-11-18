@@ -187,7 +187,13 @@ event-sequence parity tests.
      (turn paused on `interaction_*`, from the `waiting_for_input` event) is `pending` and not averaged.
    - The running service writes no audits until it is restarted on this code (the June runs in
      `/opt/work/acai/workspace/.audit` are the only real data: 44 good, 8 pending, 1 bad).
-   - Next: a reflector writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
+   - Stage 2 done: when runs score low, the blueprint branches to `format_failures` → `reflector` agent
+     (workflow-local, read-only `memory_search`) → `save_reflection`. Lessons and proposals must cite runs
+     from the digest (`evidence`) or are dropped; proposal kinds are `system_append` and `model_overrides`
+     (whitelisted keys). Lessons are saved with `memory.remember` as `lesson-<model>-<name>`; proposals wait
+     as `pending` in `workspace/improve/proposals/` (`acai/improve/proposals.py`), deduplicated by fingerprint.
+   - Next: the eval gate (replay a mock eval set with the proposal applied, promote if the score holds). After
+     that, a reflector writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
    - Gate each proposal on an offline eval set before promoting it.
 5. **Inference hub**
    - A read-only milabench catalog with "activate as provider" that keeps the same launch argv and the 0.65 cap.
