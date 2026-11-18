@@ -6,7 +6,7 @@
     {"id": "start", "type": "start", "position": {"x": -600, "y": 0},
      "data": {"label": "Start"}},
     {"id": "compress", "type": "compress_context", "position": {"x": -300, "y": 0},
-     "data": {"label": "Compress Context"}},
+     "data": {"label": "Compress Context", "persist": true}},
     {"id": "think", "type": "simple_agent", "position": {"x": 0, "y": 0},
      "data": {"label": "Thinker", "agent": "thinker", "stream_mode": "reasoning"}},
     {"id": "reasoning", "type": "reasoning_message", "position": {"x": 300, "y": 0},
@@ -32,6 +32,10 @@
     {"id": "d-reasoning-agent", "source": "reasoning", "target": "agent",
      "sourceHandle": "data_message", "targetHandle": "data_system_message", "type": "data"},
     {"id": "d-start-agent", "source": "start", "target": "agent",
-     "sourceHandle": "data_agent", "targetHandle": "data_agent", "type": "data"}
+     "sourceHandle": "data_agent", "targetHandle": "data_agent", "type": "data"},
+    {"id": "d-start-compress", "source": "start", "target": "compress",
+     "sourceHandle": "data_conversation", "targetHandle": "data_conversation", "type": "data"},
+    {"id": "d-compress-agent", "source": "compress", "target": "agent",
+     "sourceHandle": "data_context", "targetHandle": "data_history", "type": "data"}
   ]
 }

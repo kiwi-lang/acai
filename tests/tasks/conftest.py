@@ -68,9 +68,15 @@ def _detect_mode(body: dict) -> tuple[str, str]:
     return "tokens", ""
 
 
+#: Bodies of the /llm/complete requests the mock worker received (tests may clear it).
+RECEIVED: list[dict] = []
+
+
 @_worker_app.post("/llm/complete")
 async def llm_complete(request: Request):
     body = await request.json()
+    RECEIVED.append(body)
+    del RECEIVED[:-200]
     task_id = body.get("task_id", "test")
 
     mode_override = body.get("mode", "")
@@ -128,6 +134,13 @@ async def tool_call(request: Request):
 # ======================================================================
 # Fixtures
 # ======================================================================
+
+@pytest.fixture
+def worker_requests():
+    """Bodies of /llm/complete requests the mock worker receives during the test."""
+    RECEIVED.clear()
+    return RECEIVED
+
 
 @pytest.fixture(scope="session")
 def worker_base_url():

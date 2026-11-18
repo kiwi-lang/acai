@@ -454,8 +454,10 @@ class TaskGraph:
 
         * ``extra_context`` — dict of additional variables passed to the
           Jinja2 template via :func:`hydrate_task`.
+        * ``messages`` — conversation history to render instead of the stored
+          conversation (e.g. the output of a *Compress Context* node).
         """
-        from acai.orchestrator.agent_store import hydrate_task, resolve_task
+        from acai.orchestrator.agent_store import fold_tool_history, hydrate_task, resolve_task
 
         with self.audit.span("prepare", phase="prepare", agent=agent_name):
             self._last_work = work
@@ -486,6 +488,9 @@ class TaskGraph:
                 prior_work=work.get("prior_work", []),
             )
             resolved = resolve_task(task_proxy, self.config, self.chat, self.projects)
+            if kwargs.get("messages") is not None:
+                resolved["messages"] = fold_tool_history(
+                    [m for m in kwargs["messages"] if isinstance(m, dict)])
 
             extra_context = kwargs.get("extra_context") or work.get("extra_context")
 

@@ -103,3 +103,96 @@ def test_pins():
     ids = {p.id: p for p in nt.pins}
     assert ids["data_conversation"].side == "left" and ids["data_conversation"].optional
     assert ids["data_context"].side == "right" and ids["data_context"].pin_type == "message_list"
+
+
+# ----------------------------------------------------------------------
+# wired into agent_loop / the converse blueprint
+# ----------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_wired_persist_saves_to_the_run_conversation():
+    g = _make_graph(chat=MagicMock(), conversation="conv-1")
+    _, _, ps = _patched()
+    with ps[0], ps[1], ps[2]:
+        out = await _run(g, inputs={"conversation": CONV}, data={"persist": True})
+    g.chat.write.assert_called_once_with("conv-1", SUMMARY)
+    ev = out[0]["data"]["data"]
+    assert ev["persisted"] is True and ev["conversation"] == "conv-1"
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_history_replaces_stored_conversation():
+    graph = MagicMock()
+    graph.prepare.side_effect = RuntimeError("stop after prepare")
+    graph._error_event.return_value = {"event_type": "error", "data": {}}
+    node = get("agent_loop")
+    ctx = NodeContext(graph=graph, node_id="agent", data={"persist": True},
+                      inputs={"history": SUMMARY, "knowledge_context": "kc"}, work={})
+    [x async for x in node.execute(ctx)]
+    kwargs = graph.prepare.call_args.kwargs
+    assert kwargs["messages"] == SUMMARY
+    assert kwargs["extra_context"] == {"knowledge_context": "kc"}  # history is not a template var
+
+
+def test_prepare_renders_given_messages(tmp_path):
+    import json as _json
+
+    chat = MagicMock()
+    g = _make_graph(chat=chat, conversation="conv-1")
+    conv_file = tmp_path / "conversation.json"
+    conv_file.write_text(_json.dumps([{"role": "user", "content": "STORED"}]))
+    agent_def = MagicMock(system_template="system.j2", output_format="messages", name="x")
+    with patch("acai.orchestrator.agent_store.hydrate_task") as hydrate, \
+            patch.object(g, "agent", return_value=agent_def), \
+            patch.object(g, "_resolve_tools", return_value=(None, "")), \
+            patch.object(g, "_record_run_meta"):
+        hydrate.return_value = [{"role": "user", "content": "x"}]
+        try:
+            g.prepare("x", {"spec_path": str(conv_file)},
+                      messages=[{"role": "user", "content": "GIVEN", "audit_id": "r"}])
+        except Exception:
+            pass
+    resolved = hydrate.call_args.args[2]
+    assert resolved["messages"] == [{"role": "user", "content": "GIVEN"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persist", [True, False])
+async def test_converse_blueprint_sends_compressed_history(persist, load_balancer, chat_store,
+                                                          graph_deps, worker_requests):
+    import json as _json
+    import os
+
+    from acai.tasks.dynamic import DynamicGraph
+    wf = os.path.join(os.path.dirname(__file__), "..", "..", "acai", "workflows", "converse")
+    with open(os.path.join(wf, "definition.json")) as f:
+        spec = _json.load(f)
+    for node in spec["nodes"]:
+        if node["type"] == "compress_context":
+            assert node["data"]["persist"] is True
+            node["data"]["persist"] = persist
+    conv = chat_store.create(title="c")
+    for i in range(10):
+        chat_store.append(conv.id, {"role": "user" if i % 2 == 0 else "assistant",
+                                    "content": f"old turn {i}"})
+    chat_store.append(conv.id, {"role": "user", "content": "latest question"})
+    summary = [{"role": "system", "content": "SUMMARY OF OLD TURNS"},
+               {"role": "user", "content": "latest question"}]
+    work = {"message": "latest question", "conversation": conv.id, "agent": "default",
+            "spec_path": chat_store._msg_path(conv.id), "stream_id": conv.id,
+            "workflow_spec": spec, "workflow_dir": wf}
+    with patch("acai.orchestrator.agent_store.needs_compression", return_value=True), \
+            patch("acai.provider.create_llm"), \
+            patch("acai.orchestrator.agent_store.compress_messages", return_value=(summary, True)):
+        async with load_balancer.acquire() as worker:
+            graph = DynamicGraph.from_work(worker, work, **graph_deps)
+            events = [ev async for ev in graph.run(work)]
+    types = [e["event_type"] for e in events]
+    assert "context_compressed" in types and types[-1] == "done"
+    sent = _json.dumps(worker_requests[-1]["messages"])
+    assert "SUMMARY OF OLD TURNS" in sent and "old turn 3" not in sent
+    stored = chat_store.read(conv.id)
+    if persist:  # kept for the next turn
+        assert stored[0]["content"] == "SUMMARY OF OLD TURNS"
+    else:  # the agent still got the summary, through the history wire
+        assert stored[0]["content"] == "old turn 0"

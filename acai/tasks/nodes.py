@@ -1429,7 +1429,8 @@ class AgentLoopNode(NodeType):
     Any extra wired input (e.g. ``knowledge_context`` from
     *Retrieve Memory*) is passed to the agent template.  With ``persist``
     (default on) tool rows and the final answer are saved to the
-    conversation.
+    conversation.  ``history`` (e.g. from *Compress Context*) replaces the
+    stored conversation as the history the agent sees.
     """
 
     type = "agent_loop"
@@ -1449,6 +1450,8 @@ class AgentLoopNode(NodeType):
         Pin.data("data_persist", "persist", Colors.pink, "left", pin_type="bool"),
         Pin.data("data_system_message", "system_message", Colors.purple, "left",
                  pin_type="message"),
+        Pin.data("data_history", "history", Colors.blue, "left",
+                 pin_type="message_list"),
         Pin.data("data_response", "response", Colors.amber, "right",
                  pin_type="message"),
         Pin.data("data_text", "text", Colors.green, "right", pin_type="string"),
@@ -1469,14 +1472,15 @@ class AgentLoopNode(NodeType):
         persist = _truthy(ctx.inputs.get("persist", ctx.data.get("persist", True)))
 
         extra = {k: v for k, v in (_extra_context(ctx) or {}).items()
-                 if k not in ("persist", "max_iterations", "system_message")}
+                 if k not in ("persist", "max_iterations", "system_message", "history")}
         if not extra.get("knowledge_context"):
             extra.pop("knowledge_context", None)
+        prep_kwargs: dict[str, Any] = {"extra_context": extra} if extra else {}
+        history = ctx.inputs.get("history")
+        if isinstance(history, list):
+            prep_kwargs["messages"] = history
         try:
-            payload = ctx.graph.prepare(
-                agent_name, ctx.work,
-                **({"extra_context": extra} if extra else {}),
-            )
+            payload = ctx.graph.prepare(agent_name, ctx.work, **prep_kwargs)
         except Exception as exc:
             log.exception("agent_loop prepare error")
             yield {"type": "event", "data": ctx.graph._error_event(
@@ -1539,8 +1543,9 @@ class CompressContextNode(NodeType):
     """Summarise old conversation turns when nearing the context window.
 
     * ``conversation`` wired: compresses that message list and returns it on
-      ``context``; nothing is persisted.  Use it to shrink any context before
-      an agent node.
+      ``context``.  Nothing is saved unless ``persist`` is on; turn it on when
+      the input is this run's stored conversation (wired from *Start*) so the
+      summary is kept and not recomputed on every turn.
     * Not wired: compresses the stored conversation of this run and saves the
       result (the default harness behaviour), and returns it on ``context``.
 
@@ -1576,7 +1581,7 @@ class CompressContextNode(NodeType):
         graph = ctx.graph
         given = ctx.inputs.get("conversation")
 
-        if given is not None:  # wired: pure, nothing persisted
+        if given is not None:  # wired
             msgs = [m for m in (given if isinstance(given, list) else [given]) if isinstance(m, dict)]
             try:
                 context, did = await graph.compress_message_list(
@@ -1586,10 +1591,23 @@ class CompressContextNode(NodeType):
                 yield {"type": "warning", "data": {
                     "node_id": ctx.node_id, "message": f"Compress Context: {exc}; passing input through"}}
                 context, did = fold_tool_history(msgs), False
+            conv = getattr(graph, "conversation", "") or ctx.work.get("conversation", "")
+            persisted = False
+            if did and _truthy(ctx.data.get("persist", False)) and conv and getattr(graph, "chat", None):
+                try:
+                    graph.chat.write(conv, context)
+                    persisted = True
+                except Exception:
+                    log.exception("compress_context: cannot save conversation %s", conv)
             if did:
-                yield {"type": "event", "data": {"event_type": "context_compressed", "data": {
-                    "node_id": ctx.node_id, "conversation": "", "persisted": False,
-                    "original_messages": len(msgs), "compressed_messages": len(context)}}}
+                ev = {"event_type": "context_compressed", "data": {
+                    "node_id": ctx.node_id, "conversation": conv if persisted else "",
+                    "persisted": persisted,
+                    "original_messages": len(msgs), "compressed_messages": len(context)}}
+                if persisted:
+                    graph.audit.record("context.compressed", phase="prepare",
+                                       original=len(msgs), compressed=len(context))
+                yield {"type": "event", "data": ev}
             yield {"type": "output", "data": {"context": context, "compressed": did}}
             return
 

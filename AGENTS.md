@@ -130,9 +130,12 @@ event-sequence parity tests.
      `tool_followup_loop` / `background_agent` / `agent_loop` nodes all call it. Options: `persist`, `initial_acc`
      (`CompletedAcc`), `event_prefix`, `token_event_type`, `silent_followups`, `follow_up`.
    - New nodes: `agent_loop` (Agent + Tools, with a `system_message` input), `compress_context`, `retrieve_memory`.
-   - `compress_context`: wire a `conversation` in to get it back compressed on `context` (pure, nothing saved);
-     unwired it compresses and saves the run's stored conversation (the harness default). Config `threshold`,
-     `keep_recent`, `force`. The LLM call runs in a thread (`TaskGraph.compress_message_list`).
+   - `compress_context`: wire a `conversation` in to get it back compressed on `context` (saved only with
+     `persist`); unwired it compresses and saves the run's stored conversation. Config `threshold`,
+     `keep_recent`, `force`, `persist`. The LLM call runs in a thread (`TaskGraph.compress_message_list`).
+     The converse/think/converse-scribe blueprints wire it explicitly: Start.conversation → Compress
+     (`persist: true`) → context → Agent + Tools.history (`prepare(messages=...)` renders that history instead
+     of the stored one).
    - Graph validity: `typecheck` also reports `unknown_handle` (edge on a pin the node no longer has, or on the
      wrong side). Renamed node types are rewritten on load by `nodes.migrate_spec` (`NODE_TYPE_ALIASES`, e.g.
      `agent` → `simple_agent`). `tests/tasks/test_builtin_workflows.py` type-checks and runs every built-in graph,

@@ -6,7 +6,7 @@
     {"id": "start", "type": "start", "position": {"x": -900, "y": 0},
      "data": {"label": "Start", "preview_message": "Tell me about milabench in 2 sentences"}},
     {"id": "compress", "type": "compress_context", "position": {"x": -650, "y": 0},
-     "data": {"label": "Compress Context"}},
+     "data": {"label": "Compress Context", "persist": true}},
     {"id": "paths_format", "type": "reply_type", "position": {"x": -400, "y": 0},
      "data": {"label": "Reply Type", "fields": "[{\"name\":\"paths\",\"type\":\"str[]\"}]"}},
     {"id": "curator", "type": "background_agent", "position": {"x": -150, "y": 0},
@@ -50,6 +50,10 @@
     {"id": "d-load-agent", "source": "load_knowledge", "target": "agent",
      "sourceHandle": "data_knowledge_context", "targetHandle": "data_knowledge_context", "type": "data"},
     {"id": "d-start-agent", "source": "start", "target": "agent",
-     "sourceHandle": "data_agent", "targetHandle": "data_agent", "type": "data"}
+     "sourceHandle": "data_agent", "targetHandle": "data_agent", "type": "data"},
+    {"id": "d-start-compress", "source": "start", "target": "compress",
+     "sourceHandle": "data_conversation", "targetHandle": "data_conversation", "type": "data"},
+    {"id": "d-compress-agent", "source": "compress", "target": "agent",
+     "sourceHandle": "data_context", "targetHandle": "data_history", "type": "data"}
   ]
 }
