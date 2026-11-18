@@ -6,8 +6,8 @@
     { "id": "start", "type": "start", "position": { "x": 50, "y": 180 }, "data": { "label": "Start", "preview_message": "Hi" } },
     { "id": "append", "type": "append", "position": { "x": 280, "y": 180 }, "data": { "label": "Build Context" } },
     { "id": "cond", "type": "condition", "position": { "x": 510, "y": 180 }, "data": { "label": "Is Long?", "expression": "len(input) > 50" } },
-    { "id": "quick", "type": "agent", "position": { "x": 750, "y": 80 }, "data": { "agent": "default", "label": "Quick Reply" } },
-    { "id": "detail", "type": "agent", "position": { "x": 750, "y": 280 }, "data": { "agent": "default", "label": "Detailed Analysis", "prompt_template": "Provide a detailed analysis of: {{context}}" } },
+    { "id": "quick", "type": "simple_agent", "position": { "x": 750, "y": 80 }, "data": { "agent": "default", "label": "Quick Reply" } },
+    { "id": "detail", "type": "simple_agent", "position": { "x": 750, "y": 280 }, "data": { "agent": "default", "label": "Detailed Analysis", "prompt_template": "Provide a detailed analysis of: {{context}}" } },
     { "id": "end_quick", "type": "output", "position": { "x": 1000, "y": 80 }, "data": { "label": "Done (Quick)" } },
     { "id": "end_detail", "type": "output", "position": { "x": 1000, "y": 280 }, "data": { "label": "Done (Detail)" } }
   ],

@@ -283,6 +283,30 @@ def get(type_name: str) -> NodeType | None:
     return _REGISTRY.get(type_name)
 
 
+#: Node types that were renamed: ``old → current``.  Saved graphs that still
+#: use an old name are rewritten on load by :func:`migrate_spec`.
+NODE_TYPE_ALIASES: dict[str, str] = {
+    "agent": "simple_agent",  # pre-2026-05 graphs (context in, response out)
+}
+
+
+def migrate_spec(spec: dict) -> list[str]:
+    """Rewrite renamed node types in a workflow spec, in place.
+
+    Returns a human-readable list of what changed (empty when nothing did).
+    """
+    changes: list[str] = []
+    for node in spec.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        old = node.get("type", "")
+        new = NODE_TYPE_ALIASES.get(old)
+        if new and old not in _REGISTRY:
+            node["type"] = new
+            changes.append(f"{node.get('id', '?')}: {old} → {new}")
+    return changes
+
+
 def all_types() -> list[NodeType]:
     """Return all registered node types (ordered by registration)."""
     return list(_REGISTRY.values())
@@ -1342,8 +1366,10 @@ class OutputNode(NodeType):
     category = "Flow"
     pins = [
         Pin.exec_in(),
+        # Optional: when an agent node already saved the reply (persist) the
+        # output only marks the end of the graph.
         Pin.data("data_response", "stream", Colors.green, "left",
-                 pin_type="any", optional=False),
+                 pin_type="any"),
     ]
 
     async def execute(self, ctx: NodeContext):
@@ -1512,28 +1538,69 @@ class AgentLoopNode(NodeType):
 class CompressContextNode(NodeType):
     """Summarise old conversation turns when nearing the context window.
 
-    Wraps :meth:`TaskGraph._try_compress_conversation` (75% threshold,
-    keeps the system prompt and recent turns, folds tool history into the
-    summary).  No-op when under budget.
+    * ``conversation`` wired: compresses that message list and returns it on
+      ``context``; nothing is persisted.  Use it to shrink any context before
+      an agent node.
+    * Not wired: compresses the stored conversation of this run and saves the
+      result (the default harness behaviour), and returns it on ``context``.
+
+    The oldest turns become one summary message; the system prompt and the
+    last ``keep_recent`` messages stay as they are.  Tool rows are folded into
+    text.  Config: ``threshold`` (share of the context window, default 0.6),
+    ``keep_recent`` (6), ``force`` (compress whenever there is enough history).
+    No-op under budget: ``context`` is then the (folded) input.
     """
 
     type = "compress_context"
     label = "Compress Context"
     accent = Colors.purple
-    description = "Summarise history near the context limit"
+    description = "Summarise a conversation near the context limit"
     category = "Memory"
     pins = [
         Pin.exec_in(),
         Pin.exec_out(),
+        Pin.data("data_conversation", "conversation", Colors.blue, "left",
+                 pin_type="message_list"),
+        Pin.data("data_context", "context", Colors.blue, "right",
+                 pin_type="message_list"),
         Pin.data("data_compressed", "compressed", Colors.pink, "right",
                  pin_type="bool"),
     ]
 
     async def execute(self, ctx: NodeContext):
-        ev = await ctx.graph._try_compress_conversation(ctx.work)
+        from acai.orchestrator.agent_store import fold_tool_history
+
+        force = ctx.data.get("force") in (True, "true", "1", 1)
+        threshold = 0.0 if force else _num(ctx.data.get("threshold"), 0.60)
+        keep_recent = max(0, _num(ctx.data.get("keep_recent"), 6, int))
+        graph = ctx.graph
+        given = ctx.inputs.get("conversation")
+
+        if given is not None:  # wired: pure, nothing persisted
+            msgs = [m for m in (given if isinstance(given, list) else [given]) if isinstance(m, dict)]
+            try:
+                context, did = await graph.compress_message_list(
+                    msgs, threshold=threshold, keep_recent=keep_recent)
+            except Exception as exc:
+                log.exception("compress_context failed")
+                yield {"type": "warning", "data": {
+                    "node_id": ctx.node_id, "message": f"Compress Context: {exc}; passing input through"}}
+                context, did = fold_tool_history(msgs), False
+            if did:
+                yield {"type": "event", "data": {"event_type": "context_compressed", "data": {
+                    "node_id": ctx.node_id, "conversation": "", "persisted": False,
+                    "original_messages": len(msgs), "compressed_messages": len(context)}}}
+            yield {"type": "output", "data": {"context": context, "compressed": did}}
+            return
+
+        ev = await graph._try_compress_conversation(
+            ctx.work, threshold=threshold, keep_recent=keep_recent)
         if ev:
             yield {"type": "event", "data": ev}
-        yield {"type": "output", "data": {"compressed": bool(ev)}}
+        conv = getattr(graph, "conversation", "") or ctx.work.get("conversation", "")
+        stored = graph.chat.read(conv) if conv and getattr(graph, "chat", None) else []
+        yield {"type": "output", "data": {"context": fold_tool_history(stored),
+                                          "compressed": bool(ev)}}
 
 
 @register

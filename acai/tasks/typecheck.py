@@ -7,6 +7,8 @@ Walks every node and edge in a workflow spec and reports diagnostics:
   and no inline default value.
 * **unknown_node_type** — a node's ``type`` is not in the registry.
 * **dangling_edge** — an edge references a node id that doesn't exist.
+* **unknown_handle** — an edge starts or ends on a pin the node type does
+  not have (renamed/removed pin), or on the wrong side of the node.
 * **missing_exec** — a node that requires exec_in has none connected.
 * **orphan_node** — a non-start node has no exec path reaching it.
 
@@ -21,7 +23,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from acai.tasks.nodes import Pin, get as get_node_type
+from acai.tasks.nodes import Pin, get as get_node_type, migrate_spec
 
 log = logging.getLogger(__name__)
 
@@ -128,6 +130,7 @@ def typecheck(
     workflow_dir:
         Optional workflow directory path for resolving workflow-local agents.
     """
+    migrate_spec(spec)
     nodes_list: list[dict] = spec.get("nodes", [])
     edges_list: list[dict] = spec.get("edges", [])
     nodes_by_id: dict[str, dict] = {n["id"]: n for n in nodes_list}
@@ -166,6 +169,30 @@ def typecheck(
                     f"Edge '{eid}' references missing node "
                     f"'{src_id if src_id not in nodes_by_id else tgt_id}'"
                 ),
+            })
+
+    # ── 2b. edges on pins the node does not have ─────────────────
+    for edge in edges_list:
+        eid = edge.get("id", "")
+        for end, side in (("source", "right"), ("target", "left")):
+            node = nodes_by_id.get(edge.get(end, ""))
+            if node is None:
+                continue
+            nt = get_node_type(node.get("type", ""))
+            if nt is None:
+                continue  # already reported as unknown_node_type
+            handle = edge.get(f"{end}Handle", "") or ""
+            pin = _find_pin(nt, handle, node, spec, **ctx)
+            if pin is not None and pin.side == side:
+                continue
+            problem = (f"has no pin '{handle}'" if pin is None
+                       else f"pin '{handle}' is an {'input' if pin.side == 'left' else 'output'}")
+            diags.append({
+                "severity": "error",
+                "code": "unknown_handle",
+                "edge_id": eid,
+                "node_id": node["id"],
+                "message": f"Edge '{eid}': {_node_label(node)} ({node.get('type')}) {problem}",
             })
 
     # ── 3. type mismatches on data edges ─────────────────────────

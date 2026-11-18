@@ -12,6 +12,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from acai.orchestrator import transport
+from acai.tasks.nodes import migrate_spec
 
 if TYPE_CHECKING:
     from acai.orchestrator.routes import RouterDeps
@@ -124,12 +125,14 @@ def create_workflows_router(
         if os.path.isfile(user_path):
             with open(user_path) as f:
                 spec = json.load(f)
+            migrate_spec(spec)
             spec["builtin"] = False
             return spec
         builtin_path = os.path.join(_builtin_wf_dir, workflow_id, "definition.json")
         if os.path.isfile(builtin_path):
             with open(builtin_path) as f:
                 spec = json.load(f)
+            migrate_spec(spec)
             spec["builtin"] = True
             return spec
         return JSONResponse({"error": "not found"}, status_code=404)

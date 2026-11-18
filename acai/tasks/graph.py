@@ -1773,52 +1773,63 @@ class TaskGraph:
     # Context compression
     # ------------------------------------------------------------------
 
-    async def _try_compress_conversation(self, work: dict) -> dict | None:
-        """Attempt to compress the conversation if it's approaching the context limit.
+    async def compress_message_list(
+        self, messages: list[dict], *, threshold: float = 0.60, keep_recent: int = 6,
+    ) -> tuple[list[dict], bool]:
+        """Summarise old turns of *messages* when they exceed *threshold* of the
+        active provider's context window → ``(messages, compressed)``.
 
-        Calls the LLM to summarize old messages, then updates the
-        conversation on disk so subsequent reads get the compressed
-        version.  Returns an SSE event dict if compression occurred,
-        or ``None`` if skipped.
+        Tool rows are folded into text first (as for prompts), so the summary
+        keeps what the agent learned from its tools.  Pure: nothing is
+        persisted.  The LLM call runs in a thread so the event loop keeps
+        streaming.  ``threshold=0`` compresses whenever there is more than
+        *keep_recent* + 2 messages.
         """
+        import asyncio
+
         from acai.orchestrator.agent_store import (
             compress_messages, fold_tool_history, needs_compression,
         )
         from acai.provider import create_llm
 
+        eligible = fold_tool_history(list(messages or []))
+        if not eligible:
+            return eligible, False
+        active_prov = self.config.active_provider()
+        ctx_window = active_prov.context_window or 128000
+        if not needs_compression(eligible, ctx_window, threshold=threshold, keep_recent=keep_recent):
+            return eligible, False
+        llm = create_llm(active_prov)
+        return await asyncio.to_thread(
+            compress_messages, eligible, ctx_window, llm,
+            threshold=threshold, keep_recent=keep_recent,
+        )
+
+    async def _try_compress_conversation(self, work: dict, *, threshold: float = 0.60,
+                                         keep_recent: int = 6) -> dict | None:
+        """Compress the stored conversation if it's approaching the context limit.
+
+        Uses :meth:`compress_message_list`, then replaces the conversation on
+        disk so subsequent reads get the compressed version.  Returns a
+        ``context_compressed`` event dict if compression occurred, or ``None``.
+        """
         conv = self.conversation or work.get("conversation", "")
         if not conv:
             return None
-
         messages = self.chat.read(conv)
         if not messages:
             return None
 
-        active_prov = self.config.active_provider()
-        ctx_window = active_prov.context_window or 128000
-
-        # Fold display-only tool rows into text (same as resolve_task) so the
-        # summary keeps what the agent learned from its tools.
-        eligible = fold_tool_history(messages)
-
-        if not needs_compression(eligible, ctx_window):
-            return None
-
-        log.info("Proactive compression starting for conversation %s", conv)
-
         try:
-            llm = create_llm(active_prov)
-            compressed, did_compress = compress_messages(
-                eligible, ctx_window, llm,
-            )
+            compressed, did_compress = await self.compress_message_list(
+                messages, threshold=threshold, keep_recent=keep_recent)
         except Exception:
             log.exception("Compression failed for conversation %s", conv)
             return None
-
         if not did_compress:
             return None
+        log.info("Compressed conversation %s: %d → %d messages", conv, len(messages), len(compressed))
 
-        # Persist the compressed conversation (replace full history)
         try:
             self.chat.write(conv, compressed)
         except Exception:
@@ -1829,7 +1840,7 @@ class TaskGraph:
             "event_type": "context_compressed",
             "data": {
                 "conversation": conv,
-                "original_messages": len(eligible),
+                "original_messages": len(messages),
                 "compressed_messages": len(compressed),
             },
         }
@@ -1838,7 +1849,7 @@ class TaskGraph:
 
         self.audit.record(
             "context.compressed", phase="prepare",
-            original=len(eligible), compressed=len(compressed),
+            original=len(messages), compressed=len(compressed),
         )
         return ev
 

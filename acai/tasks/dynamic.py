@@ -44,6 +44,7 @@ class WorkflowSpec:
                  "_node_map", "_adj", "_in_edges")
 
     def __init__(self, raw: dict):
+        node_registry.migrate_spec(raw)  # renamed node types in old graphs
         self.id: str = raw.get("id", "")
         self.name: str = raw.get("name", self.id)
         self.description: str = raw.get("description", "")
