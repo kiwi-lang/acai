@@ -95,7 +95,7 @@
       "id": "xy-edge__startdata_conversation-n_3_mo4w6j75data_a",
       "source": "start",
       "target": "n_3_mo4w6j75",
-      "sourceHandle": "data_conversation",
+      "sourceHandle": "data_history",
       "targetHandle": "data_a",
       "type": "data"
     },

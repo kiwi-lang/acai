@@ -18,7 +18,7 @@
     { "id": "e4", "source": "cond",   "target": "quick",      "sourceHandle": "exec_false",       "targetHandle": "exec_in",       "type": "exec" },
     { "id": "e5", "source": "quick",  "target": "end_quick",  "sourceHandle": "exec_out",         "targetHandle": "exec_in",       "type": "exec" },
     { "id": "e6", "source": "detail", "target": "end_detail", "sourceHandle": "exec_out",         "targetHandle": "exec_in",       "type": "exec" },
-    { "id": "d1", "source": "start",  "target": "append",     "sourceHandle": "data_conversation","targetHandle": "data_a",         "type": "data" },
+    { "id": "d1", "source": "start",  "target": "append",     "sourceHandle": "data_history","targetHandle": "data_a",         "type": "data" },
     { "id": "d2", "source": "start",  "target": "append",     "sourceHandle": "data_message",     "targetHandle": "data_b",         "type": "data" },
     { "id": "d3", "source": "append", "target": "cond",       "sourceHandle": "data_result",      "targetHandle": "data_value",     "type": "data" },
     { "id": "d4", "source": "append", "target": "quick",      "sourceHandle": "data_result",      "targetHandle": "data_context",   "type": "data" },

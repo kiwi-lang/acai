@@ -110,14 +110,44 @@ def test_pins():
 # ----------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_wired_persist_saves_to_the_run_conversation():
+async def test_wired_persist_keeps_this_turns_message():
+    turn = {"role": "user", "content": "new question"}
     g = _make_graph(chat=MagicMock(), conversation="conv-1")
+    g.chat.read.return_value = CONV + [turn]  # stored = history + this turn
     _, _, ps = _patched()
     with ps[0], ps[1], ps[2]:
         out = await _run(g, inputs={"conversation": CONV}, data={"persist": True})
-    g.chat.write.assert_called_once_with("conv-1", SUMMARY)
+    g.chat.write.assert_called_once_with("conv-1", SUMMARY + [turn])
     ev = out[0]["data"]["data"]
     assert ev["persisted"] is True and ev["conversation"] == "conv-1"
+
+
+@pytest.mark.asyncio
+async def test_wired_persist_refuses_unrelated_input():
+    g = _make_graph(chat=MagicMock(), conversation="conv-1")
+    g.chat.read.return_value = [{"role": "user", "content": "something else"}]
+    _, _, ps = _patched()
+    with ps[0], ps[1], ps[2]:
+        out = await _run(g, inputs={"conversation": CONV}, data={"persist": True})
+    g.chat.write.assert_not_called()
+    assert any(o["type"] == "warning" and "not saved" in o["data"]["message"] for o in out)
+    assert out[-1]["data"] == {"context": SUMMARY, "compressed": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored,history_len", [
+    ([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+      {"role": "user", "content": "hi"}], 2),
+    ([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}], 2),
+    ([], 0),
+])
+async def test_start_history_excludes_this_turn(stored, history_len):
+    graph = MagicMock(conversation="conv-1")
+    graph.chat.read.return_value = stored
+    ctx = NodeContext(graph=graph, node_id="start", data={}, inputs={}, work={"message": "hi"})
+    out = [x async for x in get("start").execute(ctx)][-1]["data"]
+    assert out["conversation"] == stored and out["history"] == stored[:history_len]
+    assert out["message"] == {"role": "user", "content": "hi"}
 
 
 @pytest.mark.asyncio
@@ -176,23 +206,27 @@ async def test_converse_blueprint_sends_compressed_history(persist, load_balance
         chat_store.append(conv.id, {"role": "user" if i % 2 == 0 else "assistant",
                                     "content": f"old turn {i}"})
     chat_store.append(conv.id, {"role": "user", "content": "latest question"})
-    summary = [{"role": "system", "content": "SUMMARY OF OLD TURNS"},
-               {"role": "user", "content": "latest question"}]
+    summary = [{"role": "system", "content": "SUMMARY OF OLD TURNS"}]
     work = {"message": "latest question", "conversation": conv.id, "agent": "default",
             "spec_path": chat_store._msg_path(conv.id), "stream_id": conv.id,
             "workflow_spec": spec, "workflow_dir": wf}
     with patch("acai.orchestrator.agent_store.needs_compression", return_value=True), \
             patch("acai.provider.create_llm"), \
-            patch("acai.orchestrator.agent_store.compress_messages", return_value=(summary, True)):
+            patch("acai.orchestrator.agent_store.compress_messages",
+                  return_value=(summary, True)) as compress:
         async with load_balancer.acquire() as worker:
             graph = DynamicGraph.from_work(worker, work, **graph_deps)
             events = [ev async for ev in graph.run(work)]
     types = [e["event_type"] for e in events]
     assert "context_compressed" in types and types[-1] == "done"
+    compressed_input = compress.call_args.args[0]
+    assert all("latest question" not in m["content"] for m in compressed_input)  # Start.history
     sent = _json.dumps(worker_requests[-1]["messages"])
     assert "SUMMARY OF OLD TURNS" in sent and "old turn 3" not in sent
+    assert sent.count("latest question") == 1  # appended once, by Append Message
     stored = chat_store.read(conv.id)
-    if persist:  # kept for the next turn
+    if persist:  # kept for the next turn, this turn's message after the summary
         assert stored[0]["content"] == "SUMMARY OF OLD TURNS"
+        assert stored[1] == {"role": "user", "content": "latest question"}
     else:  # the agent still got the summary, through the history wire
         assert stored[0]["content"] == "old turn 0"

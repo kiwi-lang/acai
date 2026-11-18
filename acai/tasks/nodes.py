@@ -409,11 +409,12 @@ class StartNode(NodeType):
     type = "start"
     label = "Start"
     accent = Colors.green
-    description = "Entry point"
     category = "Flow"
     pins = [
         Pin.exec_out(),
         Pin.data("data_conversation", "conversation", Colors.blue, "right",
+                 pin_type="message_list"),
+        Pin.data("data_history", "history", Colors.blue, "right",
                  pin_type="message_list"),
         Pin.data("data_message", "message", Colors.amber, "right",
                  pin_type="message"),
@@ -422,6 +423,8 @@ class StartNode(NodeType):
         Pin.data("data_model", "model", Colors.cyan, "right",
                  pin_type="string"),
     ]
+    description = ("Entry point. conversation = everything stored, including this turn's "
+                   "message; history = the turns before it (append message to rebuild).")
 
     async def execute(self, ctx: NodeContext):
         msg_text = (ctx.work.get("message", "")
@@ -433,9 +436,16 @@ class StartNode(NodeType):
         if conv_id and hasattr(ctx.graph, "chat"):
             conversation = list(ctx.graph.chat.read(conv_id))
 
+        # The route stores the user's message before the graph runs.
+        history = conversation
+        if (conversation and conversation[-1].get("role") == "user"
+                and conversation[-1].get("content") == msg_text):
+            history = conversation[:-1]
+
         yield {"type": "output", "data": {
             "message": message,
             "conversation": conversation,
+            "history": history,
             "agent": ctx.agent_name,
             "model": ctx.model,
         }}
@@ -1544,8 +1554,9 @@ class CompressContextNode(NodeType):
 
     * ``conversation`` wired: compresses that message list and returns it on
       ``context``.  Nothing is saved unless ``persist`` is on; turn it on when
-      the input is this run's stored conversation (wired from *Start*) so the
-      summary is kept and not recomputed on every turn.
+      the input is this run's stored conversation or its start (*Start*
+      ``history``/``conversation``) so the summary is kept and not recomputed
+      on every turn.  Stored messages after the input are kept.
     * Not wired: compresses the stored conversation of this run and saves the
       result (the default harness behaviour), and returns it on ``context``.
 
@@ -1594,9 +1605,18 @@ class CompressContextNode(NodeType):
             conv = getattr(graph, "conversation", "") or ctx.work.get("conversation", "")
             persisted = False
             if did and _truthy(ctx.data.get("persist", False)) and conv and getattr(graph, "chat", None):
+                # The input must be the start of the stored conversation (e.g.
+                # Start.history); stored messages after it (this turn's
+                # message) are kept after the summary.
                 try:
-                    graph.chat.write(conv, context)
-                    persisted = True
+                    stored = graph.chat.read(conv)
+                    if [(m.get("role"), m.get("content")) for m in stored[:len(msgs)]] == \
+                            [(m.get("role"), m.get("content")) for m in msgs]:
+                        graph.chat.write(conv, list(context) + list(stored[len(msgs):]))
+                        persisted = True
+                    else:
+                        yield {"type": "warning", "data": {"node_id": ctx.node_id, "message":
+                               "Compress Context: input is not the stored conversation; not saved"}}
                 except Exception:
                     log.exception("compress_context: cannot save conversation %s", conv)
             if did:

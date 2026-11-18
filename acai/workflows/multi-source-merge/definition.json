@@ -152,7 +152,7 @@
       "id": "d1",
       "source": "start",
       "target": "append_ctx",
-      "sourceHandle": "data_conversation",
+      "sourceHandle": "data_history",
       "targetHandle": "data_a",
       "type": "data"
     },

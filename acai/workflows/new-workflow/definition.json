@@ -119,7 +119,7 @@
       "id": "xy-edge__startdata_conversation-n_5_moj73vrjdata_a",
       "source": "start",
       "target": "n_5_moj73vrj",
-      "sourceHandle": "data_conversation",
+      "sourceHandle": "data_history",
       "targetHandle": "data_a",
       "type": "data"
     },

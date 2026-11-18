@@ -133,9 +133,15 @@ event-sequence parity tests.
    - `compress_context`: wire a `conversation` in to get it back compressed on `context` (saved only with
      `persist`); unwired it compresses and saves the run's stored conversation. Config `threshold`,
      `keep_recent`, `force`, `persist`. The LLM call runs in a thread (`TaskGraph.compress_message_list`).
-     The converse/think/converse-scribe blueprints wire it explicitly: Start.conversation → Compress
-     (`persist: true`) → context → Agent + Tools.history (`prepare(messages=...)` renders that history instead
-     of the stored one).
+     The converse/think/converse-scribe blueprints wire it explicitly: Start.history → Compress
+     (`persist: true`) → context → Append Message (+ Start.message) → Agent + Tools.history
+     (`prepare(messages=...)` renders that history instead of the stored one). With `persist`, stored
+     messages after the input (this turn's message) are kept after the summary; an input that is not the
+     start of the stored conversation is not saved.
+   - Start outputs `conversation` (everything stored, including this turn's message, which the route saves
+     before the graph runs) and `history` (the turns before it). Append `message` to `history`, never to
+     `conversation` (that sent the message twice in plan-code-verify, branch-by-length, multi-source-merge,
+     new-workflow and think-then-reply until 2026-11-18).
    - Graph validity: `typecheck` also reports `unknown_handle` (edge on a pin the node no longer has, or on the
      wrong side). Renamed node types are rewritten on load by `nodes.migrate_spec` (`NODE_TYPE_ALIASES`, e.g.
      `agent` → `simple_agent`). `tests/tasks/test_builtin_workflows.py` type-checks and runs every built-in graph,

@@ -144,7 +144,7 @@
       "id": "d1",
       "source": "start",
       "target": "append",
-      "sourceHandle": "data_conversation",
+      "sourceHandle": "data_history",
       "targetHandle": "data_a",
       "type": "data"
     },
