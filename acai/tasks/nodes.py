@@ -1976,6 +1976,110 @@ class SaveReflectionNode(NodeType):
 
 
 @register
+class EvalGateNode(NodeType):
+    """Test pending proposals on the offline eval suite before they can be applied.
+
+    For each pending proposal (up to ``max_proposals``) the eval cases for its
+    agent run twice through the ``converse`` workflow on this run's worker:
+    once with the current agent, once with the candidate (a private agent
+    store; live conversations never see it).  Eval runs have no audit trail,
+    and tools are off unless ``use_tools`` is set.
+
+    Decisions (see :func:`acai.improve.evals.gate`): **accepted** (no case
+    regressed, mean score held), **rejected**, or **inconclusive** (nothing
+    passed either way; the proposal stays pending).  Nothing is applied
+    unless ``auto_apply`` is ``model_overrides``, and then only for accepted
+    ``model_overrides`` proposals; prompt changes always wait for a person
+    (``POST /improve/proposals/{id}/apply``).
+
+    Config: ``max_proposals`` (3), ``tolerance`` (0.0), ``auto_apply``
+    (``off``), ``use_tools`` (off), ``evals_dir`` (extra case directory).
+    """
+
+    type = "eval_gate"
+    label = "Eval Gate"
+    accent = Colors.purple
+    description = "Test pending proposals on the eval suite"
+    category = "Improve"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_results", "results", Colors.green, "right", pin_type="json"),
+    ]
+
+    async def execute(self, ctx: NodeContext):  # noqa: C901
+        import asyncio
+        import os
+        import tempfile
+
+        from acai.improve import evals
+        from acai.improve.candidate import CandidateError, apply_proposal, candidate_store
+        from acai.improve.proposals import ProposalStore
+
+        graph = ctx.graph
+        workspace = getattr(graph.config, "workspace", "")
+        store = ProposalStore(workspace)
+        pending = store.list("pending")[:max(0, _num(ctx.data.get("max_proposals"), 3, int))]
+        if not pending:
+            text = "\n\n**Eval gate**: no pending proposals."
+            yield {"type": "event", "data": {"event_type": "token", "data": {"token": text}}}
+            yield {"type": "output", "data": {"results": [], "_final_append": text}}
+            return
+
+        cases = evals.load_cases(evals.BUILTIN_EVALS, os.path.join(workspace, "improve", "evals"),
+                                 str(ctx.data.get("evals_dir") or ""))
+        runner = evals.graph_runner(
+            graph.worker, config=graph.config, projects=getattr(graph, "projects", None),
+            tool_registry=graph.tool_registry if _truthy(ctx.data.get("use_tools", False)) else None)
+        tolerance = _num(ctx.data.get("tolerance"), 0.0)
+        auto_apply = str(ctx.data.get("auto_apply") or "off")
+        base = graph.agent_store
+        baselines: dict[str, list] = {}
+        results, lines = [], ["", "", "**Eval gate**", ""]
+
+        for p in pending:
+            agent = p.get("agent", "")
+            agent_cases = evals.cases_for(cases, agent)
+            yield {"type": "event", "data": {"event_type": "improve_gate_start", "data": {
+                "node_id": ctx.node_id, "proposal": p["id"], "cases": len(agent_cases)}}}
+            try:
+                if agent not in baselines:
+                    baselines[agent] = await evals.run_suite(runner, agent_cases, base, agent=agent)
+                with tempfile.TemporaryDirectory(prefix="acai-candidate-") as tmp:
+                    cstore = await asyncio.to_thread(candidate_store, base, p, tmp)
+                    cand = await evals.run_suite(runner, agent_cases, cstore, agent=agent)
+            except CandidateError as exc:
+                store.set_status(p["id"], "rejected", note=str(exc))
+                results.append({"id": p["id"], "decision": "rejected", "reason": str(exc)})
+                lines.append(f"- `{p['id']}`: rejected ({exc})")
+                continue
+            decision, reason = evals.gate(baselines[agent], cand, tolerance=tolerance)
+            record = {"decision": decision, "reason": reason,
+                      "baseline": evals.mean(baselines[agent]), "candidate": evals.mean(cand),
+                      "cases": {"baseline": [r.as_dict() for r in baselines[agent]],
+                                "candidate": [r.as_dict() for r in cand]}}
+            store.update(p["id"], eval=record)
+            status = {"accepted": "accepted", "rejected": "rejected"}.get(decision, "pending")
+            if status != "pending":
+                store.set_status(p["id"], status, note=reason)
+            if (decision == "accepted" and auto_apply == "model_overrides"
+                    and p.get("kind") == "model_overrides"):
+                await asyncio.to_thread(apply_proposal, base, p)
+                store.set_status(p["id"], "applied", note=reason)
+                status = "applied"
+            results.append({"id": p["id"], "decision": decision, "status": status, "reason": reason})
+            yield {"type": "event", "data": {"event_type": "improve_gate", "data": {
+                "node_id": ctx.node_id, "proposal": p["id"], "decision": decision,
+                "status": status, "reason": reason}}}
+            lines.append(f"- `{p['id']}` ({p.get('kind')} for {agent}): **{decision}**, {reason}"
+                         + (" (applied)" if status == "applied" else ""))
+
+        text = "\n".join(lines)
+        yield {"type": "event", "data": {"event_type": "token", "data": {"token": text}}}
+        yield {"type": "output", "data": {"results": results, "_final_append": text}}
+
+
+@register
 class LoadKnowledgeNode(NodeType):
     """Load knowledge documents by path and build a knowledge_context string.
 

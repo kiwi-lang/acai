@@ -1294,6 +1294,7 @@ def create_router(config: AcaiConfig | None = None,
     from acai.orchestrator.routes.workflows import create_workflows_router
     from acai.orchestrator.routes.conversations import create_conversations_router
     from acai.orchestrator.routes.memory import create_memory_router
+    from acai.orchestrator.routes.improve import create_improve_router
 
     from acai.orchestrator.input_queue import InputQueue
     _input_queue = InputQueue()
@@ -1337,6 +1338,7 @@ def create_router(config: AcaiConfig | None = None,
     router.include_router(_workflows_rt)
     router.include_router(_conversations_rt)
     router.include_router(create_memory_router(_deps))
+    router.include_router(create_improve_router(_deps))
 
     return router, queue, events, chat, config, tracker, _socketio_ref, lb
 

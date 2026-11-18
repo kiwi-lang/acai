@@ -1,7 +1,7 @@
 {
   "id": "self-improve",
   "name": "Self-Improve",
-  "description": "Self-improvement loop: load recent runs from the audit trail, score them with deterministic rules (user 👍/👎, run status, tool errors, test tools) per agent and model, and when some runs scored low let the reflector agent look for patterns. Lessons are saved to memory (deduplicated) and override proposals are queued as pending for the eval gate; nothing is applied here. The reply is the score report plus what was saved. Set `days`/`limit`/`agent`/`model` on Load Traces.",
+  "description": "Self-improvement loop: load recent runs from the audit trail, score them with deterministic rules (user 👍/👎, run status, tool errors, test tools) per agent and model, and when some runs scored low let the reflector agent look for patterns. Lessons are saved to memory (deduplicated) and override proposals are queued as pending. The Eval Gate then replays the offline eval suite with and without each pending proposal and marks it accepted, rejected or inconclusive; nothing is applied unless auto_apply allows it (model_overrides only). Set `days`/`limit`/`agent`/`model` on Load Traces.",
   "nodes": [
     {"id": "start", "type": "start", "position": {"x": -900, "y": 0},
      "data": {"label": "Start"}},
@@ -17,7 +17,9 @@
      "data": {"label": "Reflector", "agent": "reflector", "phase": "reflect"}},
     {"id": "save", "type": "save_reflection", "position": {"x": 900, "y": -120},
      "data": {"label": "Save Reflection"}},
-    {"id": "output", "type": "output", "position": {"x": 1200, "y": 0},
+    {"id": "gate", "type": "eval_gate", "position": {"x": 1200, "y": 0},
+     "data": {"label": "Eval Gate", "max_proposals": 3, "auto_apply": "off"}},
+    {"id": "output", "type": "output", "position": {"x": 1500, "y": 0},
      "data": {"label": "Output"}}
   ],
   "edges": [
@@ -29,13 +31,15 @@
      "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
     {"id": "e-cond-digest", "source": "any_failures", "target": "digest",
      "sourceHandle": "exec_true", "targetHandle": "exec_in", "type": "exec"},
-    {"id": "e-cond-output", "source": "any_failures", "target": "output",
+    {"id": "e-cond-gate", "source": "any_failures", "target": "gate",
      "sourceHandle": "exec_false", "targetHandle": "exec_in", "type": "exec"},
     {"id": "e-digest-reflect", "source": "digest", "target": "reflect",
      "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
     {"id": "e-reflect-save", "source": "reflect", "target": "save",
      "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
-    {"id": "e-save-output", "source": "save", "target": "output",
+    {"id": "e-save-gate", "source": "save", "target": "gate",
+     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
+    {"id": "e-gate-output", "source": "gate", "target": "output",
      "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
     {"id": "d-load-score", "source": "load", "target": "score",
      "sourceHandle": "data_traces", "targetHandle": "data_traces", "type": "data"},

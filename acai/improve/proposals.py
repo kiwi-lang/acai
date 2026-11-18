@@ -75,6 +75,19 @@ class ProposalStore:
             self._write(p)
             return p, True
 
+    def update(self, pid: str, **fields: Any) -> dict | None:
+        """Merge *fields* into a proposal (not ``id``/``fingerprint``/``status``)."""
+        with _lock:
+            p = self.get(pid)
+            if p is None:
+                return None
+            for k, v in fields.items():
+                if k not in ("id", "fingerprint", "status"):
+                    p[k] = v
+            p["updated"] = time.time()
+            self._write(p)
+            return p
+
     def set_status(self, pid: str, status: str, *, note: str = "") -> dict | None:
         if status not in STATUSES:
             raise ValueError(f"status must be one of {STATUSES}")

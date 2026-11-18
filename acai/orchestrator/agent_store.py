@@ -67,6 +67,9 @@ class AgentDef:
     provider_forbid: list[str] = field(default_factory=list)
     created_at: str = ""
     tags: list[str] = field(default_factory=list)
+    #: Extra guidance appended to the rendered system prompt (e.g. accepted
+    #: self-improvement proposals); works with any template.
+    system_append: str = ""
     builtin: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -815,4 +818,17 @@ def hydrate_task(
         messages = _insert_after_system(
             messages, {"role": "system", "content": project_context},
         )
+    if agent.system_append and isinstance(messages, list):
+        messages = _append_to_system(messages, agent.system_append)
     return messages
+
+
+def _append_to_system(messages: list[dict], text: str) -> list[dict]:
+    """Append *text* to the first system message (or add one in front)."""
+    block = "## Learned guidance\n\n" + text.strip()
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") == "system" and isinstance(m.get("content"), str):
+            out = list(messages)
+            out[i] = {**m, "content": m["content"].rstrip() + "\n\n" + block}
+            return out
+    return [{"role": "system", "content": block}] + list(messages)

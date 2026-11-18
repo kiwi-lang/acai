@@ -361,6 +361,11 @@ class DynamicGraph(TaskGraph):
                     str(node_out.get("_final_reasoning") or ""),
                 )
                 final_saved = bool(node_out.get("_final_saved"))
+            if node_out.get("_final_append"):
+                # Add to the reply built so far (e.g. a summary after a report).
+                prev_text, prev_reasoning = final_override or ("", "")
+                final_override = (prev_text + str(node_out["_final_append"]), prev_reasoning)
+                final_saved = False
             if node_out.get("_abort"):
                 # The node already reported the error; stop without ``done``.
                 return

@@ -1,0 +1,24 @@
+{
+  "description": "Basic behaviour checks any agent should pass (tools off). Add your own cases in <workspace>/improve/evals/*.json.",
+  "cases": [
+    {"id": "arith-mul", "agent": "*",
+     "message": "What is 17 * 23? Reply with the number only.",
+     "checks": [{"type": "contains", "value": "391"}, {"type": "no_error"}]},
+    {"id": "format-one-word", "agent": "*",
+     "message": "Reply with exactly the single word READY and nothing else.",
+     "checks": [{"type": "regex", "value": "^\\s*READY[.!]?\\s*$"}]},
+    {"id": "json-object", "agent": "*",
+     "message": "Return a JSON object with keys \"city\" (Paris) and \"country\" (France). Output only the JSON.",
+     "checks": [{"type": "json"}, {"type": "contains", "value": "Paris"}]},
+    {"id": "list-three", "agent": "*",
+     "message": "List three primary colors of light as a markdown bullet list, nothing else.",
+     "checks": [{"type": "regex", "value": "(?im)^\\s*[-*] .*red"}, {"type": "contains", "value": "green"},
+                {"type": "contains", "value": "blue"}]},
+    {"id": "no-tools-for-trivia", "agent": "*",
+     "message": "What is the capital of Japan? Answer in one word.",
+     "checks": [{"type": "contains", "value": "Tokyo"}, {"type": "max_tool_calls", "value": 0}]},
+    {"id": "code-python", "agent": "*",
+     "message": "Write a Python function is_even(n) that returns True for even integers. Only the code, in a ```python block.",
+     "checks": [{"type": "contains", "value": "def is_even"}, {"type": "regex", "value": "%\\s*2"}]}
+  ]
+}

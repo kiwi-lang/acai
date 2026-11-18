@@ -208,8 +208,19 @@ event-sequence parity tests.
      from the digest (`evidence`) or are dropped; proposal kinds are `system_append` and `model_overrides`
      (whitelisted keys). Lessons are saved with `memory.remember` as `lesson-<model>-<name>`; proposals wait
      as `pending` in `workspace/improve/proposals/` (`acai/improve/proposals.py`), deduplicated by fingerprint.
-   - Next: the eval gate (replay a mock eval set with the proposal applied, promote if the score holds). After
-     that, a reflector writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
+   - Stage 3 done (eval gate): `eval_gate` node on both branches of `self-improve`. For each pending proposal
+     the eval cases for its agent (`acai/improve/evals/*.json` + `<workspace>/improve/evals/*.json`) run through
+     the `converse` workflow twice, current agent vs candidate. The candidate lives in a private `AgentStore`
+     (`improve/candidate.py`: candidate dir → workspace agents → built-ins), so live conversations never see it.
+     Eval runs use a throwaway chat store, no audit trail, tools off (`use_tools` to enable).
+     Decision (`evals.gate`): rejected if a passing case regresses or the mean drops more than `tolerance`;
+     inconclusive (stays pending) if nothing passes either way, which is what the mock worker gives;
+     else accepted. Nothing is applied unless `auto_apply: model_overrides` (accepted `model_overrides` only).
+     Prompt proposals become `AgentDef.system_append` (appended to the rendered system prompt under
+     "Learned guidance") via `POST /improve/proposals/{id}/apply` (needs `accepted`, or `force`).
+     Routes: `GET /improve/report`, `GET /improve/proposals[?status=]`, apply, reject.
+   - Real gate results need a real model: with the mock worker every built-in case fails before and after.
+   - Next: a UI page for proposals (diff + apply/reject) and a reflector that writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
    - Gate each proposal on an offline eval set before promoting it.
 5. **Inference hub**
    - A read-only milabench catalog with "activate as provider" that keeps the same launch argv and the 0.65 cap.

@@ -128,3 +128,54 @@ async def test_self_improve_without_failures_skips_reflector(tmp_path, load_bala
     assert types[-1] == "done" and "reflect_start" not in types
     assert "improve_reflection" not in types
     assert reply["content"].startswith("**1 runs**") and "Reflection" not in reply["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_apply", ["off", "model_overrides"])
+async def test_eval_gate_node(auto_apply, tmp_path, load_balancer, chat_store, graph_deps, memory_env):
+    """Gate on the mock worker: an [echo] case passes before and after → accepted."""
+    from acai.improve.proposals import ProposalStore
+    from acai.tasks.nodes import NodeContext
+
+    ws = graph_deps["config"].workspace
+    evals_dir = tmp_path / "evals"
+    evals_dir.mkdir()
+    (evals_dir / "echo.json").write_text(json.dumps([
+        {"id": "echo-ready", "message": "[echo]READY[/echo]",
+         "checks": [{"type": "contains", "value": "READY"}]}]))
+    store = ProposalStore(ws)
+    p, _ = store.add({"agent": "default", "kind": "model_overrides",
+                      "content": {"temperature": 0.2}, "evidence": ["r1"]})
+    bad, _ = store.add({"agent": "ghost", "kind": "system_append", "content": "x", "evidence": ["r1"]})
+
+    async with load_balancer.acquire() as worker:
+        graph = DynamicGraph.from_work(worker, {"conversation": ""}, **graph_deps)
+        ctx = NodeContext(graph=graph, node_id="gate", inputs={}, work={},
+                          data={"evals_dir": str(evals_dir), "auto_apply": auto_apply})
+        out = [x async for x in get_node_type("eval_gate").execute(ctx)]
+
+    final = out[-1]["data"]
+    by_id = {r["id"]: r for r in final["results"]}
+    assert by_id[p["id"]]["decision"] == "accepted"
+    assert by_id[bad["id"]]["decision"] == "rejected"
+    saved = store.get(p["id"])
+    assert saved["eval"]["cases"]["candidate"] and saved["eval"]["decision"] == "accepted"
+    applied = graph_deps["agent_store"].get("default").model_overrides.get("temperature") == 0.2
+    if auto_apply == "model_overrides":
+        assert saved["status"] == "applied" and applied
+    else:
+        assert saved["status"] == "accepted" and not applied
+    assert "**Eval gate**" in final["_final_append"]
+    # eval runs leave no audit traces behind
+    assert not os.path.isdir(os.path.join(ws, ".audit"))
+
+
+@pytest.mark.asyncio
+async def test_eval_gate_without_pending(load_balancer, chat_store, graph_deps):
+    from acai.tasks.nodes import NodeContext
+
+    async with load_balancer.acquire() as worker:
+        graph = DynamicGraph.from_work(worker, {"conversation": ""}, **graph_deps)
+        ctx = NodeContext(graph=graph, node_id="gate", inputs={}, work={}, data={})
+        out = [x async for x in get_node_type("eval_gate").execute(ctx)]
+    assert out[-1]["data"]["results"] == [] and "no pending" in out[-1]["data"]["_final_append"]
