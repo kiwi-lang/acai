@@ -101,6 +101,13 @@ const SkillsIcon = () => (
   </svg>
 );
 
+const ImproveIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <polyline points="3 17 9 11 13 15 21 7" />
+    <polyline points="15 7 21 7 21 13" />
+  </svg>
+);
+
 const SettingsIcon = () => (
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
     <circle cx="12" cy="12" r="3" />
@@ -115,6 +122,7 @@ const navItems = [
   { id: 'agents', name: 'Agents', path: '/agents', icon: AgentsIcon, color: 'teal' },
   { id: 'knowledge', name: 'Knowledge', path: '/knowledge', icon: KnowledgeIcon, color: 'cyan' },
   { id: 'skills', name: 'Skills', path: '/skills', icon: SkillsIcon, color: 'yellow' },
+  { id: 'improve', name: 'Improve', path: '/improve', icon: ImproveIcon, color: 'green' },
   { id: 'tasks', name: 'Work Queue', path: '/tasks', icon: TasksIcon, color: 'blue' },
   { id: 'status', name: 'Status', path: '/status', icon: StatusIcon, color: 'purple' },
   { id: 'settings', name: 'Settings', path: '/settings', icon: SettingsIcon, color: 'gray' },

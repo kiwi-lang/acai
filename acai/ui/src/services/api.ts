@@ -791,6 +791,44 @@ export async function sendFeedback(auditId: string, rating: 1 | -1, conversation
     });
 }
 
+// Self-improvement
+export interface EvalCaseResult { id: string; score: number; passed: boolean; failures: string[]; reply: string }
+export interface Proposal {
+    id: string;
+    agent: string;
+    model?: string;
+    kind: 'system_append' | 'model_overrides';
+    content: string | Record<string, unknown>;
+    rationale?: string;
+    evidence: string[];
+    status: 'pending' | 'accepted' | 'rejected' | 'applied';
+    note?: string;
+    created: number;
+    updated: number;
+    eval?: {
+        decision: string; reason: string; baseline: number; candidate: number;
+        cases: { baseline: EvalCaseResult[]; candidate: EvalCaseResult[] };
+    };
+}
+export interface ImproveReport { runs: number; groups: Record<string, unknown>[]; markdown: string }
+
+export async function getImproveReport(days = 7): Promise<ImproveReport> {
+    return request(`/improve/report?days=${days}`);
+}
+export async function listProposals(status?: string): Promise<Proposal[]> {
+    return request(`/improve/proposals${status ? `?status=${encodeURIComponent(status)}` : ''}`);
+}
+export async function applyProposal(id: string, force = false): Promise<{ proposal: Proposal }> {
+    return request(`/improve/proposals/${encodeURIComponent(id)}/apply`, {
+        method: 'POST', body: JSON.stringify({ force }),
+    });
+}
+export async function rejectProposal(id: string, note = ''): Promise<Proposal> {
+    return request(`/improve/proposals/${encodeURIComponent(id)}/reject`, {
+        method: 'POST', body: JSON.stringify({ note }),
+    });
+}
+
 // System config
 export async function getConfig(): Promise<SystemConfig> {
     return request<SystemConfig>('/config');

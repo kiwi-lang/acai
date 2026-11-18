@@ -17,6 +17,7 @@ import UberChat from './components/UberChat';
 import WorkflowEditor from './components/WorkflowEditor';
 import KnowledgePage from './components/KnowledgePage';
 import SkillsPage from './components/SkillsPage';
+import ImprovePage from './components/ImprovePage';
 import { ColorModeProvider } from './components/ui/color-mode';
 import { Toaster } from './components/ui/toaster';
 import { AgentSocketProvider } from './contexts/WebSocketContext';
@@ -41,6 +42,7 @@ function App() {
               <Route path="/agents/:agentName" element={<AgentsPage />} />
               <Route path="/knowledge" element={<KnowledgePage />} />
               <Route path="/skills" element={<SkillsPage />} />
+              <Route path="/improve" element={<ImprovePage />} />
               <Route path="/tasks" element={<TasksPage />} />
               <Route path="/workflows" element={<WorkflowEditor />} />
               <Route path="/workflows/:workflowIdParam" element={<WorkflowEditor />} />

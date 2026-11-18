@@ -220,7 +220,10 @@ event-sequence parity tests.
      "Learned guidance") via `POST /improve/proposals/{id}/apply` (needs `accepted`, or `force`).
      Routes: `GET /improve/report`, `GET /improve/proposals[?status=]`, apply, reject.
    - Real gate results need a real model: with the mock worker every built-in case fails before and after.
-   - Next: a UI page for proposals (diff + apply/reject) and a reflector that writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
+   - UI: the Improve page (`ui/src/components/ImprovePage.tsx`, `/#/improve`) shows the run report (1/7/30
+     days/all) and proposals by status, with content, rationale, evidence, the eval table (before/after
+     per case) and Apply / Reject (Apply on a proposal that did not pass the gate asks to force).
+   - Next: run the loop on real traces once the service is restarted and a model is up; then a reflector that writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
    - Gate each proposal on an offline eval set before promoting it.
 5. **Inference hub**
    - A read-only milabench catalog with "activate as provider" that keeps the same launch argv and the 0.65 cap.
