@@ -670,6 +670,32 @@ class TestAuditEndpoints:
         assert resp.status_code == 200
         assert resp.json() == []
 
+    def test_feedback_marks_conversation_message(self, client, server_app):
+        audit_dir = server_app["config"].audit.dir
+        os.makedirs(os.path.join(audit_dir, "req-fb"), exist_ok=True)
+        with open(os.path.join(audit_dir, "req-fb", "audit.json"), "w") as f:
+            json.dump({"request_id": "req-fb"}, f)
+        chat = server_app["chat"]
+        chat.read.return_value = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello", "audit_id": "req-fb"},
+            {"role": "assistant", "content": "older", "audit_id": "req-other"},
+        ]
+        resp = client.post("/agent/audit/req-fb/feedback",
+                           json={"rating": -1, "conversation": "c1"})
+        assert resp.status_code == 200 and resp.json()["feedback"]["rating"] == -1
+        conv, written = chat.write.call_args.args
+        assert conv == "c1"
+        assert written[1]["feedback"] == -1 and "feedback" not in written[2]
+
+    def test_feedback_without_conversation_leaves_chat_alone(self, client, server_app):
+        audit_dir = server_app["config"].audit.dir
+        os.makedirs(os.path.join(audit_dir, "req-fb2"), exist_ok=True)
+        with open(os.path.join(audit_dir, "req-fb2", "audit.json"), "w") as f:
+            json.dump({"request_id": "req-fb2"}, f)
+        assert client.post("/agent/audit/req-fb2/feedback", json={"rating": 1}).status_code == 200
+        server_app["chat"].write.assert_not_called()
+
     def test_list_audits_skips_latest_symlink(self, client, server_app):
         audit_dir = server_app["config"].audit.dir
         os.makedirs(audit_dir, exist_ok=True)

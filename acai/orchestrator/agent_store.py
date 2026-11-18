@@ -25,6 +25,8 @@ from typing import Any
 
 import jinja2
 
+from acai.provider.base import UI_ONLY_KEYS
+
 log = logging.getLogger(__name__)
 
 _PACKAGE_AGENTS_DIR = str(Path(__file__).resolve().parent.parent / "agents")
@@ -634,6 +636,8 @@ def fold_tool_history(
         return {**msg, "content": f"{block}\n\n{content}" if content else block}
 
     for i, m in enumerate(messages):
+        if any(k in m for k in UI_ONLY_KEYS):  # keep them out of prompts
+            m = {k: v for k, v in m.items() if k not in UI_ONLY_KEYS}
         role = m.get("role")
         if role == "tool_call":
             pending.append("- call " + _call_signature(m.get("content", ""), m.get("name", "")))

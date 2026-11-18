@@ -13,6 +13,7 @@ from acai.provider.base import (
     post_with_retry,
     _parse_openai_sse,
     _strip_endpoint,
+    strip_ui_keys,
 )
 
 if TYPE_CHECKING:
@@ -50,7 +51,7 @@ class OpenAIAdapter(LLM):
     def _payload(self, messages: list[dict], stream: bool = False, **kwargs) -> dict:
         payload: dict = {
             "model": kwargs.get("model", self.model),
-            "messages": messages,
+            "messages": strip_ui_keys(messages),
             "temperature": kwargs.get("temperature", self.temperature),
             "max_completion_tokens": kwargs.get("max_tokens", self.max_tokens),
             "stream": stream,

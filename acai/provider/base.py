@@ -52,6 +52,18 @@ class StreamDone(StreamEvent):
 # LLM client interface
 # ---------------------------------------------------------------------------
 
+#: Keys stored on chat messages for the UI only; never sent to a model.
+UI_ONLY_KEYS = ("audit_id", "feedback")
+
+
+def strip_ui_keys(messages: list[dict]) -> list[dict]:
+    """Drop UI-only keys (see :data:`UI_ONLY_KEYS`) from chat messages."""
+    return [
+        {k: v for k, v in m.items() if k not in UI_ONLY_KEYS}
+        if isinstance(m, dict) and any(k in m for k in UI_ONLY_KEYS) else m
+        for m in messages
+    ]
+
 class LLM:
     """Base class — each provider adapter implements this."""
 

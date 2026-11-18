@@ -420,6 +420,8 @@ class DynamicGraph(TaskGraph):
             msg: dict = {"role": "assistant", "content": final_text}
             if final_reasoning:
                 msg["reasoning"] = final_reasoning
+            if getattr(self.audit, "request_id", ""):
+                msg["audit_id"] = self.audit.request_id  # for UI feedback
             self.chat.append(self.conversation, msg)
 
         yield {

@@ -646,7 +646,24 @@ def create_router(config: AcaiConfig | None = None,
             outcome = record_feedback(config.audit.dir, audit_id, rating, comment)
         except FileNotFoundError:
             return JSONResponse({"error": "audit not found"}, status_code=404)
+        conversation = str(body.get("conversation", "") or "")
+        if conversation:
+            _mark_message_feedback(conversation, audit_id, rating)
         return outcome
+
+    def _mark_message_feedback(conversation: str, audit_id: str, rating: int) -> None:
+        """Show the rating on the assistant message(s) of that run after a reload."""
+        try:
+            messages = chat.read(conversation)
+            hit = False
+            for m in messages:
+                if m.get("audit_id") == audit_id and m.get("role") == "assistant":
+                    m["feedback"] = rating
+                    hit = True
+            if hit:
+                chat.write(conversation, messages)
+        except Exception:
+            log.debug("feedback: cannot mark conversation %s", conversation, exc_info=True)
 
     # ==================================================================
     # Task queue CRUD

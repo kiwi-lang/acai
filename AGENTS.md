@@ -117,7 +117,9 @@ event-sequence parity tests.
    - `context_sources` / AGENTS.md loading (`load_context_sources`).
    - `post_with_retry`.
    - `outcome.json` per run plus `POST /audit/{id}/feedback`, and run meta (provider/model/prompt_hash).
-   - Still open: a UI feedback button.
+   - Saved assistant messages carry `audit_id`; the chat UI shows 👍/👎 on them, posting
+     `{rating, conversation}` so the rating lands in `outcome.json` and on the message (`feedback`).
+     `audit_id`/`feedback` are UI-only keys: `fold_tool_history` and the OpenAI/vLLM payloads strip them.
    - Other open issues:
      - The README mentions `scheduler/` and `agent-server`, which don't exist.
      - `tests/utils/test_utils.py::test_load_state_dict` was already failing.
@@ -145,7 +147,7 @@ event-sequence parity tests.
    - `uber` stays Python: it is a single routing call (no tool loop), not a conversation turn.
    - Workflow overrides: `workspace/workflows/<id>/` shadows the built-in with the same id.
    - Outcomes record the node path and which node each tool error came from.
-   - To do: the UI 👍/👎 button; delete the Python graphs after the blueprints have run in production for a while.
+   - To do: delete the Python graphs after the blueprints have run in production for a while.
 3. **Memory** (first cut done 2026-11-17; `acai/memory/`)
    - One `MemoryIndex` interface (`upsert` replaces a document's chunks, `delete`, `search(mode=hybrid|fts|vector,
      where=…)`, `doc_hashes`, `stats`). Hybrid fusion (RRF) and stop-word handling live in the base class, so

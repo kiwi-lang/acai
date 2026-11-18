@@ -38,6 +38,10 @@ export interface AgentMessage {
     audioProgress?: number;
     /** Total audio duration in seconds. */
     audioDuration?: number;
+    /** Audit run id of the turn that produced this reply (for feedback). */
+    audit_id?: string;
+    /** User rating of this reply: 1 (good) or -1 (bad). */
+    feedback?: number;
 }
 
 export interface StreamChunk {

@@ -977,6 +977,8 @@ class TaskGraph:
             msg: dict = {"role": "assistant", "content": acc.text}
             if acc.reasoning:
                 msg["reasoning"] = acc.reasoning
+            if getattr(self.audit, "request_id", ""):
+                msg["audit_id"] = self.audit.request_id  # for UI feedback
             try:
                 self.chat.append(self.conversation, msg)
             except Exception:

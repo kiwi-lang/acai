@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, KeyboardEvent, useLayoutEffect, type ReactNode } from 'react';
 import { Box, VStack, HStack, Text, Textarea, IconButton, Spinner, NativeSelect, Button } from '@chakra-ui/react';
-import { converse, uberConverse, getHistory, listProviders, listAgents, listGraphs, checkInflight, getContextStats, fetchAllModels, getConfig, submitInteractionInput, type SSEStream, type GraphDef } from '../services/api';
+import { converse, uberConverse, getHistory, listProviders, listAgents, listGraphs, checkInflight, getContextStats, fetchAllModels, getConfig, submitInteractionInput, sendFeedback, type SSEStream, type GraphDef } from '../services/api';
 import { useAgentSocket } from '../contexts/WebSocketContext';
 import type { AgentDef, AgentMessage, ModelEntry, Provider, UIElement } from '../services/types';
 import { AudioPlayer, type AudioChunk, type PlayerState, type AudioProgress } from '../services/audioPlayer';
@@ -62,6 +62,14 @@ const ResendIcon = () => (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
         <polyline points="1 4 1 10 7 10" />
         <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+    </svg>
+);
+
+const ThumbIcon = ({ down = false }: { down?: boolean }) => (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+        style={down ? { transform: 'rotate(180deg)' } : undefined}>
+        <path d="M7 10v12" />
+        <path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
     </svg>
 );
 
@@ -396,6 +404,20 @@ const ChatPanel = ({
             es.addEventListener(evt, (e: MessageEvent) => {
                 try {
                     const data = JSON.parse(e.data) as Record<string, unknown>;
+                    if (evt === 'audit_complete' && typeof data.request_id === 'string') {
+                        const auditId = data.request_id;
+                        setMessages(prev => {
+                            for (let i = prev.length - 1; i >= 0; i--) {
+                                if (prev[i].role === 'user') break;
+                                if (prev[i].role === 'assistant' && !prev[i].audit_id) {
+                                    const copy = [...prev];
+                                    copy[i] = { ...prev[i], audit_id: auditId };
+                                    return copy;
+                                }
+                            }
+                            return prev;
+                        });
+                    }
                     onGraphExecutionEventRef.current?.(evt, data);
                 } catch {
                     onGraphExecutionEventRef.current?.(evt, {});
@@ -699,6 +721,20 @@ const ChatPanel = ({
     }, [closeEventSource, stopAudio]);
 
     const autoSendRef = useRef(autoSendMessage);
+
+    /** 👍/👎 on a reply: stored in the run's outcome.json (self-improvement signal). */
+    const rateMessage = useCallback(async (index: number, auditId: string, rating: 1 | -1,
+                                           previous?: number) => {
+        const setRating = (value: number | undefined) => setMessages(prev => prev.map((m, j) =>
+            j === index && m.audit_id === auditId ? { ...m, feedback: value } : m));
+        setRating(rating);
+        try {
+            await sendFeedback(auditId, rating, convIdRef.current || undefined);
+        } catch (err) {
+            console.warn('feedback failed', err);
+            setRating(previous);
+        }
+    }, []);
 
     const loadConversation = useCallback(async (convId: string, pending?: string, signal?: { cancelled: boolean }) => {
         stopAudio();
@@ -1519,6 +1555,23 @@ const ChatPanel = ({
                                                         Failed: {msg.error}
                                                     </Text>
                                                 </Box>
+                                            )}
+                                            {msg.role === 'assistant' && msg.audit_id && !msg.isStreaming && !msg.error && (
+                                                <HStack gap={0} mt={1}>
+                                                    {([1, -1] as const).map(r => (
+                                                        <IconButton key={r}
+                                                            aria-label={r === 1 ? 'Good reply' : 'Bad reply'}
+                                                            title={r === 1 ? 'Good reply' : 'Bad reply'}
+                                                            onClick={() => rateMessage(i, msg.audit_id!, r, msg.feedback)}
+                                                            variant="ghost" size="xs"
+                                                            color={msg.feedback === r
+                                                                ? (r === 1 ? 'var(--accent)' : 'red.400')
+                                                                : 'var(--text-muted)'}
+                                                            _hover={{ color: 'var(--accent)', bg: 'var(--bg-hover)' }}>
+                                                            <ThumbIcon down={r === -1} />
+                                                        </IconButton>
+                                                    ))}
+                                                </HStack>
                                             )}
                                             {showResend && (
                                                 <IconButton

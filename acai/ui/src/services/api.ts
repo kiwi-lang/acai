@@ -783,6 +783,14 @@ export async function getAudit(auditId: string): Promise<any> {
     return request(`/audit/${auditId}`);
 }
 
+/** Rate a run (1 / -1); with ``conversation`` the rating is also shown on the message after reload. */
+export async function sendFeedback(auditId: string, rating: 1 | -1, conversation?: string, comment = ''): Promise<any> {
+    return request(`/audit/${encodeURIComponent(auditId)}/feedback`, {
+        method: 'POST',
+        body: JSON.stringify({ rating, comment, conversation: conversation || '' }),
+    });
+}
+
 // System config
 export async function getConfig(): Promise<SystemConfig> {
     return request<SystemConfig>('/config');
