@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -425,6 +426,86 @@ class TestRoutes:
         assert "knowledge" in cl.post("/memory/sync", json={}).json()
         st = cl.get("/memory/stats").json()
         assert st["backend"] == "sqlite" and st["chunks"] >= 3 and st["enabled"]
+
+
+    def test_search_hits_carry_knowledge_path(self, workspace):
+        ws, _ = workspace
+        hits = self._client(ws).get("/memory/search", params={"q": "gpu memory cap"}).json()["hits"]
+        assert hits[0]["path"] == "infra/gpu/rules"
+
+
+class TestStaleness:
+    def test_doc_path(self):
+        from acai.memory.service import doc_path
+        assert doc_path("knowledge:a/b/c.md") == "a/b/c"
+        assert doc_path("note:_global:x.md") == ""
+        assert doc_path("project:p:AGENTS.md") == ""
+
+    def test_mark_stale_forces_resync(self, workspace, monkeypatch):
+        from acai.memory import service
+        ws, _ = workspace
+        monkeypatch.setenv("ACAI_MEMORY_SYNC_INTERVAL", "3600")
+        service.sync(str(ws))
+        doc = ws / "knowledge" / "infra" / "gpu" / "new.md"
+        doc.write_text("# Zebra\n\nThe zebra quota is seven.\n")
+        assert service.sync(str(ws)) == {"skipped": True}
+        service.mark_stale()
+        assert service.sync(str(ws))["knowledge"]["added"] == 1
+
+    def test_knowledge_writes_mark_memory_stale(self, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from acai.knowledge import KnowledgeDB, KnowledgeStore
+        from acai.memory import service
+        from acai.orchestrator.routes import RouterDeps
+        from acai.orchestrator.routes.knowledge import create_knowledge_router
+
+        kdir = tmp_path / "knowledge"
+        deps = MagicMock(spec=RouterDeps)
+        deps.knowledge = KnowledgeStore(str(kdir))
+        deps.knowledge_db = KnowledgeDB(str(kdir / ".knowledge.db"))
+        deps.config = MagicMock(workspace=str(tmp_path))
+        app = FastAPI()
+        app.include_router(create_knowledge_router(deps))
+        cl = TestClient(app)
+        with patch.object(service, "mark_stale") as stale:
+            r = cl.post("/knowledge", json={"subject": "s", "subsubject": "ss",
+                                            "title": "t", "content": "body"})
+            assert r.status_code == 201
+            assert cl.patch("/knowledge/s/ss/t", json={"content": "b2"}).status_code == 200
+            assert cl.post("/knowledge/s/ss/t/append", json={"content": "b3"}).status_code == 200
+            assert cl.post("/knowledge/s/ss/t/delete").status_code == 200
+        assert stale.call_count == 4
+
+
+class TestAgentWiring:
+    def test_memory_search_tool_returns_path(self):
+        from acai.tools import memory as mem_tools
+
+        client = MagicMock()
+        client.get.return_value = {"hits": [
+            {"doc_id": "knowledge:a/b/c.md", "path": "a/b/c", "title": "c", "text": "x"},
+            {"doc_id": "note:_global:n.md", "path": "", "title": "n", "text": "y"},
+        ]}
+        with patch.object(mem_tools, "current_client", return_value=client), \
+                patch.object(mem_tools, "current_context", return_value=None):
+            hits = json.loads(mem_tools.search("q"))["hits"]
+        assert hits[0]["path"] == "a/b/c" and "path" not in hits[1]
+
+    @pytest.mark.parametrize("agent", ["scribe", "curator"])
+    def test_scribe_and_curator_get_memory_search(self, agent):
+        from acai.orchestrator.tools import discover_tools
+
+        root = os.path.join(os.path.dirname(__file__), "..", "..", "acai", "workflows",
+                            "converse-scribe", "agents", agent, "definition.json")
+        with open(root) as f:
+            d = json.load(f)
+        defs = discover_tools().mcp_definitions(
+            namespaces=d["tools"], allowed_permissions=set(d["tool_permissions"]),
+            allowed_resources=set(d["resource_permissions"]))
+        names = {x["function"]["name"] for x in defs}
+        assert "memory_search" in names and "memory_remember" not in names
 
 
 # ----------------------------------------------------------------------

@@ -54,9 +54,14 @@ Only include facet keys that meaningfully apply — omit empty ones.
 
 0. DO NOT REPLY TO THE USER.
 1. If the user provide new information SAVE IT 
-2. List existing documents to see what topics are covered.
-3. If the user references a topic already documented, read it.
-4. Decide: create, update, append, or do nothing.
+2. Before writing, call memory_search() with a short description of the
+   topic.  Hits that carry a `path` (`subject/subsubject/title`) are
+   existing knowledge documents.
+3. If a hit covers the same topic, read it with knowledge_get() (split the
+   path into subject, subsubject, title) and update or append to **that**
+   document.  Do not create a second document on the same topic, even a
+   shorter or differently named one.
+4. Only create a new document when no hit covers the topic.
 5. Respond with a brief internal note (not shown to the user).
 6. DO NOT REPLY TO THE USER.
 

@@ -33,6 +33,9 @@ def _project() -> str:
 def search(query: str, k: int = 5) -> str:
     """Search memory (knowledge, notes, project docs) for passages relevant to a query.
 
+    Hits from the knowledge base carry a ``path`` (``subject/subsubject/title``)
+    that the knowledge tools accept.
+
     Args:
         query: What you are looking for, in natural language.
         k: Number of passages to return (1-20).
@@ -40,8 +43,12 @@ def search(query: str, k: int = 5) -> str:
     try:
         res = _client().get("/memory/search", {"q": query, "k": str(max(1, min(20, k))),
                                                "project": _project()})
-        hits = [{"source": h["doc_id"], "section": h["title"], "text": h["text"][:1500]}
-                for h in res.get("hits", [])]
+        hits = []
+        for h in res.get("hits", []):
+            hit = {"source": h["doc_id"], "section": h["title"], "text": h["text"][:1500]}
+            if h.get("path"):  # knowledge doc: usable with knowledge_get/update/append
+                hit["path"] = h["path"]
+            hits.append(hit)
         return json.dumps({"hits": hits})
     except Exception as exc:
         log.exception("memory.search failed")

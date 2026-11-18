@@ -171,8 +171,10 @@ event-sequence parity tests.
      without lancedb). `test_bench_baseline` is a recall regression gate.
    - Known limit: dedupe (cosine ≥ 0.92 on note bodies) catches near-identical notes only. A short summary and a
      long document on the same topic (e.g. the two UNO docs in the live knowledge store) need a semantic
-     embedder, plus a scribe that calls `memory_search` before writing and updates instead of creating.
-   - To do: point the scribe at `memory_search`/`write_memory`; ingest conversation summaries from compaction;
+     embedder. The converse-scribe `scribe` and `curator` agents call `memory_search` first (hits from the
+     knowledge base carry a `path` for the knowledge tools); the scribe is told to update the matching doc
+     instead of creating a new one. Knowledge writes call `memory.mark_stale()` so the next search re-syncs.
+   - To do: ingest conversation summaries from compaction;
      a real-embedder bench run; a UI memory page.
 4. **Self-improvement** (itself a blueprint)
    - Turn traces plus `outcome.json` into scores.

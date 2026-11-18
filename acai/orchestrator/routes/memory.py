@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 
 def _hit_dict(h) -> dict:
     c = h.chunk
-    return {"doc_id": c.doc_id, "chunk_id": c.id, "title": c.title, "text": c.text,
+    return {"doc_id": c.doc_id, "path": memory.doc_path(c.doc_id), "chunk_id": c.id, "title": c.title, "text": c.text,
             "source": c.source, "project": c.project, "kind": c.kind,
             "score": round(h.score, 6), "rank_fts": h.rank_fts, "rank_vec": h.rank_vec}
 

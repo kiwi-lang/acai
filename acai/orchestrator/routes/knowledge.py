@@ -213,6 +213,7 @@ def create_knowledge_router(deps: RouterDeps) -> APIRouter:
             return JSONResponse({"error": "not found"}, status_code=404)
         from acai.knowledge import slugify
         knowledge_db.remove(f"{slugify(subject)}/{slugify(subsubject)}/{slugify(title)}")
+        _memory_stale()
         return {"deleted": True}
 
     # ------------------------------------------------------------------
@@ -363,8 +364,18 @@ def _hybrid_search(deps: RouterDeps, query: str, limit: int, path_filter: str = 
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
+def _memory_stale() -> None:
+    """Knowledge changed on disk: let the next memory search re-sync."""
+    try:
+        from acai.memory import service as memory
+        memory.mark_stale()
+    except Exception:
+        log.debug("memory.mark_stale failed", exc_info=True)
+
+
 def _auto_index_vector(deps: RouterDeps, doc) -> None:
     """Best-effort background vector indexing when a doc is created/updated."""
+    _memory_stale()
     try:
         vs = _get_vector_store(deps)
         if vs is None:

@@ -103,6 +103,21 @@ def reset_cache() -> None:
         _last_sync.clear()
 
 
+def mark_stale() -> None:
+    """Force the next :func:`sync` to run (e.g. after a knowledge write)."""
+    with _lock:
+        _last_sync.clear()
+
+
+def doc_path(doc_id: str) -> str:
+    """The knowledge-tool path (``subject/subsubject/title``) of a knowledge
+    doc id, ``""`` for other sources."""
+    if not doc_id.startswith("knowledge:"):
+        return ""
+    rel = doc_id[len("knowledge:"):].replace(os.sep, "/")
+    return rel[:-3] if rel.endswith(".md") else rel
+
+
 def _project_files(path: str) -> list[str]:
     files = [os.path.join(path, f) for f in _PROJECT_FILES if os.path.isfile(os.path.join(path, f))]
     docs = os.path.join(path, "docs")

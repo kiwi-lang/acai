@@ -9,13 +9,15 @@
     "max_tokens": 4096
   },
   "tools": [
-    "knowledge"
+    "knowledge",
+    "memory"
   ],
   "tool_permissions": [
     "read"
   ],
   "resource_permissions": [
-    "knowledge:read"
+    "knowledge:read",
+    "memory:read"
   ],
   "max_iterations": 10,
   "approval_required": false,

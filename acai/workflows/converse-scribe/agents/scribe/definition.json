@@ -9,7 +9,8 @@
     "max_tokens": 4096
   },
   "tools": [
-    "knowledge"
+    "knowledge",
+    "memory"
   ],
   "tool_permissions": [
     "read",
@@ -20,7 +21,8 @@
     "knowledge:create",
     "knowledge:delete",
     "knowledge:read",
-    "knowledge:update"
+    "knowledge:update",
+    "memory:read"
   ],
   "max_iterations": 20,
   "approval_required": false,
