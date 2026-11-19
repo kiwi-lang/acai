@@ -159,6 +159,14 @@ class LLMServer:
 
         self._kill_stale_lock()
 
+        from acai.catalog.guard import gpu_busy
+
+        guard = gpu_busy()
+        if guard.busy:
+            raise LLMServerError(
+                "GPU is busy, not starting the LLM server: " + "; ".join(guard.reasons[:3])
+                + " (set ACAI_HUB_GPU_GUARD=off to override)")
+
         from acai.orchestrator.env import build_env
 
         cmd = self.config.build_command()

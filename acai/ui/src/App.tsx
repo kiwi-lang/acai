@@ -18,6 +18,7 @@ import WorkflowEditor from './components/WorkflowEditor';
 import KnowledgePage from './components/KnowledgePage';
 import SkillsPage from './components/SkillsPage';
 import ImprovePage from './components/ImprovePage';
+import CatalogPage from './components/CatalogPage';
 import { ColorModeProvider } from './components/ui/color-mode';
 import { Toaster } from './components/ui/toaster';
 import { AgentSocketProvider } from './contexts/WebSocketContext';
@@ -43,6 +44,8 @@ function App() {
               <Route path="/knowledge" element={<KnowledgePage />} />
               <Route path="/skills" element={<SkillsPage />} />
               <Route path="/improve" element={<ImprovePage />} />
+              <Route path="/models" element={<CatalogPage />} />
+              <Route path="/models/:entryName" element={<CatalogPage />} />
               <Route path="/tasks" element={<TasksPage />} />
               <Route path="/workflows" element={<WorkflowEditor />} />
               <Route path="/workflows/:workflowIdParam" element={<WorkflowEditor />} />

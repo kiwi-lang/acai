@@ -1046,6 +1046,8 @@ def create_router(config: AcaiConfig | None = None,
     # Providers CRUD (delegated to acai.provider.routes)
     # ==================================================================
     router.include_router(create_provider_router(config))
+    from acai.orchestrator.routes.catalog import create_catalog_router
+    router.include_router(create_catalog_router(config))
 
     # ==================================================================
     # System config

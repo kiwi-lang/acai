@@ -1133,3 +1133,70 @@ export async function updateKnowledgeDoc(subject: string, subsubject: string, ti
         body: JSON.stringify({ content }),
     });
 }
+
+// ── Inference hub: milabench catalog (read-only) ──────────────────────
+export interface CatalogResults {
+    status: string;
+    perf: Record<string, { output_throughput?: number; tpot_ms_p50?: number; ttft_ms_p50?: number;
+        output_tokens_per_joule?: number; completed?: number; failed?: number }>;
+    quality: Record<string, number>;
+    quality_avg: Record<string, number>;
+    rate: { value: number; metric: string } | null;
+    errors: string[];
+    mem_peak_gib?: number;
+    disk_gb?: number;
+    weights_gib?: number;
+    kv_cache_gib?: number;
+    gpu?: string;
+    end?: number;
+}
+export interface CatalogEntry {
+    name: string;
+    category: string;
+    file: string;
+    enabled: boolean;
+    tags: string[];
+    group: string;
+    backend: string;
+    model: string;
+    url: string;
+    variant_of: string | null;
+    variants: string[];
+    results: CatalogResults | null;
+    activatable: boolean;
+}
+export interface GpuGuard { busy: boolean; reasons: string[] }
+export interface ActivationPlan { provider: Record<string, any>; command: string; kind: string }
+export interface CatalogDetail extends CatalogEntry {
+    server_argv: string[];
+    variant_entries: CatalogEntry[];
+    plan: ActivationPlan | null;
+    plan_error?: string;
+}
+export interface CatalogList {
+    config_dir: string;
+    report: string | null;
+    errors: string[];
+    categories: Record<string, number>;
+    entries: CatalogEntry[];
+}
+
+export async function getCatalog(category = '', refresh = false): Promise<CatalogList> {
+    const q = new URLSearchParams();
+    if (category) q.set('category', category);
+    if (refresh) q.set('refresh', 'true');
+    return request(`/catalog${q.toString() ? `?${q}` : ''}`);
+}
+export async function getCatalogEntry(name: string): Promise<CatalogDetail> {
+    return request(`/catalog/${encodeURIComponent(name)}`);
+}
+export async function getGpuGuard(): Promise<GpuGuard> {
+    return request('/catalog/guard');
+}
+export async function activateCatalogEntry(name: string, save = false, port?: number):
+    Promise<ActivationPlan & { saved: boolean; guard: GpuGuard }> {
+    return request(`/catalog/${encodeURIComponent(name)}/activate`, {
+        method: 'POST',
+        body: JSON.stringify({ save, ...(port ? { port } : {}) }),
+    });
+}

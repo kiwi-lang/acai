@@ -91,6 +91,21 @@ embeddings.
   `cap_memory_fraction`, `kv_cache_budget`). The machine-wide environment is in `scripts/homelab/run.sh`.
 - Results: `/opt/milabench/runs/homelab.2026-11-11_00-11-41/report/{report.md,report.json,report.csv}`. Quarantine
   list: `/opt/milabench/homelab-quarantine.json`.
+- **ACAI's catalog (`acai/catalog/`, read-only):** `milabench.py` re-implements milabench's loader (`include`,
+  `merge` with `!delete`/`append`, `inherits` with tag union, `matrix`) instead of importing milabench (its import
+  needs `pathspec`, `omegaconf`, `ovld`, … that the ACAI venv lacks). One entry per leaf bench of each `*.yaml`
+  (`multigpu.yaml` skipped; `all.yaml` contributes only its own entries, filed under their `group`), joined with the
+  newest `<runs>/homelab.*/report/report.json`. `-think`, `-lcbfull` and `-think-lcbfull` entries are variants:
+  their quality scores fold into the base entry. `activate.py` builds a `ProviderConfig` from vLLM serving
+  entries only: the bench argv without `--no-enable-prefix-caching`, `--max-logprobs` and the fixed served name,
+  `--gpu-memory-utilization` capped at `hub.gpu_memory_max` (0.65), plus ACAI's host, port and name and the
+  tool/reasoning parsers; the binary is `/opt/milabench/venv/homelab-serving/bin/vllm` (`hub.vllm_bin`).
+  `guard.py` `gpu_busy()` returns busy when a PID in `/opt/milabench/runs/*.pids` is alive, when a `milabench run`,
+  `vllm serve`, `llama-server` or `sglang` process exists, or when `nvidia-smi` lists compute apps (the GB10 reports no
+  memory use). `LLMServer.start_process` refuses to start while busy; `ACAI_HUB_GPU_GUARD=off` overrides.
+  Options: `hub.milabench.dir|config|runs|report`. Routes: `GET /catalog[?category=&variants=&refresh=]`,
+  `GET /catalog/guard`, `GET /catalog/{name}` (with `plan`), `POST /catalog/{name}/activate {save?, port?, name?}`
+  (dry run; `save` writes providers.yaml, never starts). UI: the Models page (`/#/models`, `CatalogPage.tsx`).
 
 ### Current best models (2026-11-17, from report.md; quick-tier scores are small samples)
 
@@ -226,6 +241,9 @@ event-sequence parity tests.
    - Next: run the loop on real traces once the service is restarted and a model is up; then a reflector that writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
    - Gate each proposal on an offline eval set before promoting it.
 5. **Inference hub**
-   - A read-only milabench catalog with "activate as provider" that keeps the same launch argv and the 0.65 cap.
+   - Done (2026-11-19): read-only milabench catalog + Models page, "save as provider" (dry run, same argv, 0.65 cap),
+     GPU-busy guard in `LLMServer.start_process`.
+   - Next: llama.cpp / vLLM-Omni / ComfyUI entries as providers (their bench argv is milabench-specific); embedding
+     providers feeding `memory.embedder`; a KV budget like milabench's `kv_cache_budget`.
    - Service kinds: embedding, image, TTS, LoRA jobs.
    - A single-GPU service manager with a GPU-busy guard.

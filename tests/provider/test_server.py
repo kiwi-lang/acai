@@ -337,10 +337,24 @@ class TestStartProcess:
         server.start_process()
         assert server.process is None
 
+    @patch("acai.catalog.guard.gpu_busy")
+    @patch("acai.provider.server.LLMServer._kill_stale_lock")
+    @patch("subprocess.Popen")
+    def test_refuses_when_gpu_busy(self, mock_popen, mock_stale, mock_guard, tmp_path):
+        from acai.catalog.guard import GuardResult
+        from acai.provider.server import LLMServerError
+
+        mock_guard.return_value = GuardResult(True, ["queue chain.pids: pid 1 running"])
+        server = _make_server(tmp_path)
+        with pytest.raises(LLMServerError, match="GPU is busy.*chain.pids"):
+            server.start_process()
+        mock_popen.assert_not_called()
+
+    @patch("acai.catalog.guard.gpu_busy", return_value=MagicMock(busy=False))
     @patch("acai.provider.server.LLMServer._kill_stale_lock")
     @patch("subprocess.Popen")
     @patch("acai.orchestrator.env.build_env", return_value={"PATH": "/usr/bin"})
-    def test_starts_process_and_writes_lock(self, mock_env, mock_popen, mock_stale, tmp_path):
+    def test_starts_process_and_writes_lock(self, mock_env, mock_popen, mock_stale, _guard, tmp_path):
         mock_proc = MagicMock()
         mock_proc.pid = 54321
         mock_popen.return_value = mock_proc
