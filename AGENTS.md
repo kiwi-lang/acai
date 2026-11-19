@@ -107,7 +107,10 @@ embeddings.
   | vLLM-Omni TTS | `tts` | same; `--stage-overrides` fractions scaled down to the cap |
   | llama.cpp | `chat` (backend `llamacpp`) | `llama-server` from `/opt/milabench/extra/llamacpp/llama.cpp/build-cuda` (`hub.llamacpp_root`), the GGUF from the shared HF cache (else `--hf-repo`/`--hf-file` + a warning); milabench wrapper flags dropped, `expr()` evaluated, `--jinja` added |
 
-  Video (t2v/ti2v) and ComfyUI entries are not servable. vLLM argv drops `--no-enable-prefix-caching`,
+  | ComfyUI (`group: comfyui`) | `image` / `image_edit` / `upscale` / `3d` / `audio` / `video` (backend `comfyui`) | milabench's `/opt/milabench/extra/comfyui/ComfyUI/main.py` with `venv/comfyui` (`hub.comfy_root`, `hub.comfy_python`), `--listen 127.0.0.1`, every written directory under `workspace/comfyui/` |
+
+  vLLM-Omni video entries are not servable (other API); ComfyUI entries whose workflow file is missing from the
+  checkout (11 image-big ones) are listed but not activatable. vLLM argv drops `--no-enable-prefix-caching`,
   `--max-logprobs` and the fixed served name, caps memory at `hub.gpu_memory_max` (**0.55**, so an embedding server
   fits next to it in the 0.65 hub budget), and adds tool/reasoning parsers for chat. `ProviderConfig.gpu_memory`
   holds the share (flag, else measured peak × 1.1, else 0.4). Routes: `GET /catalog[?category=&variants=&refresh=]`,
@@ -126,10 +129,27 @@ embeddings.
   `workspace/llm_server.lock`); other services lock `workspace/services/<name>.lock`. `Hub.for_workspace(ws).ensure(prov)`
   starts non-chat providers on demand (chat providers start the usual way). Production runs `--extern_llm 1`, so
   there the hub only manages embedding/image/TTS servers.
+- **ComfyUI (`acai/hub/comfy.py`):** a ComfyUI provider's `extra` holds `workflow` (API-format JSON in the
+  milabench checkout), `models` (`DEST:REPO:FILE`, symlinked from the HF cache into `workspace/comfyui/models/DEST/`,
+  listed in `extra_model_paths.yaml`; missing files are downloaded only after the guard let the server start),
+  `sets` (`__NAME__` values) and `needs` (`prompt`, `image`). `run()` fills `__SEED__`, `__PROMPT__`,
+  `__IMAGE__`/`__INPUT__` (the input is copied into `workspace/comfyui/input/`; only files inside the workspace),
+  optional `__STEPS__` and latent width/height, posts `/prompt`, polls `/history/<id>` (present = finished),
+  and copies every output into `workspace/media/<images|video|audio|3d|files>/`. One ComfyUI process per provider.
+  Tests run against `tests/hub/fake_comfyui.py` (same flags and API).
+- **Idle shutdown:** `workspace/services/hub.json` (`idle_minutes`, 0 = off; `idle_include_chat`), or
+  `hub.idle_minutes`; a reaper thread started with the hub router stops unpinned servers unused that long
+  (`GET|PUT /hub/settings`, toggle in the services panel). The worker touches the chat service on each request.
+- **Safety details (from the 2026-11-19 review):** starts run under `services/.start.lock` (flock), refuse a port
+  another service records or anything listens on, records carry the pid start time (a reused pid is dropped,
+  never killed; the chat lock file pid is checked against the record or the command line), eviction stops
+  in-process servers via their own `stop()`, chat is evicted last and beats pins when it must run alone.
 - **Consumers:** memory embedder spec `provider:<name>` (`memory/embed.py` `ProviderEmbedder`: ensures the server,
-  then `/v1/embeddings`; index keyed by the model); tools `image_generate` and `speech_synthesize` →
-  `POST /hub/images` / `POST /hub/speech` (`hub/media.py`, files in `workspace/media/{images,audio}/`, served at
-  `GET /hub/media/{kind}/{file}`). Other hub routes: `GET /hub/services`, `POST /hub/providers/{name}/start`,
+  then `/v1/embeddings`; index keyed by the model; width read from the HF cache config so opening the index does
+  not start the server; a refused start is not retried for 60 s); tools `image_generate` (vLLM-Omni or ComfyUI),
+  `image_edit`, `image_upscale`, `media_generate` (3d/audio/video/...), `speech_synthesize` → `POST /hub/images`,
+  `/hub/comfy/run`, `/hub/speech` (`hub/media.py`, files in `workspace/media/<kind>/`, served at
+  `GET /hub/media/{kind}/{file}`; `POST /hub/upload` takes base64 inputs). Other hub routes: `GET /hub/services`, `POST /hub/providers/{name}/start`,
   `POST /hub/services/{name}/stop|pin`. UI: the Models page (`/#/models`: `CatalogPage.tsx`, `HubPanel.tsx` with the
   budget bar, services, start buttons and image/speech boxes).
 
@@ -234,8 +254,13 @@ event-sequence parity tests.
      embedder. The converse-scribe `scribe` and `curator` agents call `memory_search` first (hits from the
      knowledge base carry a `path` for the knowledge tools); the scribe is told to update the matching doc
      instead of creating a new one. Knowledge writes call `memory.mark_stale()` so the next search re-syncs.
-   - To do: ingest conversation summaries from compaction;
-     a real-embedder bench run; a UI memory page.
+   - Conversation summaries: *Compress Context* has a `summary` output; the *Remember Summary* node (wired in the
+     converse/think/converse-scribe blueprints; the Python graphs do the same in `_try_compress_conversation`)
+     indexes it as a `summary` document, one per conversation (`memory/summaries/<scope>/<conv>.md`, replaced as it
+     grows, re-synced on rebuild).
+   - Memory page (`/#/memory`, `MemoryPage.tsx`): stats + re-sync, search with fts/vector ranks, notes (edit/delete/
+     add), documents and their chunks. Routes `/memory/documents`, `/memory/document?id=`, `/memory/notes[/{scope}/{name}]`.
+   - To do: a real-embedder bench run.
 4. **Self-improvement** (itself a blueprint; first stage done 2026-11-18)
    - Done: `acai/improve/` trace store and scorer; `load_traces` → `score_traces` nodes (category
      Improve) in the `self-improve` blueprint, whose reply is the markdown report.
@@ -271,6 +296,7 @@ event-sequence parity tests.
      from vLLM, vLLM-Omni and llama.cpp entries; the single-GPU service manager (guard, budget, LRU eviction, pins);
      `provider:<name>` memory embedder; `image_generate` / `speech_synthesize` tools. All mock-tested: nothing has
      been started on the GPU yet (the queue is running).
+   - Done the same day: review fixes, idle shutdown, ComfyUI workflow providers (48 entries) with edit/upscale/3D/
+     audio/video, the Memory page.
    - Next: first real start once the queue is done (bge-m3 embedding, then the real-embedder memory bench; FLUX
-     schnell); ComfyUI workflows (image-edit, upscale, 3D); video; LoRA jobs; idle shutdown; a KV budget like
-     milabench's `kv_cache_budget`.
+     schnell through vLLM-Omni and ComfyUI); LoRA jobs; a KV budget like milabench's `kv_cache_budget`.

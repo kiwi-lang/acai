@@ -449,6 +449,11 @@ class Hub:
             name_lock = self._name_locks.setdefault(prov.name, threading.Lock())
         with name_lock:
             srv = self._server(prov)
+            comfy = prov.backend == "comfyui"
+            if comfy:
+                from acai.hub import comfy as comfy_mod
+
+                comfy_mod.prepare_dirs(self.workspace, prov)
             try:
                 if get(self.workspace, prov.name) and srv.is_running():
                     if wait and not srv.is_healthy():
@@ -461,6 +466,9 @@ class Hub:
                 self._failed[prov.name] = (time.monotonic(), str(exc))
                 raise
             self._failed.pop(prov.name, None)
+            if comfy:
+                # after the guard let the server start: downloading what the cache lacks is allowed now
+                comfy_mod.link_models(self.workspace, prov, download=True)
             touch(self.workspace, prov.name)
             return base_url(prov.endpoint)
 

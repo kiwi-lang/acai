@@ -235,6 +235,48 @@ def flag(argv: list[str], name: str, default=None):
     return default
 
 
+def _as_list(v) -> list[str]:
+    if v is None or v is False:
+        return []
+    items = v if isinstance(v, list) else [v]
+    out = []
+    for it in items:
+        out += [x for x in str(it).split(",") if x]
+    return out
+
+
+def comfy_spec(cfg: dict) -> dict | None:
+    """A ComfyUI bench's workflow (absolute path), models (``DEST:REPO:FILE``),
+    placeholder values (``{"__NAME__": value}``), inputs and the placeholders the
+    workflow still needs from the caller (``prompt`` / ``image`` / ``input``)."""
+    argv = cfg.get("argv") or {}
+    wf = argv.get("--workflow")
+    definition = cfg.get("definition")
+    if not wf or not definition:
+        return None
+    base = os.path.dirname(os.path.abspath(cfg.get("config_file", "")))
+    bench_dir = os.path.normpath(os.path.join(base, definition))
+    path = os.path.normpath(os.path.join(bench_dir, str(wf)))
+    sets = {}
+    for kv in _as_list(argv.get("--set")):
+        k, _, v = kv.partition("=")
+        if k:
+            sets[f"__{k}__"] = v
+    needs = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        for token, need in (("__PROMPT__", "prompt"), ("__IMAGE__", "image")):
+            if token in text and token not in sets:
+                needs.append(need)
+        if "__INPUT__" in text:      # the bench sets a sample file here: the caller gives its own
+            needs.append("image")
+    except OSError:
+        text = ""
+    return {"workflow": path, "exists": bool(text), "models": _as_list(argv.get("--model")),
+            "sets": sets, "inputs": _as_list(argv.get("--input")), "needs": needs}
+
+
 # ── report ───────────────────────────────────────────────────────────
 
 def latest_report(runs_dir: str) -> str | None:
@@ -367,6 +409,9 @@ def build_catalog(config_dir: str, report_path: str | None = None, *, arch: str 
             backend = server.get("backend") or cfg.get("group") or ""
             model = server_model(argv) if (cfg.get("group") == "serving"
                                            or backend in ("vllm-omni", "sglang")) else ""
+            comfy = comfy_spec(cfg) if cfg.get("group") == "comfyui" else None
+            if comfy:
+                model = comfy["models"][0].split(":")[1] if comfy["models"] else os.path.basename(comfy["workflow"])
             if not model:
                 model = str((cfg.get("client") or {}).get("argv", {}).get("--model", "")
                             or flag(argv, "--model", "") or (cfg.get("argv") or {}).get("--model", ""))
@@ -379,6 +424,8 @@ def build_catalog(config_dir: str, report_path: str | None = None, *, arch: str 
                 "task": str(((cfg.get("client") or {}).get("argv") or {}).get("--task", "") or ""),
                 "variant_of": None, "variants": [], "results": None,
             }
+            if comfy:
+                cat.entries[name]["comfy"] = comfy
 
     rows_by_bench: dict[str, list[dict]] = {}
     for r in load_report(report_path):

@@ -7,7 +7,10 @@
 ``GET|PUT /hub/settings``                 ``{idle_minutes (0 = off), idle_include_chat}``
 ``POST /hub/images``                      ``{prompt, provider?, size?, steps?, seed?, negative_prompt?}``
 ``POST /hub/speech``                      ``{text, provider?, voice?, language?}``
-``GET  /hub/media/{images|audio}/{file}``
+``POST /hub/comfy/run``                   ``{kind? | provider?, prompt?, image?, seed?, steps?, size?}``: run a
+                                          ComfyUI workflow provider (image, image_edit, upscale, 3d, audio, video)
+``POST /hub/upload``                      ``{name, data (base64)}`` → ``{path}`` (an input for edit/upscale/3D)
+``GET  /hub/media/{kind}/{file}``         generated files (images, audio, video, 3d, files, uploads)
 """
 
 from __future__ import annotations
@@ -63,6 +66,7 @@ def create_hub_router(config: AcaiConfig, *, reaper: bool = True) -> APIRouter:
             rec["healthy"] = _healthy(rec.get("endpoint", "")) if rec.get("endpoint") else False
         st["guard"] = gpu_busy(ignore_pids=manager.own_pids(config.workspace)).as_dict()
         st["providers"] = [{"name": p.name, "kind": p.kind, "model": p.model, "managed": p.managed,
+                            "backend": p.backend, "needs": list((p.extra or {}).get("needs") or []),
                             "gpu_memory": manager.gpu_fraction(p) if p.managed else 0.0}
                            for p in config.providers]
         return st
@@ -134,6 +138,52 @@ def create_hub_router(config: AcaiConfig, *, reaper: bool = True) -> APIRouter:
             return JSONResponse({"error": str(exc)}, status_code=409)
         except requests.RequestException as exc:
             return JSONResponse({"error": f"speech server: {exc}"}, status_code=502)
+
+    @router.post("/hub/comfy/run")
+    async def comfy_run(request: Request):
+        from acai.hub import comfy
+
+        body = await _body(request)
+        name, kind = str(body.get("provider") or ""), str(body.get("kind") or "")
+        try:
+            if name:
+                prov = config.get_provider(name)
+                if prov is None:
+                    raise HubError(f"no provider named {name!r}")
+            else:
+                prov = next((p for p in config.providers if p.backend == "comfyui" and p.kind == kind), None)
+                if prov is None:
+                    raise HubError(f"no ComfyUI provider of kind {kind or '?'}: save one from the Models page")
+            if prov.backend != "comfyui":
+                raise HubError(f"{prov.name} is not a ComfyUI workflow provider")
+            return await asyncio.to_thread(
+                comfy.run, config.workspace, prov, prompt=str(body.get("prompt") or ""),
+                image=str(body.get("image") or ""), seed=body.get("seed"), steps=body.get("steps"),
+                size=str(body.get("size") or ""))
+        except (HubError, LLMServerError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except requests.RequestException as exc:
+            return JSONResponse({"error": f"ComfyUI: {exc}"}, status_code=502)
+
+    @router.post("/hub/upload")
+    async def upload(request: Request):
+        import base64
+        import binascii
+
+        from acai.hub.media import save_file
+
+        body = await _body(request)
+        name = os.path.basename(str(body.get("name") or "upload"))
+        try:
+            data = base64.b64decode(str(body.get("data") or ""), validate=True)
+        except (binascii.Error, ValueError):
+            return JSONResponse({"error": "data must be base64"}, status_code=400)
+        if not data:
+            return JSONResponse({"error": "empty upload"}, status_code=400)
+        if len(data) > 64 * 1024 * 1024:
+            return JSONResponse({"error": "upload larger than 64 MB"}, status_code=413)
+        stem, ext = os.path.splitext(name)
+        return save_file(config.workspace, "uploads", stem, data, ext.lower())
 
     @router.get("/hub/media/{kind}/{file}")
     def media(kind: str, file: str):

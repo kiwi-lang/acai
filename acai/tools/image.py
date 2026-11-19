@@ -47,3 +47,47 @@ def generate(prompt: str, size: str = "1024x1024", steps: int = 0, seed: int = -
     if "error" in res:
         return json.dumps({"error": res["error"]})
     return json.dumps({k: res.get(k) for k in ("path", "url", "model", "seconds")})
+
+
+def _comfy(payload: dict) -> str:
+    client = current_client()
+    if client is None:
+        return json.dumps({"error": "no orchestrator client in worker context"})
+    try:
+        res = client.post("/hub/comfy/run", payload, timeout=3600)
+    except Exception as exc:
+        log.exception("comfy run failed")
+        return json.dumps({"error": str(exc)})
+    if "error" in res:
+        return json.dumps({"error": res["error"]})
+    return json.dumps({"files": [{k: f.get(k) for k in ("path", "url", "kind")} for f in res.get("files", [])],
+                       "model": res.get("model"), "seconds": res.get("seconds")})
+
+
+@tool(permissions=("write",), resources=("media:write",))
+def edit(instruction: str, image: str, seed: int = -1, provider: str = "") -> str:
+    """Edit an existing image following an instruction (ComfyUI edit workflow) and save the result.
+
+    The first call may take several minutes while the model loads.
+
+    Args:
+        instruction: The change to make, in English (e.g. "make the sky a sunset, keep everything else").
+        image: Path of the input image, inside the workspace (e.g. a file image_generate returned).
+        seed: Random seed (-1 = random).
+        provider: Edit provider name (empty = the first image-edit provider).
+    """
+    payload = {"kind": "image_edit", "provider": provider, "prompt": instruction, "image": image}
+    if seed >= 0:
+        payload["seed"] = seed
+    return _comfy(payload)
+
+
+@tool(permissions=("write",), resources=("media:write",))
+def upscale(image: str, provider: str = "") -> str:
+    """Upscale an image (ComfyUI upscale workflow, typically 4x) and save the result.
+
+    Args:
+        image: Path of the input image, inside the workspace.
+        provider: Upscale provider name (empty = the first upscale provider).
+    """
+    return _comfy({"kind": "upscale", "provider": provider, "image": image})

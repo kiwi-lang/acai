@@ -46,6 +46,12 @@ DEFAULT_VLLM_BIN = "/opt/milabench/venv/homelab-serving/bin/vllm"
 DEFAULT_OMNI_BIN = "/opt/milabench/venv/homelab-omni/bin/vllm"
 DEFAULT_LLAMACPP_ROOT = "/opt/milabench/extra/llamacpp/llama.cpp"
 DEFAULT_HF_CACHE = "/opt/milabench/data/hub"
+DEFAULT_COMFY_ROOT = "/opt/milabench/extra/comfyui/ComfyUI"
+DEFAULT_COMFY_PYTHON = "/opt/milabench/venv/comfyui/bin/python"
+# ComfyUI catalog category → provider kind (edit = prompt + image in)
+COMFY_KINDS = {"image": "image", "image-big": "image", "image-edit": "image_edit", "upscale": "upscale",
+               "3d": "3d", "audio": "audio", "video": "video"}
+SERVABLE_KINDS = ("chat", "embedding", "image", "tts", "image_edit", "upscale", "3d", "audio", "video")
 VIDEO_TASKS = ("t2v", "i2v", "ti2v", "v2v")
 
 
@@ -190,8 +196,16 @@ def _template(head: list[str], argv: list[str]) -> str:
 # ── kinds ────────────────────────────────────────────────────────────
 
 def entry_kind(entry: dict) -> str:
-    """chat | embedding | image | tts | video | '' (not servable)."""
+    """chat | embedding | image | tts | image_edit | upscale | 3d | audio | video | '' (not servable).
+
+    vLLM-Omni video is reported as ``video`` but not servable (its API differs);
+    ComfyUI video workflows are."""
     group, backend = entry.get("group"), entry.get("backend")
+    if group == "comfyui" and entry.get("comfy"):
+        needs = entry["comfy"].get("needs", [])
+        if "prompt" in needs and "image" in needs:
+            return "image_edit"
+        return COMFY_KINDS.get(entry.get("category", ""), "image")
     argv = entry.get("server_argv") or []
     if group == "serving" and backend == "vllm":
         return "embedding" if flag(argv, "--runner") == "pooling" else "chat"
@@ -312,31 +326,68 @@ def _llamacpp(entry: dict, pname: str, kind: str) -> tuple[str, float, int, list
     return tpl, _measured_fraction(entry) or 0.4, per_slot, warnings
 
 
-def to_provider(entry: dict, *, port: int = 9123, name: str = "") -> tuple[ProviderConfig, list[str]]:
+def _comfy_workspace(workspace: str | None) -> str:
+    ws = workspace or os.environ.get("ACAI_WORKSPACE") or "workspace"
+    return os.path.join(os.path.abspath(ws), "comfyui")
+
+
+def _comfy(entry: dict, pname: str, kind: str, workspace: str | None = None) -> tuple[str, float, int, list[str]]:
+    spec = entry["comfy"]
+    if not spec.get("exists"):
+        raise ActivationError(f"{entry['name']}: workflow file missing ({spec.get('workflow')})")
+    root = _opt("hub.comfy_root", str, "") or os.environ.get("MILABENCH_COMFY_ROOT") or DEFAULT_COMFY_ROOT
+    py = _bin("hub.comfy_python", DEFAULT_COMFY_PYTHON, "python3")
+    warnings = []
+    if not os.path.isfile(os.path.join(root, "main.py")):
+        warnings.append(f"ComfyUI not found at {root}")
+    w = _comfy_workspace(workspace)
+    # milabench's checkout and custom nodes, but every directory ComfyUI writes to is ACAI's;
+    # 127.0.0.1 only: ComfyUI has no authentication
+    head = [_q(py), _q(os.path.join(root, "main.py")), "--listen 127.0.0.1", "--port {server_port}",
+            "--disable-auto-launch"]
+    args = ["--output-directory", f"{w}/output", "--input-directory", f"{w}/input",
+            "--temp-directory", f"{w}/temp", "--user-directory", f"{w}/user",
+            "--extra-model-paths-config", f"{w}/extra_model_paths.yaml"]
+    tpl = " ".join(head + [_q(a) for a in args])
+    return tpl, _measured_fraction(entry) or 0.5, 0, warnings
+
+
+def to_provider(entry: dict, *, port: int = 9123, name: str = "",
+                workspace: str | None = None) -> tuple[ProviderConfig, list[str]]:
     kind = entry_kind(entry)
-    if kind in ("", "video"):
+    if kind == "video" and entry.get("backend") == "vllm-omni" or kind == "":
         what = "video generation" if kind == "video" else f"{entry.get('group') or '?'}/{entry.get('backend') or '?'}"
         raise ActivationError(f"{entry.get('name')}: {what} entries cannot be served from ACAI yet")
     model = entry.get("model") or ""
     if not model:
         raise ActivationError(f"{entry.get('name')}: no model in the server argv")
     pname = name or provider_name(entry["name"])
-    builder = _llamacpp if entry.get("group") == "llamacpp" else _omni if entry.get("backend") == "vllm-omni" else _vllm
-    tpl, frac, ctx, warnings = builder(entry, pname, kind)
+    extra: dict = {}
+    if entry.get("group") == "comfyui" and entry.get("comfy"):
+        tpl, frac, ctx, warnings = _comfy(entry, pname, kind, workspace)
+        backend = "comfyui"
+        c = entry["comfy"]
+        extra = {"workflow": c["workflow"], "models": list(c["models"]), "sets": dict(c["sets"]),
+                 "needs": list(c["needs"]), "source": entry["name"]}
+    else:
+        builder = (_llamacpp if entry.get("group") == "llamacpp"
+                   else _omni if entry.get("backend") == "vllm-omni" else _vllm)
+        tpl, frac, ctx, warnings = builder(entry, pname, kind)
+        backend = "llamacpp" if entry.get("group") == "llamacpp" else "vllm"
     ctx = ctx or 32768
     prov = ProviderConfig(
-        name=pname, backend="llamacpp" if entry.get("group") == "llamacpp" else "vllm",
+        name=pname, backend=backend,
         server_port=port, launch_template=tpl, kind=kind, gpu_memory=round(frac, 3),
         context_window=ctx, max_tokens=min(8192, max(512, ctx // 2)),
-        models=[ModelConfig(name=model, slug=pname, context_window=ctx)],
+        models=[ModelConfig(name=model, slug=pname, context_window=ctx)], extra=extra,
     )
     return prov, warnings
 
 
-def activation_plan(entry: dict, *, port: int = 9123, name: str = "") -> dict:
+def activation_plan(entry: dict, *, port: int = 9123, name: str = "", workspace: str | None = None) -> dict:
     """``{"provider", "command", "kind", "gpu_memory", "warnings"}`` (no side effect)."""
     from acai.provider.config import _provider_to_dict
 
-    prov, warnings = to_provider(entry, port=port, name=name)
+    prov, warnings = to_provider(entry, port=port, name=name, workspace=workspace)
     return {"provider": _provider_to_dict(prov), "command": prov.build_command(), "kind": prov.kind,
             "gpu_memory": prov.gpu_memory, "warnings": warnings}

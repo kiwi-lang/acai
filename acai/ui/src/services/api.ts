@@ -1230,7 +1230,8 @@ export interface HubStatus {
     used: number;
     services: HubService[];
     guard: GpuGuard;
-    providers: { name: string; kind: string; model: string; managed: boolean; gpu_memory: number }[];
+    providers: { name: string; kind: string; model: string; managed: boolean; gpu_memory: number;
+        backend: string; needs: string[] }[];
 }
 export interface MediaResult { file: string; path: string; url: string; model: string; seconds: number; provider: string }
 
@@ -1310,4 +1311,16 @@ export async function deleteMemoryNote(scope: string, name: string): Promise<{ d
 }
 export async function rememberNote(text: string, name = '', project = ''): Promise<{ status: string; doc_id: string; duplicate_of: string }> {
     return request('/memory/remember', { method: 'POST', body: JSON.stringify({ text, name, project }) });
+}
+
+export interface MediaFile { file: string; path: string; url: string; kind: string; bytes: number }
+export async function uploadMedia(file: File): Promise<MediaFile> {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    return request('/hub/upload', { method: 'POST', body: JSON.stringify({ name: file.name, data: btoa(bin) }) });
+}
+export async function runComfy(provider: string, opts: { prompt?: string; image?: string; seed?: number } = {}):
+    Promise<{ files: MediaFile[]; model: string; seconds: number; seed: number }> {
+    return request('/hub/comfy/run', { method: 'POST', body: JSON.stringify({ provider, ...opts }) });
 }

@@ -2,10 +2,63 @@ import { useState, useEffect, useCallback } from 'react';
 import { Box, VStack, HStack, Text, Heading, Badge, Input, IconButton, Spinner } from '@chakra-ui/react';
 import {
     getHubStatus, saveHubSettings, startHubProvider, stopHubService, pinHubService, generateImage, synthesizeSpeech,
-    type HubStatus, type MediaResult,
+    uploadMedia, runComfy, type HubStatus, type MediaResult, type MediaFile,
 } from '../services/api';
 
-const KIND_COLOR: Record<string, string> = { chat: 'blue', embedding: 'teal', image: 'purple', tts: 'orange' };
+const KIND_COLOR: Record<string, string> = {
+    chat: 'blue', embedding: 'teal', image: 'purple', tts: 'orange', image_edit: 'pink', upscale: 'cyan',
+    '3d': 'yellow', audio: 'orange', video: 'red',
+};
+
+const MediaView = ({ f }: { f: MediaFile }) => {
+    if (f.kind === 'images') return <img src={f.url} alt={f.file} style={{ maxWidth: '100%', maxHeight: 480, borderRadius: 4 }} />;
+    if (f.kind === 'video') return <video controls src={f.url} style={{ maxWidth: '100%', maxHeight: 480 }} />;
+    if (f.kind === 'audio') return <audio controls src={f.url} />;
+    return <a href={f.url} download={f.file}><Text fontSize="xs" textDecoration="underline">{f.file}</Text></a>;
+};
+
+/** Run a saved ComfyUI workflow provider: prompt and/or input image, outputs shown inline. */
+const WorkflowBox = ({ providers, busy, run }: {
+    providers: HubStatus['providers']; busy: string; run: (key: string, fn: () => Promise<unknown>) => void;
+}) => {
+    const [name, setName] = useState(providers[0]?.name || '');
+    const [prompt, setPrompt] = useState('');
+    const [file, setFile] = useState<File | null>(null);
+    const [out, setOut] = useState<{ files: MediaFile[]; model: string; seconds: number } | null>(null);
+    const prov = providers.find(p => p.name === name) || providers[0];
+    if (!prov) return null;
+    const needsPrompt = prov.needs.includes('prompt');
+    const needsImage = prov.needs.includes('image');
+    const ready = (!needsPrompt || prompt.trim()) && (!needsImage || file);
+    return (
+        <Box>
+            <Text fontSize="xs" fontWeight={600} color="var(--text-secondary)" mb={1}>ComfyUI workflows</Text>
+            <HStack gap={2} flexWrap="wrap">
+                <select value={prov.name} onChange={e => { setName(e.target.value); setOut(null); }}
+                    style={{ fontSize: 12, background: 'transparent', color: 'inherit' }}>
+                    {providers.map(p => <option key={p.name} value={p.name}>{p.name} ({p.kind})</option>)}
+                </select>
+                {needsPrompt && (
+                    <Input size="xs" flex={1} minW="200px" placeholder={prov.kind === 'image_edit' ? 'What to change' : 'Prompt'}
+                        value={prompt} onChange={e => setPrompt(e.target.value)} />
+                )}
+                {needsImage && <input type="file" accept="image/*" onChange={e => setFile(e.target.files?.[0] || null)}
+                    style={{ fontSize: 12 }} />}
+                <Btn label={busy === 'comfy' ? 'Running…' : 'Run'} disabled={!!busy || !ready}
+                    onClick={() => run('comfy', async () => {
+                        const image = needsImage && file ? (await uploadMedia(file)).path : undefined;
+                        setOut(await runComfy(prov.name, { prompt: needsPrompt ? prompt : undefined, image }));
+                    })} />
+            </HStack>
+            {out && (
+                <VStack align="stretch" mt={2} gap={1}>
+                    {out.files.map(f => <MediaView key={f.path} f={f} />)}
+                    <Text fontSize="10px" color="var(--text-tertiary)">{out.model} · {out.seconds}s</Text>
+                </VStack>
+            )}
+        </Box>
+    );
+};
 
 const Btn = ({ label, onClick, disabled }: { label: string; onClick: () => void; disabled?: boolean }) => (
     <IconButton aria-label={label} size="xs" variant="outline" disabled={disabled} onClick={onClick}>
@@ -131,6 +184,9 @@ const HubPanel = () => {
                 </Box>
             )}
 
+            {st.providers.some(p => p.backend === 'comfyui') && (
+                <WorkflowBox providers={st.providers.filter(p => p.backend === 'comfyui')} busy={busy} run={run} />
+            )}
             {has('image') && (
                 <Box>
                     <Text fontSize="xs" fontWeight={600} color="var(--text-secondary)" mb={1}>Image</Text>

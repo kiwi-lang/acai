@@ -11,13 +11,14 @@ import base64
 import os
 import re
 import time
+import uuid
 
 import requests
 
 from acai.hub.manager import Hub, HubError, touch
 from acai.provider.config import ProviderConfig
 
-MEDIA_KINDS = {"images": ".png", "audio": ".wav"}
+MEDIA_KINDS = {"images": ".png", "audio": ".wav", "video": ".mp4", "3d": ".glb", "files": "", "uploads": ""}
 TIMEOUT = 900
 
 
@@ -39,21 +40,38 @@ def media_dir(workspace: str, kind: str) -> str:
     return os.path.join(os.path.abspath(workspace), "media", kind)
 
 
-def _save(workspace: str, kind: str, stem: str, data: bytes) -> dict:
+def save_file(workspace: str, kind: str, stem: str, data: bytes, ext: str | None = None) -> dict:
+    """Write *data* to ``media/<kind>/<time>-<slug><ext>`` → ``{file, path, url, bytes, kind}``."""
+    if kind not in MEDIA_KINDS:
+        kind = "files"
     d = media_dir(workspace, kind)
     os.makedirs(d, exist_ok=True)
     slug = re.sub(r"[^a-z0-9]+", "-", stem.lower()).strip("-")[:40] or kind
-    name = f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}{MEDIA_KINDS[kind]}"
+    ext = ext if ext is not None else MEDIA_KINDS[kind]
+    ext = ext if re.fullmatch(r"(\.[A-Za-z0-9]{1,6})?", ext or "") else ""
+    name = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}-{slug}{ext}"
     path = os.path.join(d, name)
     with open(path, "wb") as f:
         f.write(data)
-    return {"file": name, "path": path, "url": f"/api/agent/hub/media/{kind}/{name}", "bytes": len(data)}
+    return {"file": name, "path": path, "url": f"/api/agent/hub/media/{kind}/{name}", "bytes": len(data),
+            "kind": kind}
+
+
+_save = save_file
 
 
 def generate_image(workspace: str, prov: ProviderConfig, prompt: str, *, size: str = "1024x1024",
                    steps: int | None = None, seed: int | None = None, negative_prompt: str = "") -> dict:
     if not prompt.strip():
         raise HubError("empty prompt")
+    if prov.backend == "comfyui":
+        from acai.hub import comfy
+
+        res = comfy.run(workspace, prov, prompt=prompt, seed=seed, steps=steps,
+                        size=size if size and size != "1024x1024" else "")
+        first = res["files"][0]
+        return {**first, "provider": prov.name, "model": prov.model, "seconds": res["seconds"],
+                "files": res["files"]}
     if not re.fullmatch(r"\d{2,4}x\d{2,4}", size or ""):
         raise HubError(f"size must look like 1024x1024, got {size!r}")
     endpoint = Hub.for_workspace(workspace).ensure(prov)

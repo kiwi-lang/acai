@@ -270,6 +270,8 @@ class ProviderConfig:
     # share of the GPU memory the server takes (0: from the launch command's
     # --gpu-memory-utilization), for the hub's memory budget
     gpu_memory: float = 0.0
+    # backend-specific settings (ComfyUI: workflow, models, placeholder values, needs)
+    extra: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if not self.endpoint and self.server_port:
@@ -381,6 +383,7 @@ class ProviderConfig:
             models=models,
             kind=str(d.get("kind") or "chat"),
             gpu_memory=float(d.get("gpu_memory") or 0.0),
+            extra=dict(d.get("extra") or {}),
         )
 
 
@@ -474,6 +477,8 @@ def _provider_to_dict(p: ProviderConfig) -> dict:
         d["kind"] = p.kind
     if p.gpu_memory:
         d["gpu_memory"] = p.gpu_memory
+    if p.extra:
+        d["extra"] = p.extra
     if p.models:
         d["models"] = [asdict(m) for m in p.models]
     return d

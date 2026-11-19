@@ -67,7 +67,7 @@ def create_catalog_router(config: AcaiConfig) -> APIRouter:
         out = {**e, "activatable": _activatable(e), "kind": entry_kind(e),
                "variant_entries": [cat.entries[v] for v in e["variants"] if v in cat.entries]}
         try:
-            out["plan"] = activation_plan(e)
+            out["plan"] = activation_plan(e, port=_free_port(config, e), workspace=config.workspace)
         except ActivationError as exc:
             out["plan"] = None
             out["plan_error"] = str(exc)
@@ -82,8 +82,8 @@ def create_catalog_router(config: AcaiConfig) -> APIRouter:
         try:
             pname = str(body.get("name") or "")
             port = int(body.get("port") or 0) or _free_port(config, e, pname)
-            prov, _ = to_provider(e, port=port, name=pname)
-            plan = activation_plan(e, port=port, name=prov.name)
+            prov, _ = to_provider(e, port=port, name=pname, workspace=config.workspace)
+            plan = activation_plan(e, port=port, name=prov.name, workspace=config.workspace)
         except (ActivationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         saved = False
@@ -114,4 +114,10 @@ def _free_port(config, entry: dict, name: str = "") -> int:
 
 
 def _activatable(e: dict) -> bool:
-    return entry_kind(e) in ("chat", "embedding", "image", "tts") and bool(e.get("model"))
+    from acai.catalog.activate import SERVABLE_KINDS
+
+    if e.get("group") == "comfyui":
+        return bool(e.get("comfy") and e["comfy"].get("exists"))
+    if e.get("backend") == "vllm-omni" and entry_kind(e) == "video":
+        return False
+    return entry_kind(e) in SERVABLE_KINDS and bool(e.get("model"))
