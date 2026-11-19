@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Box, VStack, HStack, Text, Heading, Spinner, Badge, Input, IconButton } from '@chakra-ui/react';
+import HubPanel from './HubPanel';
 import {
     getCatalog, getCatalogEntry, getGpuGuard, activateCatalogEntry,
     type CatalogList, type CatalogEntry, type CatalogDetail, type CatalogResults, type GpuGuard,
@@ -226,6 +227,7 @@ const CatalogPage = () => {
                         <Box>
                             <HStack>
                                 <Heading size="sm" color="var(--text-primary)" flex={1}>{short(detail.name)}</Heading>
+                                {detail.kind && <Badge size="xs" colorPalette="purple">{detail.kind}</Badge>}
                                 {!detail.enabled && <Badge size="xs">disabled in suite</Badge>}
                             </HStack>
                             <Text fontSize="xs" color="var(--text-tertiary)">
@@ -280,13 +282,22 @@ const CatalogPage = () => {
                                         whiteSpace="pre-wrap" wordBreak="break-all">
                                         {detail.plan.command}
                                     </Box>
+                                    <Text fontSize="10px" color="var(--text-tertiary)">
+                                        {detail.plan.kind} provider · {Math.round(detail.plan.gpu_memory * 100)}% of the
+                                        GPU memory (counts against the hub budget)
+                                    </Text>
+                                    {detail.plan.warnings.map(w => (
+                                        <Text key={w} fontSize="xs" color="orange.300">{w}</Text>
+                                    ))}
                                     <HStack>
                                         <IconButton aria-label="Save as provider" size="xs" variant="outline"
                                             disabled={busy} onClick={onSave}>
                                             <Text fontSize="xs" px={1}>Save as provider “{detail.plan.provider.name}”</Text>
                                         </IconButton>
                                         <Text fontSize="10px" color="var(--text-tertiary)">
-                                            Adds it to Settings → Providers; nothing is started.
+                                            {detail.plan.kind === 'chat'
+                                                ? 'Adds it to Settings → Providers; nothing is started.'
+                                                : 'Adds it to the providers; it starts on demand (Services, below the list).'}
                                         </Text>
                                     </HStack>
                                     {notice && <Text fontSize="xs" color="green.300">{notice}</Text>}
@@ -298,6 +309,8 @@ const CatalogPage = () => {
                     </VStack>
                 ) : (
                     <VStack align="stretch" gap={2}>
+                        <HubPanel />
+                        <Box h={4} />
                         <Heading size="sm" color="var(--text-primary)">Inference hub</Heading>
                         <Text fontSize="sm" color="var(--text-secondary)">
                             Pick a model to see its benchmark results and the command ACAI would use to serve it.

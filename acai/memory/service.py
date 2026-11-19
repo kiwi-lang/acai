@@ -83,7 +83,7 @@ def workspace_index(workspace: str, *, backend: str | None = None,
     with _lock:
         idx = _indexes.get(key)
         if idx is None:
-            emb = make_embedder(espec)
+            emb = make_embedder(espec, workspace)
             name = f"{backend}-{_slug(emb.name)}"
             path = os.path.join(workspace, "memory", name + (".db" if backend == "sqlite" else ""))
             idx = open_index(backend, path, emb)

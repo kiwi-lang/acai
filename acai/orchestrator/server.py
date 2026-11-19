@@ -1048,6 +1048,8 @@ def create_router(config: AcaiConfig | None = None,
     router.include_router(create_provider_router(config))
     from acai.orchestrator.routes.catalog import create_catalog_router
     router.include_router(create_catalog_router(config))
+    from acai.orchestrator.routes.hub import create_hub_router
+    router.include_router(create_hub_router(config))
 
     # ==================================================================
     # System config

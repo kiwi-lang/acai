@@ -465,9 +465,10 @@ class AcaiConfig:
         """Return the default provider (first in the list)."""
         if self._active_name:
             p = self.get_provider(self._active_name)
-            if p:
+            if p and p.kind == "chat":
                 return p
-        return self.providers[0] if self.providers else _default_provider()
+        chat = [p for p in self.providers if p.kind == "chat"]
+        return chat[0] if chat else _default_provider()
 
     def set_active(self, name: str) -> None:
         """Explicitly activate a provider by name."""
@@ -475,7 +476,7 @@ class AcaiConfig:
 
     def local_provider(self) -> ProviderConfig | None:
         """Return the highest-priority managed provider, or ``None``."""
-        managed = [p for p in self.providers if p.managed]
+        managed = [p for p in self.providers if p.managed and p.kind == "chat"]
         if not managed:
             return None
         return sorted(managed, key=lambda p: -p.priority)[0]

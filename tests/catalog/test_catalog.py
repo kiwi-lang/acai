@@ -62,8 +62,21 @@ homelab-llamacpp-q:
     group: llamacpp
     server:
       argv:
+        --repo: org/Q-GGUF
+        --file: q.gguf
         --model: org/Q
+        --backend: "{backend}"
+        --n-gpu-layers: 999
         --parallel: "{concurrency}"
+        --ctx-size: "expr({concurrency} * 8192)"
+homelab-embed-x:
+  inherits: _serving
+  tags: [embeddings]
+  server:
+    argv:
+      org/Embed-X: true
+      --runner: pooling
+      --gpu-memory-utilization: 0.3
 """
 
 THINK = """
@@ -75,6 +88,35 @@ homelab-vllm-gemma-x-think:
 
 IMAGE = """
 include: [_base.yaml]
+_omni:
+  inherits: _defaults
+  group: omni
+  server:
+    backend: vllm-omni
+homelab-omni-flux:
+  inherits: _omni
+  server:
+    argv:
+      bfl/flux-s: true
+      --quantization: fp8
+  client:
+    argv:
+      --task: t2i
+homelab-omni-wan:
+  inherits: _omni
+  server:
+    argv:
+      wan/t2v: true
+  client:
+    argv:
+      --task: t2v
+homelab-tts-x:
+  inherits: _omni
+  group: tts
+  server:
+    argv:
+      org/tts-x: true
+      --stage-overrides: '{"0": {"gpu_memory_utilization": 0.6}, "1": {"gpu_memory_utilization": 0.2}}'
 homelab-comfyui-flux:
   inherits: _comfy
   enabled: true
@@ -94,6 +136,10 @@ REPORT = [
      **{f"acc.qualitybench.{t}.think-on": v for t, v in [("gsm8k", 0.9), ("ifeval", 0.7), ("lcb", 0.2)]}},
     {"bench": "homelab-comfyui-flux", "status": "ok", "rate_mean": 0.2, "rate_metric": "images/s"},
     {"bench": "homelab-llamacpp-q-native-conc1", "status": "failed", "error": "boom"},
+    {"bench": "homelab-omni-flux", "status": "ok", "rate_mean": 0.2, "rate_metric": "images/s",
+     "mem_peak_gib": 30.0, "mem_total_gib": 120.0},
+    {"bench": "homelab-embed-x.single", "status": "ok", "output_throughput": 1.0,
+     "vllm.weights_gib": 2.0, "mem_total_gib": 120.0},
 ]
 
 
@@ -140,7 +186,7 @@ class TestCatalog:
     def test_entries_and_results(self, mb):
         cat = build_catalog(*mb)
         assert cat.errors == []
-        assert cat.categories() == {"image": 1, "text": 6}      # think is a variant, multigpu skipped
+        assert cat.categories() == {"image": 4, "text": 7}      # think is a variant, multigpu skipped
         g = cat.entries["homelab-vllm-gemma-x"]
         assert g["model"] == "org/Gemma-X" and g["category"] == "text" and g["backend"] == "vllm"
         assert g["variants"] == ["homelab-vllm-gemma-x-think"]
@@ -154,8 +200,8 @@ class TestCatalog:
         assert cat.entries["homelab-comfyui-flux"]["results"]["rate"] == {"value": 0.2, "metric": "images/s"}
         q = cat.entries["homelab-llamacpp-q-native-conc1"]["results"]
         assert q["status"] == "failed" and "boom" in q["errors"][0]
-        assert [e["name"] for e in cat.list("image")] == ["homelab-comfyui-flux"]
-        assert len(cat.list(include_variants=True)) == 8
+        assert [e["name"] for e in cat.list("image")][0] == "homelab-comfyui-flux"
+        assert len(cat.list(include_variants=True)) == 12
 
     def test_bad_file_does_not_hide_others(self, mb):
         with open(os.path.join(mb[0], "broken.yaml"), "w") as f:
@@ -178,7 +224,8 @@ class TestActivate:
     def test_provider(self, mb, monkeypatch):
         monkeypatch.setenv("ACAI_HUB_VLLM_BIN", "/v/bin/vllm")
         e = build_catalog(*mb).entries["homelab-vllm-gemma-x"]
-        prov = to_provider(e, port=9200)
+        prov, warnings = to_provider(e, port=9200)
+        assert warnings == [] and prov.kind == "chat" and prov.gpu_memory == 0.55
         assert prov.name == "vllm-gemma-x" and prov.backend == "vllm" and prov.context_window == 16384
         assert prov.models[0].name == "org/Gemma-X" and prov.managed
         argv = shlex.split(prov.build_command())
@@ -186,7 +233,7 @@ class TestActivate:
         assert argv[argv.index("--port") + 1] == "9200"
         assert argv[argv.index("--served-model-name") + 1] == "vllm-gemma-x"
         assert json.loads(argv[argv.index("--speculative-config") + 1])["model"] == "org/drafter"
-        assert argv[argv.index("--gpu-memory-utilization") + 1] == "0.65"
+        assert argv[argv.index("--gpu-memory-utilization") + 1] == "0.55"
         assert "--no-enable-prefix-caching" not in argv and "--enable-auto-tool-choice" in argv
         assert argv.count("org/Gemma-X") == 1
         plan = activation_plan(e)
@@ -194,9 +241,53 @@ class TestActivate:
 
     def test_not_activatable(self, mb):
         cat = build_catalog(*mb)
-        for name in ("homelab-comfyui-flux", "homelab-llamacpp-q-native-conc1"):
-            with pytest.raises(ActivationError, match="only vLLM"):
-                to_provider(cat.entries[name])
+        with pytest.raises(ActivationError, match="comfyui/comfyui entries cannot"):
+            to_provider(cat.entries["homelab-comfyui-flux"])
+        with pytest.raises(ActivationError, match="video generation"):
+            to_provider(cat.entries["homelab-omni-wan"])
+
+    def test_embedding(self, mb):
+        prov, _ = to_provider(build_catalog(*mb).entries["homelab-embed-x"])
+        argv = shlex.split(prov.build_command())
+        assert prov.kind == "embedding" and prov.gpu_memory == 0.05        # (2 + 4) / 120
+        assert argv[argv.index("--gpu-memory-utilization") + 1] == "0.05"
+        assert "--enable-auto-tool-choice" not in argv and argv.count("--gpu-memory-utilization") == 1
+
+    def test_image_and_tts(self, mb, monkeypatch):
+        monkeypatch.setenv("ACAI_HUB_OMNI_BIN", "/o/vllm")
+        cat = build_catalog(*mb)
+        prov, _ = to_provider(cat.entries["homelab-omni-flux"])
+        argv = shlex.split(prov.build_command())
+        assert prov.kind == "image" and argv[:3] == ["/o/vllm", "serve", "bfl/flux-s"] and "--omni" in argv
+        assert prov.gpu_memory == 0.275 and "--gpu-memory-utilization" not in argv   # 30 * 1.1 / 120
+        prov, _ = to_provider(cat.entries["homelab-tts-x"])
+        argv = shlex.split(prov.build_command())
+        stages = json.loads(argv[argv.index("--stage-overrides") + 1])
+        assert prov.kind == "tts" and prov.gpu_memory == 0.55                         # 0.8 scaled to the cap
+        assert stages == {"0": {"gpu_memory_utilization": 0.412}, "1": {"gpu_memory_utilization": 0.138}}
+
+    def test_llamacpp(self, mb, tmp_path, monkeypatch):
+        root = tmp_path / "llama.cpp"
+        (root / "build-cuda" / "bin").mkdir(parents=True)
+        (root / "build-cuda" / "bin" / "llama-server").write_text("")
+        snap = tmp_path / "hub" / "models--org--Q-GGUF" / "snapshots" / "abc"
+        snap.mkdir(parents=True)
+        (snap / "q.gguf").write_text("")
+        monkeypatch.setenv("ACAI_HUB_LLAMACPP_ROOT", str(root))
+        monkeypatch.setenv("ACAI_HUB_HF_CACHE", str(tmp_path / "hub"))
+        cat = build_catalog(*mb)
+        prov, warnings = to_provider(cat.entries["homelab-llamacpp-q-native-conc8"])
+        argv = shlex.split(prov.build_command())
+        assert warnings == [] and prov.backend == "llamacpp" and prov.kind == "chat"
+        assert argv[0] == str(root / "build-cuda" / "bin" / "llama-server")
+        assert argv[argv.index("--model") + 1] == str(snap / "q.gguf")
+        assert argv[argv.index("--ctx-size") + 1] == "65536" and "--jinja" in argv
+        assert argv[argv.index("--alias") + 1] == prov.name and prov.context_window == 8192
+        for wrapper in ("--repo", "--file", "--backend"):
+            assert wrapper not in argv
+        assert prov.gpu_memory == 0.4                                                 # no measurement
+        _, warnings = to_provider(cat.entries["homelab-llamacpp-q-vulkan-conc1"])
+        assert any("llama-server not found" in w for w in warnings)
 
 
 class TestGuard:
@@ -253,11 +344,11 @@ class TestRoutes:
     def test_list_get_activate(self, client):
         cl, config = client
         res = cl.get("/catalog").json()
-        assert res["categories"]["text"] == 6 and res["report"].endswith("report.json")
+        assert res["categories"]["text"] == 7 and res["report"].endswith("report.json")
         names = {e["name"]: e for e in res["entries"]}
         assert names["homelab-vllm-gemma-x"]["activatable"] and not names["homelab-comfyui-flux"]["activatable"]
         assert "homelab-vllm-gemma-x-think" not in names
-        assert len(cl.get("/catalog?category=image").json()["entries"]) == 1
+        assert len(cl.get("/catalog?category=image").json()["entries"]) == 4
         assert cl.get("/catalog/guard").json() == {"busy": False, "reasons": []}
 
         e = cl.get("/catalog/homelab-vllm-gemma-x").json()
@@ -288,4 +379,4 @@ def test_real_homelab_suite_loads():
     serving = [e for e in cat.entries.values() if e["group"] == "serving" and e["backend"] == "vllm"]
     for e in serving:
         assert e["model"], e["name"]
-        to_provider(e).build_command()          # every vLLM entry builds a valid template
+        to_provider(e)[0].build_command()       # every vLLM entry builds a valid template

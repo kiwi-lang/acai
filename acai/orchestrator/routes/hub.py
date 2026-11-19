@@ -1,0 +1,128 @@
+"""Hub routes: running model services, on-demand start/stop, image and speech.
+
+``GET  /hub/services``                    budget, used share, services (+ health), GPU guard
+``POST /hub/providers/{name}/start``      start a non-chat provider's server (returns once launched)
+``POST /hub/services/{name}/stop``        stop a service (any kind, including the chat server)
+``POST /hub/services/{name}/pin``         ``{pinned}``: never evicted to make room
+``POST /hub/images``                      ``{prompt, provider?, size?, steps?, seed?, negative_prompt?}``
+``POST /hub/speech``                      ``{text, provider?, voice?, language?}``
+``GET  /hub/media/{images|audio}/{file}``
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from typing import TYPE_CHECKING
+
+import requests
+from fastapi import APIRouter, Request
+from fastapi.responses import FileResponse, JSONResponse
+
+from acai.catalog.guard import gpu_busy
+from acai.hub import manager
+from acai.hub.manager import Hub, HubError
+from acai.hub.media import MEDIA_KINDS, generate_image, media_dir, pick_provider, synthesize_speech
+from acai.provider.server import LLMServerError
+
+if TYPE_CHECKING:
+    from acai.orchestrator.config import AcaiConfig
+
+log = logging.getLogger(__name__)
+
+
+async def _body(request: Request) -> dict:
+    try:
+        data = await request.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _healthy(endpoint: str) -> bool:
+    try:
+        return requests.get(f"{endpoint}/health", timeout=1).status_code < 500
+    except requests.RequestException:
+        return False
+
+
+def create_hub_router(config: AcaiConfig) -> APIRouter:
+    router = APIRouter(tags=["hub"])
+
+    def hub() -> Hub:
+        return Hub.for_workspace(config.workspace)
+
+    @router.get("/hub/services")
+    def services():
+        st = hub().status()
+        for rec in st["services"]:
+            rec["healthy"] = _healthy(rec.get("endpoint", "")) if rec.get("endpoint") else False
+        st["guard"] = gpu_busy(ignore_pids=manager.own_pids(config.workspace)).as_dict()
+        st["providers"] = [{"name": p.name, "kind": p.kind, "model": p.model, "managed": p.managed,
+                            "gpu_memory": manager.gpu_fraction(p) if p.managed else 0.0}
+                           for p in config.providers]
+        return st
+
+    @router.post("/hub/providers/{name}/start")
+    def start(name: str):
+        prov = config.get_provider(name)
+        if prov is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        try:
+            hub().ensure(prov, wait=False)
+        except (HubError, LLMServerError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        return {"started": True, "service": manager.get(config.workspace, name)}
+
+    @router.post("/hub/services/{name}/stop")
+    def stop(name: str):
+        if not hub().stop(name):
+            return JSONResponse({"error": "not running"}, status_code=404)
+        return {"stopped": True}
+
+    @router.post("/hub/services/{name}/pin")
+    async def pin(name: str, request: Request):
+        body = await _body(request)
+        rec = manager.set_pinned(config.workspace, name, bool(body.get("pinned", True)))
+        if rec is None:
+            return JSONResponse({"error": "not running"}, status_code=404)
+        return rec
+
+    @router.post("/hub/images")
+    async def images(request: Request):
+        body = await _body(request)
+        try:
+            prov = pick_provider(config.providers, "image", str(body.get("provider") or ""))
+            return await asyncio.to_thread(
+                generate_image, config.workspace, prov, str(body.get("prompt") or ""),
+                size=str(body.get("size") or "1024x1024"), steps=body.get("steps"),
+                seed=body.get("seed"), negative_prompt=str(body.get("negative_prompt") or ""))
+        except (HubError, LLMServerError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except requests.RequestException as exc:
+            return JSONResponse({"error": f"image server: {exc}"}, status_code=502)
+
+    @router.post("/hub/speech")
+    async def speech(request: Request):
+        body = await _body(request)
+        try:
+            prov = pick_provider(config.providers, "tts", str(body.get("provider") or ""))
+            return await asyncio.to_thread(
+                synthesize_speech, config.workspace, prov, str(body.get("text") or ""),
+                voice=str(body.get("voice") or ""), language=str(body.get("language") or ""))
+        except (HubError, LLMServerError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except requests.RequestException as exc:
+            return JSONResponse({"error": f"speech server: {exc}"}, status_code=502)
+
+    @router.get("/hub/media/{kind}/{file}")
+    def media(kind: str, file: str):
+        if kind not in MEDIA_KINDS or "/" in file or "\\" in file or file.startswith("."):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        path = os.path.join(media_dir(config.workspace, kind), file)
+        if not os.path.isfile(path):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return FileResponse(path)
+
+    return router

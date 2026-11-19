@@ -51,14 +51,24 @@ class LLMServerError(RuntimeError):
 class LLMServer:
     """Manages the lifecycle of a local LLM server process."""
 
-    def __init__(self, config: ProviderConfig, workspace: str = "workspace"):
+    def __init__(self, config: ProviderConfig, workspace: str = "workspace",
+                 service_name: str = "chat"):
+        from acai.hub.manager import lock_path
+
         self.config = config
+        self.service_name = service_name
         self.process: subprocess.Popen | None = None
         self._ws = os.path.abspath(workspace)
         self._log_dir = os.path.join(self._ws, "logs")
-        self._lock_path = os.path.join(self._ws, "llm_server.lock")
+        self._lock_path = lock_path(self._ws, service_name)
         self._log_file = None
         self._current_log_path: str | None = None
+
+    @property
+    def _log_prefix(self) -> str:
+        if self.service_name == "chat":
+            return "llm_server"
+        return "service_" + "".join(c if c.isalnum() or c in "-_." else "_" for c in self.service_name)
 
     @property
     def pid(self) -> int | None:
@@ -84,7 +94,7 @@ class LLMServer:
     def latest_log_path(self) -> str | None:
         if self._current_log_path and os.path.isfile(self._current_log_path):
             return self._current_log_path
-        pattern = os.path.join(self._log_dir, "llm_server_*.log")
+        pattern = os.path.join(self._log_dir, f"{self._log_prefix}_*.log")
         files = sorted(glob.glob(pattern))
         return files[-1] if files else None
 
@@ -159,13 +169,12 @@ class LLMServer:
 
         self._kill_stale_lock()
 
-        from acai.catalog.guard import gpu_busy
+        from acai.hub import manager as hub
 
-        guard = gpu_busy()
-        if guard.busy:
-            raise LLMServerError(
-                "GPU is busy, not starting the LLM server: " + "; ".join(guard.reasons[:3])
-                + " (set ACAI_HUB_GPU_GUARD=off to override)")
+        try:
+            fraction = hub.before_start(self._ws, self.service_name, self.config)
+        except hub.HubError as exc:
+            raise LLMServerError(str(exc)) from exc
 
         from acai.orchestrator.env import build_env
 
@@ -174,7 +183,7 @@ class LLMServer:
 
         os.makedirs(self._log_dir, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S")
-        log_path = os.path.join(self._log_dir, f"llm_server_{ts}.log")
+        log_path = os.path.join(self._log_dir, f"{self._log_prefix}_{ts}.log")
         self._current_log_path = log_path
         self._log_file = open(log_path, "w", buffering=1)
 
@@ -188,6 +197,7 @@ class LLMServer:
             start_new_session=True,
         )
         self._write_lock(self.process.pid)
+        hub.record(self._ws, self.service_name, self.config, self.process.pid, fraction)
         log.info("LLM server started (pid %d)", self.process.pid)
 
     def start(self) -> None:
@@ -214,9 +224,15 @@ class LLMServer:
 
         self.process = None
         self._clear_lock()
+        self._forget()
         if self._log_file is not None:
             self._log_file.close()
             self._log_file = None
+
+    def _forget(self) -> None:
+        from acai.hub.manager import forget
+
+        forget(self._ws, self.service_name)
 
     _RE_SHARD_PROGRESS = re.compile(
         r"Loading safetensors checkpoint shards:\s*(\d+)%\s+Completed\s*\|\s*(\d+)/(\d+)"
@@ -227,6 +243,7 @@ class LLMServer:
         if self.process is not None and self.process.poll() is not None:
             rc = self.process.returncode
             self._clear_lock()
+            self._forget()
             tail = self.read_log(tail=50)
             msg = (
                 f"LLM server process died during startup "
@@ -251,6 +268,9 @@ class LLMServer:
 
         while time.monotonic() < deadline:
             self._check_alive()
+            # servers that never log vLLM's checkpoint lines (llama-server, vLLM-Omni)
+            if self.is_healthy():
+                return
 
             try:
                 with open(path, errors="replace") as f:

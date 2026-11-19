@@ -96,16 +96,42 @@ embeddings.
   needs `pathspec`, `omegaconf`, `ovld`, … that the ACAI venv lacks). One entry per leaf bench of each `*.yaml`
   (`multigpu.yaml` skipped; `all.yaml` contributes only its own entries, filed under their `group`), joined with the
   newest `<runs>/homelab.*/report/report.json`. `-think`, `-lcbfull` and `-think-lcbfull` entries are variants:
-  their quality scores fold into the base entry. `activate.py` builds a `ProviderConfig` from vLLM serving
-  entries only: the bench argv without `--no-enable-prefix-caching`, `--max-logprobs` and the fixed served name,
-  `--gpu-memory-utilization` capped at `hub.gpu_memory_max` (0.65), plus ACAI's host, port and name and the
-  tool/reasoning parsers; the binary is `/opt/milabench/venv/homelab-serving/bin/vllm` (`hub.vllm_bin`).
-  `guard.py` `gpu_busy()` returns busy when a PID in `/opt/milabench/runs/*.pids` is alive, when a `milabench run`,
-  `vllm serve`, `llama-server` or `sglang` process exists, or when `nvidia-smi` lists compute apps (the GB10 reports no
-  memory use). `LLMServer.start_process` refuses to start while busy; `ACAI_HUB_GPU_GUARD=off` overrides.
-  Options: `hub.milabench.dir|config|runs|report`. Routes: `GET /catalog[?category=&variants=&refresh=]`,
-  `GET /catalog/guard`, `GET /catalog/{name}` (with `plan`), `POST /catalog/{name}/activate {save?, port?, name?}`
-  (dry run; `save` writes providers.yaml, never starts). UI: the Models page (`/#/models`, `CatalogPage.tsx`).
+  their quality scores fold into the base entry. `activate.py` turns an entry into a `ProviderConfig` with a
+  `kind` (`entry_kind`):
+
+  | entry | kind | server |
+  |---|---|---|
+  | vLLM serving | `chat` | `vllm serve` from `/opt/milabench/venv/homelab-serving` (`hub.vllm_bin`) |
+  | vLLM `--runner pooling` | `embedding` | same; memory sized from the measured weights, at most `hub.embedding_memory_max` (0.15) |
+  | vLLM-Omni t2i/i2i | `image` | `vllm serve --omni` from `venv/homelab-omni` (`hub.omni_bin`) |
+  | vLLM-Omni TTS | `tts` | same; `--stage-overrides` fractions scaled down to the cap |
+  | llama.cpp | `chat` (backend `llamacpp`) | `llama-server` from `/opt/milabench/extra/llamacpp/llama.cpp/build-cuda` (`hub.llamacpp_root`), the GGUF from the shared HF cache (else `--hf-repo`/`--hf-file` + a warning); milabench wrapper flags dropped, `expr()` evaluated, `--jinja` added |
+
+  Video (t2v/ti2v) and ComfyUI entries are not servable. vLLM argv drops `--no-enable-prefix-caching`,
+  `--max-logprobs` and the fixed served name, caps memory at `hub.gpu_memory_max` (**0.55**, so an embedding server
+  fits next to it in the 0.65 hub budget), and adds tool/reasoning parsers for chat. `ProviderConfig.gpu_memory`
+  holds the share (flag, else measured peak × 1.1, else 0.4). Routes: `GET /catalog[?category=&variants=&refresh=]`,
+  `GET /catalog/guard`, `GET /catalog/{name}` (with `plan`: command, kind, gpu_memory, warnings),
+  `POST /catalog/{name}/activate {save?, port?, name?}` (`save` writes the provider into `acai.yaml`, never starts).
+  `guard.py` `gpu_busy()` is busy when a PID in `/opt/milabench/runs/*.pids` is alive, when a `milabench run`,
+  `vllm serve`, `llama-server` or `sglang` process exists, or when `nvidia-smi` lists compute apps (the GB10 reports
+  no memory use); `ignore_pids` skips ACAI's own servers and their children. `ACAI_HUB_GPU_GUARD=off` disables it.
+  Options: `hub.milabench.dir|config|runs|report`.
+- **Provider kinds:** `ProviderConfig.kind` = `chat` (default) | `embedding` | `image` | `tts`. Only `chat` providers
+  are picked by `active_provider()` / `local_provider()` / `GET /models`.
+- **Service manager (`acai/hub/manager.py`):** every managed server is recorded in `workspace/services/<name>.json`
+  (pid, kind, fraction, last_used, pinned). `LLMServer.start_process` calls `before_start` (guard, then stop unpinned
+  services least recently used first until the new one fits `hub.gpu_memory_budget`, 0.65; a server larger than the
+  budget runs alone instead of being refused) and `record`. The worker's chat server is the `chat` service (lock
+  `workspace/llm_server.lock`); other services lock `workspace/services/<name>.lock`. `Hub.for_workspace(ws).ensure(prov)`
+  starts non-chat providers on demand (chat providers start the usual way). Production runs `--extern_llm 1`, so
+  there the hub only manages embedding/image/TTS servers.
+- **Consumers:** memory embedder spec `provider:<name>` (`memory/embed.py` `ProviderEmbedder`: ensures the server,
+  then `/v1/embeddings`; index keyed by the model); tools `image_generate` and `speech_synthesize` →
+  `POST /hub/images` / `POST /hub/speech` (`hub/media.py`, files in `workspace/media/{images,audio}/`, served at
+  `GET /hub/media/{kind}/{file}`). Other hub routes: `GET /hub/services`, `POST /hub/providers/{name}/start`,
+  `POST /hub/services/{name}/stop|pin`. UI: the Models page (`/#/models`: `CatalogPage.tsx`, `HubPanel.tsx` with the
+  budget bar, services, start buttons and image/speech boxes).
 
 ### Current best models (2026-11-17, from report.md; quick-tier scores are small samples)
 
@@ -241,9 +267,10 @@ event-sequence parity tests.
    - Next: run the loop on real traces once the service is restarted and a model is up; then a reflector that writes per-model lessons and proposes overrides to agents, model profiles and workflow JSON.
    - Gate each proposal on an offline eval set before promoting it.
 5. **Inference hub**
-   - Done (2026-11-19): read-only milabench catalog + Models page, "save as provider" (dry run, same argv, 0.65 cap),
-     GPU-busy guard in `LLMServer.start_process`.
-   - Next: llama.cpp / vLLM-Omni / ComfyUI entries as providers (their bench argv is milabench-specific); embedding
-     providers feeding `memory.embedder`; a KV budget like milabench's `kv_cache_budget`.
-   - Service kinds: embedding, image, TTS, LoRA jobs.
-   - A single-GPU service manager with a GPU-busy guard.
+   - Done (2026-11-19): read-only milabench catalog + Models page; providers of kind chat / embedding / image / tts
+     from vLLM, vLLM-Omni and llama.cpp entries; the single-GPU service manager (guard, budget, LRU eviction, pins);
+     `provider:<name>` memory embedder; `image_generate` / `speech_synthesize` tools. All mock-tested: nothing has
+     been started on the GPU yet (the queue is running).
+   - Next: first real start once the queue is done (bge-m3 embedding, then the real-embedder memory bench; FLUX
+     schnell); ComfyUI workflows (image-edit, upscale, 3D); video; LoRA jobs; idle shutdown; a KV budget like
+     milabench's `kv_cache_budget`.

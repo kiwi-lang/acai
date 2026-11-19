@@ -8,9 +8,13 @@
   endpoint (vLLM ``--runner pooling`` with bge-m3 / Qwen3-Embedding, …).
 * :class:`LocalEmbedder` — a transformers model **already in the local HF
   cache** (``local_files_only``), on CPU by default.  Never downloads.
+* :class:`ProviderEmbedder` — an ``embedding`` provider of the workspace
+  (e.g. saved from the Models page): its server is started on demand by the
+  hub (:class:`acai.hub.Hub`), behind the GPU guard and memory budget.
 
 :func:`make_embedder` builds one from a spec string:
-``hash`` / ``hash:768`` / ``openai:<endpoint>|<model>`` / ``local:<model-id>``.
+``hash`` / ``hash:768`` / ``openai:<endpoint>|<model>`` / ``local:<model-id>`` /
+``provider:<name>``.
 """
 
 from __future__ import annotations
@@ -159,7 +163,43 @@ class LocalEmbedder:
         return _normalise(np.concatenate(outs) if outs else np.zeros((0, self.dim)))
 
 
-def make_embedder(spec: str = "hash") -> Embedder:
+class ProviderEmbedder:
+    """An ``embedding`` provider of *workspace*, started on demand by the hub.
+
+    The index is keyed by the model (``openai:<hf id>``), not the provider
+    name, so renaming the provider keeps the index."""
+
+    def __init__(self, name: str, workspace: str):
+        from acai.provider.config import load_providers
+
+        prov = next((p for p in load_providers(workspace) if p.name == name), None)
+        if prov is None:
+            raise ValueError(f"no provider named {name!r} in {workspace}")
+        if prov.kind != "embedding":
+            raise ValueError(f"provider {name!r} is a {prov.kind} provider, not an embedding one")
+        self.provider = prov
+        self.workspace = workspace
+        self._inner = OpenAIEmbedder(prov.endpoint, prov.model_slug or prov.model)
+        self.name = f"openai:{prov.model}"
+
+    def _ready(self) -> None:
+        if self.provider.managed:
+            from acai.hub import Hub
+
+            Hub.for_workspace(self.workspace).ensure(self.provider)
+
+    @property
+    def dim(self) -> int:
+        if self._inner._dim is None:
+            self._ready()
+        return self._inner.dim
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        self._ready()
+        return self._inner.embed(texts)
+
+
+def make_embedder(spec: str = "hash", workspace: str | None = None) -> Embedder:
     """Build an embedder from a spec string (see module docstring)."""
     spec = (spec or "hash").strip()
     kind, _, arg = spec.partition(":")
@@ -172,4 +212,8 @@ def make_embedder(spec: str = "hash") -> Embedder:
         return OpenAIEmbedder(endpoint, model)
     if kind == "local":
         return LocalEmbedder(arg)
+    if kind == "provider":
+        if not arg or not workspace:
+            raise ValueError("provider embedder spec is 'provider:<name>' (needs a workspace)")
+        return ProviderEmbedder(arg, workspace)
     raise ValueError(f"unknown embedder spec {spec!r}")

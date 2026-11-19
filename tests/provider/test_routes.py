@@ -120,7 +120,7 @@ class TestListProviders:
         expected = {
             "name", "backend", "endpoint", "api_key", "server_port",
             "server_command", "max_tokens", "temperature", "context_window",
-            "priority", "models", "active", "supports_thinking",
+            "priority", "models", "active", "supports_thinking", "kind", "gpu_memory",
         }
         assert keys == expected
 

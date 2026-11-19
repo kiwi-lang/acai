@@ -642,10 +642,11 @@ class TestWaitModelLoaded:
         server._current_log_path = log_path
         server._wait_model_loaded(timeout=10)
 
+    @patch("acai.provider.server.LLMServer.is_healthy", return_value=False)
     @patch("acai.provider.server.time.monotonic")
     @patch("acai.provider.server.time.sleep")
     @patch("acai.provider.server.LLMServer._check_alive")
-    def test_times_out_when_no_progress(self, mock_alive, mock_sleep, mock_time, tmp_path):
+    def test_times_out_when_no_progress(self, mock_alive, mock_sleep, mock_time, _healthy, tmp_path):
         server = _make_server(tmp_path)
         log_path = str(tmp_path / "loading.log")
         with open(log_path, "w") as f:

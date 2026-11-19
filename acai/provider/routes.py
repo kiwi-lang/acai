@@ -50,6 +50,8 @@ def _provider_json(p: ProviderConfig, active_name: str = "") -> dict:
         "models": [asdict(m) for m in p.models],
         "active": (p.name == active_name),
         "supports_thinking": p.supports_thinking,
+        "kind": p.kind,
+        "gpu_memory": p.gpu_memory,
     }
     return d
 
@@ -111,12 +113,12 @@ def create_provider_router(config: AcaiConfig) -> APIRouter:
 
         for key in ("backend", "endpoint", "api_key",
                      "server_port", "launch_template", "max_tokens",
-                     "temperature", "context_window", "priority"):
+                     "temperature", "context_window", "priority", "kind", "gpu_memory"):
             if key in data:
                 val = data[key]
                 if key in ("server_port", "max_tokens", "context_window", "priority"):
                     val = int(val)
-                if key == "temperature":
+                if key in ("temperature", "gpu_memory"):
                     val = float(val)
                 setattr(prov, key, val)
 
@@ -165,6 +167,8 @@ def create_provider_router(config: AcaiConfig) -> APIRouter:
             per_provider = 10
         result: list[dict] = []
         for p in config.providers:
+            if p.kind != "chat":
+                continue
             for idx, m in enumerate(p.models):
                 if per_provider > 0 and idx > per_provider:
                     break

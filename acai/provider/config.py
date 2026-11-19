@@ -264,6 +264,12 @@ class ProviderConfig:
     context_window: int = 128000
     priority: int = 0
     models: list[ModelConfig] = field(default_factory=list)
+    # what the server does: chat (default), embedding, image, tts.  Only chat
+    # providers are picked for conversations.
+    kind: str = "chat"
+    # share of the GPU memory the server takes (0: from the launch command's
+    # --gpu-memory-utilization), for the hub's memory budget
+    gpu_memory: float = 0.0
 
     def __post_init__(self):
         if not self.endpoint and self.server_port:
@@ -373,6 +379,8 @@ class ProviderConfig:
             context_window=int(d.get("context_window", 128000)),
             priority=int(d.get("priority", 0)),
             models=models,
+            kind=str(d.get("kind") or "chat"),
+            gpu_memory=float(d.get("gpu_memory") or 0.0),
         )
 
 
@@ -462,6 +470,10 @@ def _provider_to_dict(p: ProviderConfig) -> dict:
         "context_window": p.context_window,
         "priority": p.priority,
     }
+    if p.kind and p.kind != "chat":
+        d["kind"] = p.kind
+    if p.gpu_memory:
+        d["gpu_memory"] = p.gpu_memory
     if p.models:
         d["models"] = [asdict(m) for m in p.models]
     return d

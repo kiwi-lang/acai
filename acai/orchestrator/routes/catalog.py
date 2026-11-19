@@ -20,7 +20,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 import acai.catalog as catalog
-from acai.catalog.activate import ActivationError, activation_plan, to_provider
+from acai.catalog.activate import ActivationError, activation_plan, entry_kind, to_provider
 from acai.catalog.guard import gpu_busy
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 LIST_KEYS = ("name", "category", "file", "enabled", "tags", "group", "backend", "model",
-             "url", "variant_of", "variants", "results")
+             "url", "task", "variant_of", "variants", "results")
 
 
 async def _body(request: Request) -> dict:
@@ -49,7 +49,8 @@ def create_catalog_router(config: AcaiConfig) -> APIRouter:
         return {
             "config_dir": cat.config_dir, "report": cat.report, "errors": cat.errors,
             "categories": cat.categories(),
-            "entries": [{k: e[k] for k in LIST_KEYS} | {"activatable": _activatable(e)}
+            "entries": [{k: e.get(k) for k in LIST_KEYS}
+                        | {"activatable": _activatable(e), "kind": entry_kind(e)}
                         for e in cat.list(category or None, include_variants=variants)],
         }
 
@@ -63,7 +64,7 @@ def create_catalog_router(config: AcaiConfig) -> APIRouter:
         e = cat.entries.get(name)
         if e is None:
             return JSONResponse({"error": "not found"}, status_code=404)
-        out = {**e, "activatable": _activatable(e),
+        out = {**e, "activatable": _activatable(e), "kind": entry_kind(e),
                "variant_entries": [cat.entries[v] for v in e["variants"] if v in cat.entries]}
         try:
             out["plan"] = activation_plan(e)
@@ -80,7 +81,7 @@ def create_catalog_router(config: AcaiConfig) -> APIRouter:
         body = await _body(request)
         try:
             port = int(body.get("port") or 9123)
-            prov = to_provider(e, port=port, name=str(body.get("name") or ""))
+            prov, _ = to_provider(e, port=port, name=str(body.get("name") or ""))
             plan = activation_plan(e, port=port, name=prov.name)
         except (ActivationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
@@ -98,4 +99,4 @@ def create_catalog_router(config: AcaiConfig) -> APIRouter:
 
 
 def _activatable(e: dict) -> bool:
-    return e.get("group") == "serving" and e.get("backend") == "vllm" and bool(e.get("model"))
+    return entry_kind(e) in ("chat", "embedding", "image", "tts") and bool(e.get("model"))

@@ -1,124 +1,342 @@
 """Catalog entry → ACAI provider (dry run: build, show, optionally save).
 
-Only vLLM serving entries (``group: serving``, backend ``vllm``) can be
-turned into a provider for now.  The launch command is the benchmark's own
-``vllm serve`` argv with what was only there for measuring removed
-(``--no-enable-prefix-caching``, ``--max-logprobs``, the fixed served
-name), the memory fraction capped for the machine (``hub.gpu_memory_max``,
-0.65 on the Spark: 0.75 hung the GB10), and ACAI's host/port/name plus
-tool-call and reasoning parsers added when the entry has none.
+Kinds of entry that can become a provider:
 
-Nothing here starts a process: :class:`acai.provider.server.LLMServer`
-does, behind :func:`acai.catalog.guard.gpu_busy`.
+=========================  =========  ==============================================
+entry                      kind       server
+=========================  =========  ==============================================
+vLLM serving               chat       ``vllm serve`` (the bench argv)
+vLLM ``--runner pooling``  embedding  ``vllm serve`` (``/v1/embeddings``)
+vLLM-Omni t2i / i2i        image      ``vllm serve --omni`` (``/v1/images/generations``)
+vLLM-Omni TTS              tts        ``vllm serve --omni`` (``/v1/audio/speech``)
+llama.cpp                  chat       ``llama-server`` (GGUF from the shared HF cache)
+=========================  =========  ==============================================
+
+The launch command is the benchmark's own argv with what only served the
+measurement removed (``--no-enable-prefix-caching``, ``--max-logprobs``, the
+fixed served name, llama.cpp's milabench wrapper flags) and ACAI's
+host/port/name added.  Memory: ``--gpu-memory-utilization`` (and every
+``--stage-overrides`` stage) is capped at ``hub.gpu_memory_max`` (0.55, so an
+embedding server fits next to it in the 0.65 budget of the hub); embedding
+servers get ``hub.embedding_memory_max`` (0.15) at most, sized from the
+measured weights.  ``ProviderConfig.gpu_memory`` records the share for the
+hub's budget (from the flag, else the measured peak).
+
+Nothing here starts a process.
 """
 
 from __future__ import annotations
 
+import ast
+import json
+import operator
 import os
 import shlex
 
 from acai.catalog.milabench import flag, provider_name
 from acai.provider.config import ModelConfig, ProviderConfig, _guess_reasoning_parser, _guess_tool_parser
 
-# flags (with their value, or alone) that only make sense for the benchmark
 DROP_WITH_VALUE = ("--served-model-name", "--max-logprobs", "--host", "--port")
 DROP_ALONE = ("--no-enable-prefix-caching",)
-MEMORY_FLAGS = ("--gpu-memory-utilization",)
+# llama.cpp: flags of milabench's wrapper (benchmarks/llamacpp/main.py), not of llama-server
+LLAMACPP_WRAPPER = ("--repo", "--file", "--model", "--backend", "--mode", "--device", "--llama-root",
+                    "--port", "--host", "--max-steps", "--pp", "--tg", "--repetitions", "--alias")
+LLAMACPP_WRAPPER_PREFIX = ("--quality-",)
 DEFAULT_VLLM_BIN = "/opt/milabench/venv/homelab-serving/bin/vllm"
+DEFAULT_OMNI_BIN = "/opt/milabench/venv/homelab-omni/bin/vllm"
+DEFAULT_LLAMACPP_ROOT = "/opt/milabench/extra/llamacpp/llama.cpp"
+DEFAULT_HF_CACHE = "/opt/milabench/data/hub"
+VIDEO_TASKS = ("t2v", "i2v", "ti2v", "v2v")
 
 
 class ActivationError(ValueError):
     pass
 
 
-def _vllm_bin() -> str:
+def _opt(name: str, etype, default):
     from acai.orchestrator.config import option
 
-    exe = option("hub.vllm_bin", str, "") or ""
-    if exe:
-        return exe
-    return DEFAULT_VLLM_BIN if os.path.isfile(DEFAULT_VLLM_BIN) else "vllm"
+    v = option(name, etype, None)
+    return default if v in (None, "") else v
 
 
-def _memory_cap() -> float:
-    from acai.orchestrator.config import option
+def _bin(option_name: str, default: str, fallback: str) -> str:
+    exe = _opt(option_name, str, "")
+    return exe or (default if os.path.isfile(default) else fallback)
 
-    return float(option("hub.gpu_memory_max", float, 0.65) or 0.65)
+
+def memory_cap() -> float:
+    return float(_opt("hub.gpu_memory_max", float, 0.55))
 
 
-def launch_argv(server_argv: list[str], *, cap: float) -> list[str]:
-    """The benchmark's server argv, cleaned for serving ACAI."""
-    out: list[str] = []
+def embedding_cap() -> float:
+    return float(_opt("hub.embedding_memory_max", float, 0.15))
+
+
+# ── argv helpers ─────────────────────────────────────────────────────
+
+def _split_flags(argv: list[str]):
+    """Yield ``(name, value | None, raw_items)`` per flag; positionals as (arg, None, [arg])."""
     i = 0
-    while i < len(server_argv):
-        a = server_argv[i]
-        name = a.split("=", 1)[0]
-        if name in DROP_ALONE:
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("-"):
+            if "=" in a:
+                name, value = a.split("=", 1)
+                yield name, value, [a]
+                i += 1
+            elif i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                yield a, argv[i + 1], [a, argv[i + 1]]
+                i += 2
+            else:
+                yield a, None, [a]
+                i += 1
+        else:
+            yield a, None, [a]
             i += 1
+
+
+def _cap_stages(value: str, cap: float) -> tuple[str, float]:
+    """``--stage-overrides`` JSON with the stages' fractions scaled to fit *cap* → (json, total)."""
+    try:
+        stages = json.loads(value)
+    except ValueError:
+        return value, 0.0
+    if not isinstance(stages, dict):
+        return value, 0.0
+    fr = [float(s.get("gpu_memory_utilization", 0)) for s in stages.values() if isinstance(s, dict)]
+    total = sum(fr)
+    if total > cap > 0:
+        k = cap / total
+        for s in stages.values():
+            if isinstance(s, dict) and "gpu_memory_utilization" in s:
+                s["gpu_memory_utilization"] = round(float(s["gpu_memory_utilization"]) * k, 3)
+        total = cap
+    return json.dumps(stages), round(total, 3)
+
+
+def launch_argv(server_argv: list[str], *, cap: float, add_fraction: bool = True) -> list[str]:
+    """The benchmark's vLLM argv, cleaned for serving ACAI, memory capped."""
+    out: list[str] = []
+    for name, value, raw in _split_flags(server_argv):
+        if name in DROP_ALONE or name in DROP_WITH_VALUE:
             continue
-        if name in DROP_WITH_VALUE:
-            i += 1 if "=" in a else 2
-            continue
-        if name in MEMORY_FLAGS:
-            value = a.split("=", 1)[1] if "=" in a else (server_argv[i + 1] if i + 1 < len(server_argv) else "")
+        if name == "--gpu-memory-utilization" and value is not None:
             try:
                 value = str(min(float(value), cap))
             except ValueError:
                 pass
             out += [name, value]
-            i += 1 if "=" in a else 2
-            continue
-        out.append(a)
-        i += 1
-    if flag(out, "--gpu-memory-utilization") is None:
+        elif name == "--stage-overrides" and value is not None:
+            out += [name, _cap_stages(value, cap)[0]]
+        else:
+            out += raw
+    if add_fraction and flag(out, "--gpu-memory-utilization") is None and flag(out, "--stage-overrides") is None:
         out += ["--gpu-memory-utilization", str(cap)]
     return out
 
 
-def _template_quote(arg: str) -> str:
+def argv_fraction(argv: list[str]) -> float:
+    v = flag(argv, "--gpu-memory-utilization")
+    if v is not None:
+        try:
+            return float(v)
+        except ValueError:
+            return 0.0
+    stages = flag(argv, "--stage-overrides")
+    return _cap_stages(stages, 10.0)[1] if stages else 0.0
+
+
+def _measured_fraction(entry: dict, margin: float = 1.1) -> float:
+    r = entry.get("results") or {}
+    peak, total = r.get("mem_peak_gib"), r.get("mem_total_gib")
+    if peak and total:
+        return round(min(1.0, float(peak) * margin / float(total)), 3)
+    return 0.0
+
+
+_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+        ast.FloorDiv: operator.floordiv, ast.Div: operator.truediv}
+
+
+def _expr(value: str) -> str:
+    """milabench's ``expr(1 * 8192)`` (matrix arithmetic) → ``8192``."""
+    s = str(value)
+    if not (s.startswith("expr(") and s.endswith(")")):
+        return s
+
+    def ev(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return n.value
+        if isinstance(n, ast.BinOp) and type(n.op) in _OPS:
+            return _OPS[type(n.op)](ev(n.left), ev(n.right))
+        raise ValueError(s)
+
+    try:
+        return str(int(ev(ast.parse(s[5:-1], mode="eval").body)))
+    except (ValueError, SyntaxError, ZeroDivisionError):
+        return s
+
+
+def _q(arg: str) -> str:
     # launch_template is a str.format template and is shlex.split at launch
-    return shlex.quote(arg).replace("{", "{{").replace("}", "}}")
+    return shlex.quote(str(arg)).replace("{", "{{").replace("}", "}}")
 
 
-def to_provider(entry: dict, *, port: int = 9123, name: str = "") -> ProviderConfig:
-    if entry.get("group") != "serving" or entry.get("backend") != "vllm":
-        raise ActivationError(
-            f"{entry.get('name')}: only vLLM serving entries can be activated "
-            f"(this one is {entry.get('group') or '?'}/{entry.get('backend') or '?'})")
+def _template(head: list[str], argv: list[str]) -> str:
+    return " ".join([_q(a) for a in head[:2]] + head[2:] + [_q(a) for a in argv])
+
+
+# ── kinds ────────────────────────────────────────────────────────────
+
+def entry_kind(entry: dict) -> str:
+    """chat | embedding | image | tts | video | '' (not servable)."""
+    group, backend = entry.get("group"), entry.get("backend")
+    argv = entry.get("server_argv") or []
+    if group == "serving" and backend == "vllm":
+        return "embedding" if flag(argv, "--runner") == "pooling" else "chat"
+    if backend == "vllm-omni":
+        if group == "tts" or "tts" in entry.get("tags", []):
+            return "tts"
+        task = str(entry.get("task") or "")
+        return "video" if task in VIDEO_TASKS or "video" in entry.get("tags", []) else "image"
+    if group == "llamacpp":
+        return "chat"
+    return ""
+
+
+def _vllm(entry: dict, pname: str, kind: str) -> tuple[str, float, int, list[str]]:
+    model = entry["model"]
+    if kind == "embedding":
+        weights = (entry.get("results") or {}).get("weights_gib")
+        total = (entry.get("results") or {}).get("mem_total_gib")
+        frac = min(embedding_cap(), max(0.05, round((weights + 4) / total, 3))) if weights and total else 0.1
+        argv = launch_argv(entry.get("server_argv") or [], cap=frac)
+        argv = [a for a in argv if a != model]
+        argv = _set_flag(argv, "--gpu-memory-utilization", str(frac))
+    else:
+        argv = [a for a in launch_argv(entry.get("server_argv") or [], cap=memory_cap()) if a != model]
+    extra: list[str] = []
+    if kind == "chat":
+        if "--enable-auto-tool-choice" not in argv:
+            extra.append("--enable-auto-tool-choice")
+            if flag(argv, "--tool-call-parser") is None:
+                extra += ["--tool-call-parser", _guess_tool_parser(model)]
+        if flag(argv, "--reasoning-parser") is None and (rp := _guess_reasoning_parser(model)):
+            extra += ["--reasoning-parser", rp]
+    exe = _bin("hub.vllm_bin", DEFAULT_VLLM_BIN, "vllm")
+    tpl = _template([exe, "serve", "{model}", "--host {server_host}", "--port {server_port}",
+                     "--served-model-name {slug}"], argv + extra)
+    ctx = int(float(flag(argv, "--max-model-len", 0) or 0)) or 32768
+    return tpl, argv_fraction(argv), ctx, []
+
+
+def _set_flag(argv: list[str], name: str, value: str) -> list[str]:
+    out, skip = [], False
+    for i, a in enumerate(argv):
+        if skip:
+            skip = False
+            continue
+        if a == name:
+            skip = True
+            continue
+        if a.startswith(name + "="):
+            continue
+        out.append(a)
+    return out + [name, value]
+
+
+def _omni(entry: dict, pname: str, kind: str) -> tuple[str, float, int, list[str]]:
+    model = entry["model"]
+    argv = launch_argv(entry.get("server_argv") or [], cap=memory_cap(), add_fraction=False)
+    argv = [a for a in argv if a != model]
+    if "--omni" not in argv:
+        argv.append("--omni")
+    frac = argv_fraction(argv) or _measured_fraction(entry) or 0.5
+    warnings = []
+    if flag(argv, "--deploy-config"):
+        warnings.append("uses a --deploy-config relative to the milabench bench directory: "
+                        "copy it and give an absolute path before starting")
+    exe = _bin("hub.omni_bin", DEFAULT_OMNI_BIN, "vllm")
+    tpl = _template([exe, "serve", "{model}", "--host {server_host}", "--port {server_port}",
+                     "--served-model-name {slug}"], argv)
+    return tpl, frac, 0, warnings
+
+
+def _gguf_path(repo: str, file: str) -> str | None:
+    cache = _opt("hub.hf_cache", str, "") or os.environ.get("HF_HUB_CACHE") or DEFAULT_HF_CACHE
+    snaps = os.path.join(cache, "models--" + repo.replace("/", "--"), "snapshots")
+    if not os.path.isdir(snaps):
+        return None
+    for rev in sorted(os.listdir(snaps)):
+        p = os.path.join(snaps, rev, file)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _llamacpp(entry: dict, pname: str, kind: str) -> tuple[str, float, int, list[str]]:
+    argv = [_expr(a) for a in entry.get("server_argv") or []]
+    repo, file = flag(argv, "--repo"), flag(argv, "--file")
+    if not repo or not file:
+        raise ActivationError(f"{entry['name']}: llama.cpp entry without --repo/--file")
+    backend = flag(argv, "--backend", "native")
+    if backend in ("native", "auto"):
+        backend = _opt("hub.llamacpp_backend", str, "cuda")
+    root = _opt("hub.llamacpp_root", str, "") or os.environ.get("MILABENCH_LLAMACPP_ROOT") or DEFAULT_LLAMACPP_ROOT
+    exe = os.path.join(root, f"build-{backend}", "bin", "llama-server")
+    warnings = []
+    if not os.path.isfile(exe):
+        warnings.append(f"llama-server not found at {exe}")
+    rest: list[str] = []
+    for name, value, raw in _split_flags(argv):
+        if name in LLAMACPP_WRAPPER or name.startswith(LLAMACPP_WRAPPER_PREFIX):
+            continue
+        if not name.startswith("-"):          # positionals of the wrapper
+            continue
+        rest += raw
+    if "--jinja" not in rest:
+        rest.append("--jinja")                 # the model's chat template: needed for tool calls
+    path = _gguf_path(repo, file)
+    if path:
+        model_args = ["--model", path]
+    else:
+        model_args = ["--hf-repo", repo, "--hf-file", file]
+        warnings.append(f"{repo}/{file} is not in the HF cache: llama-server will download it to its own cache")
+    head =" ".join([_q(exe)] + [_q(a) for a in model_args]
+                    + ["--host {server_host}", "--port {server_port}", "--alias {slug}"])
+    tpl = head + (" " + " ".join(_q(a) for a in rest) if rest else "")
+    ctx = int(flag(rest, "--ctx-size", 0) or 0)
+    slots = int(flag(rest, "--parallel", 1) or 1)
+    per_slot = ctx // max(1, slots) if ctx else 8192
+    return tpl, _measured_fraction(entry) or 0.4, per_slot, warnings
+
+
+def to_provider(entry: dict, *, port: int = 9123, name: str = "") -> tuple[ProviderConfig, list[str]]:
+    kind = entry_kind(entry)
+    if kind in ("", "video"):
+        what = "video generation" if kind == "video" else f"{entry.get('group') or '?'}/{entry.get('backend') or '?'}"
+        raise ActivationError(f"{entry.get('name')}: {what} entries cannot be served from ACAI yet")
     model = entry.get("model") or ""
     if not model:
         raise ActivationError(f"{entry.get('name')}: no model in the server argv")
-    argv = launch_argv(entry.get("server_argv") or [], cap=_memory_cap())
-    if model in argv:
-        argv.remove(model)
-
-    extra: list[str] = []
-    if "--enable-auto-tool-choice" not in argv and flag(argv, "--runner") != "pooling":
-        extra += ["--enable-auto-tool-choice"]
-        if flag(argv, "--tool-call-parser") is None:
-            extra += ["--tool-call-parser", _guess_tool_parser(model)]
-    if flag(argv, "--reasoning-parser") is None and flag(argv, "--runner") != "pooling":
-        rp = _guess_reasoning_parser(model)
-        if rp:
-            extra += ["--reasoning-parser", rp]
-
     pname = name or provider_name(entry["name"])
-    template = " ".join(
-        [_template_quote(_vllm_bin()), "serve", _template_quote(model),
-         "--host {server_host}", "--port {server_port}", "--served-model-name {slug}"]
-        + [_template_quote(a) for a in argv + extra])
-    ctx = int(float(flag(argv, "--max-model-len", 0) or 0)) or 32768
-    return ProviderConfig(
-        name=pname, backend="vllm", server_port=port, launch_template=template,
-        context_window=ctx, max_tokens=min(8192, ctx // 2),
+    builder = _llamacpp if entry.get("group") == "llamacpp" else _omni if entry.get("backend") == "vllm-omni" else _vllm
+    tpl, frac, ctx, warnings = builder(entry, pname, kind)
+    ctx = ctx or 32768
+    prov = ProviderConfig(
+        name=pname, backend="llamacpp" if entry.get("group") == "llamacpp" else "vllm",
+        server_port=port, launch_template=tpl, kind=kind, gpu_memory=round(frac, 3),
+        context_window=ctx, max_tokens=min(8192, max(512, ctx // 2)),
         models=[ModelConfig(name=model, slug=pname, context_window=ctx)],
     )
+    return prov, warnings
 
 
 def activation_plan(entry: dict, *, port: int = 9123, name: str = "") -> dict:
-    """``{"provider": {...}, "command": str}`` for the UI / REST (no side effect)."""
+    """``{"provider", "command", "kind", "gpu_memory", "warnings"}`` (no side effect)."""
     from acai.provider.config import _provider_to_dict
 
-    prov = to_provider(entry, port=port, name=name)
-    kind = "embedding" if flag(entry.get("server_argv") or [], "--runner") == "pooling" else "chat"
-    return {"provider": _provider_to_dict(prov), "command": prov.build_command(), "kind": kind}
+    prov, warnings = to_provider(entry, port=port, name=name)
+    return {"provider": _provider_to_dict(prov), "command": prov.build_command(), "kind": prov.kind,
+            "gpu_memory": prov.gpu_memory, "warnings": warnings}

@@ -1160,13 +1160,21 @@ export interface CatalogEntry {
     backend: string;
     model: string;
     url: string;
+    task?: string;
     variant_of: string | null;
     variants: string[];
     results: CatalogResults | null;
     activatable: boolean;
+    kind: string;
 }
 export interface GpuGuard { busy: boolean; reasons: string[] }
-export interface ActivationPlan { provider: Record<string, any>; command: string; kind: string }
+export interface ActivationPlan {
+    provider: Record<string, any>;
+    command: string;
+    kind: string;
+    gpu_memory: number;
+    warnings: string[];
+}
 export interface CatalogDetail extends CatalogEntry {
     server_argv: string[];
     variant_entries: CatalogEntry[];
@@ -1199,4 +1207,50 @@ export async function activateCatalogEntry(name: string, save = false, port?: nu
         method: 'POST',
         body: JSON.stringify({ save, ...(port ? { port } : {}) }),
     });
+}
+
+// ── Hub: running model services, image / speech generation ───────────
+export interface HubService {
+    name: string;
+    provider: string;
+    kind: string;
+    pid: number;
+    fraction: number;
+    endpoint: string;
+    model: string;
+    started: number;
+    last_used: number;
+    pinned: boolean;
+    healthy: boolean;
+}
+export interface HubStatus {
+    budget: number;
+    used: number;
+    services: HubService[];
+    guard: GpuGuard;
+    providers: { name: string; kind: string; model: string; managed: boolean; gpu_memory: number }[];
+}
+export interface MediaResult { file: string; path: string; url: string; model: string; seconds: number; provider: string }
+
+export async function getHubStatus(): Promise<HubStatus> {
+    return request('/hub/services');
+}
+export async function startHubProvider(name: string): Promise<{ started: boolean }> {
+    return request(`/hub/providers/${encodeURIComponent(name)}/start`, { method: 'POST' });
+}
+export async function stopHubService(name: string): Promise<{ stopped: boolean }> {
+    return request(`/hub/services/${encodeURIComponent(name)}/stop`, { method: 'POST' });
+}
+export async function pinHubService(name: string, pinned: boolean): Promise<HubService> {
+    return request(`/hub/services/${encodeURIComponent(name)}/pin`, {
+        method: 'POST', body: JSON.stringify({ pinned }),
+    });
+}
+export async function generateImage(prompt: string, opts: { size?: string; steps?: number; provider?: string } = {}):
+    Promise<MediaResult> {
+    return request('/hub/images', { method: 'POST', body: JSON.stringify({ prompt, ...opts }) });
+}
+export async function synthesizeSpeech(text: string, opts: { voice?: string; provider?: string } = {}):
+    Promise<MediaResult> {
+    return request('/hub/speech', { method: 'POST', body: JSON.stringify({ text, ...opts }) });
 }

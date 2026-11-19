@@ -278,7 +278,7 @@ def summarize_rows(rows: list[dict]) -> dict:
                 out["quality"][k[len(QUALITY_PREFIX):]] = round(float(v), 4)
         if r.get("rate_mean") is not None and "output_throughput" not in r:
             out["rate"] = {"value": round(float(r["rate_mean"]), 4), "metric": r.get("rate_metric", "")}
-        for k in ("mem_peak_gib", "disk_gb", "vllm.weights_gib", "vllm.kv_cache_gib"):
+        for k in ("mem_peak_gib", "mem_total_gib", "disk_gb", "vllm.weights_gib", "vllm.kv_cache_gib"):
             if r.get(k) is not None:
                 out[k.replace("vllm.", "")] = max(out.get(k.replace("vllm.", ""), 0), r[k])
         out["gpu"] = r.get("gpu", out.get("gpu"))
@@ -349,7 +349,8 @@ def build_catalog(config_dir: str, report_path: str | None = None, *, arch: str 
             server = server_section(cfg, arch)
             argv = assemble_options(server.get("argv") or {})
             backend = server.get("backend") or cfg.get("group") or ""
-            model = server_model(argv) if cfg.get("group") == "serving" else ""
+            model = server_model(argv) if (cfg.get("group") == "serving"
+                                           or backend in ("vllm-omni", "sglang")) else ""
             if not model:
                 model = str((cfg.get("client") or {}).get("argv", {}).get("--model", "")
                             or flag(argv, "--model", "") or (cfg.get("argv") or {}).get("--model", ""))
@@ -359,6 +360,7 @@ def build_catalog(config_dir: str, report_path: str | None = None, *, arch: str 
                 "enabled": bool(cfg.get("enabled")), "tags": cfg.get("tags", []),
                 "group": cfg.get("group", ""), "backend": backend, "model": model,
                 "url": cfg.get("url", ""), "server_argv": argv,
+                "task": str(((cfg.get("client") or {}).get("argv") or {}).get("--task", "") or ""),
                 "variant_of": None, "variants": [], "results": None,
             }
 
