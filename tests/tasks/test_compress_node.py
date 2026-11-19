@@ -42,7 +42,7 @@ async def test_wired_conversation_is_compressed_without_persisting():
     sent = cm.call_args.args[0]
     assert all(m["role"] in ("system", "user", "assistant") for m in sent)  # tool rows folded
     assert "audit_id" not in sent[-1]
-    assert out[-1] == {"type": "output", "data": {"context": SUMMARY, "compressed": True}}
+    assert out[-1] == {"type": "output", "data": {"context": SUMMARY, "compressed": True, "summary": ""}}
     ev = out[0]["data"]
     assert ev["event_type"] == "context_compressed" and ev["data"]["persisted"] is False
     g.chat.write.assert_not_called()
@@ -81,7 +81,7 @@ async def test_unwired_compresses_and_saves_stored_conversation():
         out = await _run(g)
     chat.write.assert_called_once_with("conv-1", SUMMARY)
     assert out[0]["data"]["event_type"] == "context_compressed"
-    assert out[-1]["data"] == {"context": SUMMARY, "compressed": True}
+    assert out[-1]["data"] == {"context": SUMMARY, "compressed": True, "summary": ""}
 
 
 @pytest.mark.asyncio
@@ -131,7 +131,7 @@ async def test_wired_persist_refuses_unrelated_input():
         out = await _run(g, inputs={"conversation": CONV}, data={"persist": True})
     g.chat.write.assert_not_called()
     assert any(o["type"] == "warning" and "not saved" in o["data"]["message"] for o in out)
-    assert out[-1]["data"] == {"context": SUMMARY, "compressed": True}
+    assert out[-1]["data"] == {"context": SUMMARY, "compressed": True, "summary": ""}
 
 
 @pytest.mark.asyncio
@@ -230,3 +230,101 @@ async def test_converse_blueprint_sends_compressed_history(persist, load_balance
         assert stored[1] == {"role": "user", "content": "latest question"}
     else:  # the agent still got the summary, through the history wire
         assert stored[0]["content"] == "old turn 0"
+
+
+# ----------------------------------------------------------------------
+# conversation summaries into memory
+# ----------------------------------------------------------------------
+
+MARKED = [{"role": "system", "content": "sys"},
+          {"role": "system", "content": "[Conversation summary — earlier messages compressed]\n\n"
+                                        "We chose the zebra layout for the dashboard."}]
+
+
+@pytest.mark.asyncio
+async def test_summary_output_and_remember_node(tmp_path):
+    from acai.memory import service as memory
+
+    graph = _make_graph()
+    graph.conversation = "conv1"
+    graph.config = MagicMock(workspace=str(tmp_path))
+    graph.chat.get_meta = MagicMock(return_value={"title": "Dashboard work"})
+    cm, nc, patches = _patched(result=(MARKED, True))
+    with patches[0], patches[1], patches[2]:
+        out = await _run(graph, inputs={"conversation": CONV})
+    summary = out[-1]["data"]["summary"]
+    assert summary == "We chose the zebra layout for the dashboard."
+
+    node = get("remember_summary")
+    ctx = NodeContext(graph=graph, node_id="r", data={}, inputs={"summary": summary},
+                      work={"conversation": graph.conversation, "project": ""})
+    res = [x async for x in node.execute(ctx)]
+    doc_id = res[-1]["data"]["doc_id"]
+    assert doc_id == f"summary:_global:{graph.conversation}.md"
+    assert res[0]["data"]["event_type"] == "memory_write"
+    hits = memory.search(str(tmp_path), "zebra layout dashboard", k=3)
+    assert hits and hits[0].chunk.doc_id == doc_id and hits[0].chunk.kind == "summary"
+    assert "Dashboard work" in hits[0].chunk.text
+
+    ctx = NodeContext(graph=graph, node_id="r", data={}, inputs={"summary": ""},
+                      work={"conversation": graph.conversation})
+    assert [x async for x in node.execute(ctx)] == [{"type": "output", "data": {"doc_id": ""}}]
+    ctx = NodeContext(graph=graph, node_id="r", data={"enabled": False}, inputs={"summary": "x"},
+                      work={"conversation": graph.conversation})
+    assert [x async for x in node.execute(ctx)][-1]["data"]["doc_id"] == ""
+
+
+def test_remember_summary_service(tmp_path):
+    import os
+
+    from acai.memory import service as memory
+
+    ws = str(tmp_path)
+    assert memory.summary_of(MARKED) == "We chose the zebra layout for the dashboard."
+    assert memory.summary_of([{"role": "system", "content": "plain"}]) == ""
+    assert memory.remember_summary(ws, "c1", "  ") is None
+    r = memory.remember_summary(ws, "c1", "first summary about llamas", project="proj")
+    assert r["doc_id"] == "summary:proj:c1.md" and os.path.isfile(r["path"])
+    memory.remember_summary(ws, "c1", "longer summary about llamas and alpacas", project="proj")
+    docs = [d for d in memory.workspace_index(ws).documents() if d["kind"] == "summary"]
+    assert len(docs) == 1 and docs[0]["project"] == "proj"
+    assert "alpacas" in memory.workspace_index(ws).doc_chunks("summary:proj:c1.md")[0]["text"]
+    import glob
+
+    memory.reset_cache()                                   # a rebuilt index finds it again through sync
+    for db in glob.glob(os.path.join(ws, "memory", "*.db*")):
+        os.remove(db)
+    memory.sync(ws, force=True)
+    assert any(d["doc_id"] == "summary:proj:c1.md" for d in memory.workspace_index(ws).documents())
+
+
+@pytest.mark.asyncio
+async def test_legacy_compress_indexes_summary(tmp_path):
+    from acai.memory import service as memory
+
+    graph = _make_graph()
+    graph.conversation = "conv2"
+    graph.config = MagicMock(workspace=str(tmp_path))
+    graph.config.active_provider.return_value = MagicMock(context_window=1000)
+    graph.chat.read = MagicMock(return_value=CONV)
+    graph.chat.get_meta = MagicMock(return_value={"title": "T"})
+    cm, nc, patches = _patched(result=(MARKED, True))
+    with patches[0], patches[1], patches[2]:
+        ev = await graph._try_compress_conversation({"conversation": graph.conversation})
+    assert ev and ev["event_type"] == "context_compressed"
+    docs = [d["doc_id"] for d in memory.workspace_index(str(tmp_path)).documents()]
+    assert f"summary:_global:{graph.conversation}.md" in docs
+
+
+def test_blueprints_wire_remember_summary():
+    import json as _json
+    import os
+
+    for wf in ("converse", "think", "converse-scribe"):
+        path = os.path.join(os.path.dirname(__file__), "..", "..", "acai", "workflows", wf, "definition.json")
+        with open(path) as f:
+            spec = _json.load(f)
+        edges = {(e["source"], e["sourceHandle"], e["target"], e["targetHandle"]) for e in spec["edges"]}
+        assert ("compress", "data_summary", "remember", "data_summary") in edges, wf
+        assert ("compress", "exec_out", "remember", "exec_in") in edges, wf
+        assert ("remember", "exec_out", "turn", "exec_in") in edges, wf

@@ -1581,9 +1581,12 @@ class CompressContextNode(NodeType):
                  pin_type="message_list"),
         Pin.data("data_compressed", "compressed", Colors.pink, "right",
                  pin_type="bool"),
+        Pin.data("data_summary", "summary", Colors.green, "right",
+                 pin_type="string"),
     ]
 
     async def execute(self, ctx: NodeContext):
+        from acai.memory.service import summary_of
         from acai.orchestrator.agent_store import fold_tool_history
 
         force = ctx.data.get("force") in (True, "true", "1", 1)
@@ -1628,7 +1631,8 @@ class CompressContextNode(NodeType):
                     graph.audit.record("context.compressed", phase="prepare",
                                        original=len(msgs), compressed=len(context))
                 yield {"type": "event", "data": ev}
-            yield {"type": "output", "data": {"context": context, "compressed": did}}
+            yield {"type": "output", "data": {"context": context, "compressed": did,
+                                              "summary": summary_of(context) if did else ""}}
             return
 
         ev = await graph._try_compress_conversation(
@@ -1638,7 +1642,8 @@ class CompressContextNode(NodeType):
         conv = getattr(graph, "conversation", "") or ctx.work.get("conversation", "")
         stored = graph.chat.read(conv) if conv and getattr(graph, "chat", None) else []
         yield {"type": "output", "data": {"context": fold_tool_history(stored),
-                                          "compressed": bool(ev)}}
+                                          "compressed": bool(ev),
+                                          "summary": summary_of(stored) if ev else ""}}
 
 
 @register
@@ -1748,6 +1753,65 @@ class WriteMemoryNode(NodeType):
             "status": res.get("status", ""), "doc_id": res.get("doc_id", ""),
             "duplicate_of": res.get("duplicate_of", ""),
         }}
+
+
+@register
+class RememberSummaryNode(NodeType):
+    """Index a conversation's compaction summary in memory.
+
+    Wire *Compress Context* ``summary`` into it: when the conversation was
+    just compressed, the summary becomes a ``summary`` document of memory
+    (one per conversation, replaced as it grows; file under
+    ``memory/summaries/``), so later conversations can find what was
+    discussed.  An empty ``summary`` (no compression this turn) does nothing.
+    Config: ``enabled`` (default on).
+    """
+
+    type = "remember_summary"
+    label = "Remember Summary"
+    accent = Colors.cyan
+    description = "Save a conversation summary to memory"
+    category = "Memory"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_summary", "summary", Colors.green, "left", pin_type="string"),
+        Pin.data("data_doc_id", "doc_id", Colors.cyan, "right", pin_type="string"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        import asyncio
+
+        from acai.memory import service as memory
+
+        summary = str(ctx.inputs.get("summary") or ctx.data.get("summary") or "").strip()
+        graph = ctx.graph
+        conv = getattr(graph, "conversation", "") or ctx.work.get("conversation", "")
+        if not summary or not conv or not _truthy(ctx.data.get("enabled", True)) or not memory.enabled():
+            yield {"type": "output", "data": {"doc_id": ""}}
+            return
+        title = ""
+        chat = getattr(graph, "chat", None)
+        if chat is not None:
+            try:
+                title = (chat.get_meta(conv) or {}).get("title", "") or ""
+            except Exception:  # noqa: BLE001 — a title is optional
+                title = ""
+        workspace = getattr(graph.config, "workspace", "")
+        try:
+            res = await asyncio.to_thread(memory.remember_summary, workspace, conv, summary,
+                                          project=ctx.work.get("project", "") or "", title=title)
+        except Exception as exc:
+            log.exception("remember_summary failed")
+            yield {"type": "warning", "data": {"node_id": ctx.node_id,
+                                                "message": f"Remember Summary: {exc}"}}
+            yield {"type": "output", "data": {"doc_id": ""}}
+            return
+        doc_id = (res or {}).get("doc_id", "")
+        if doc_id:
+            yield {"type": "event", "data": {"event_type": "memory_write", "data": {
+                "node_id": ctx.node_id, "status": "summary", "doc_id": doc_id}}}
+        yield {"type": "output", "data": {"doc_id": doc_id}}
 
 
 def _num(value, default, cast=float):

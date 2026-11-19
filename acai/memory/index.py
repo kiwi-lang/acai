@@ -96,6 +96,24 @@ class MemoryIndex(ABC):
     @abstractmethod
     def count(self) -> int: ...
 
+    @abstractmethod
+    def _rows(self, doc_id: str | None = None) -> list[dict]:
+        """Chunk rows (``id, doc_id, source, project, kind, title, text``), all or one document's."""
+
+    def documents(self) -> list[dict]:
+        """One row per document: ``doc_id, source, project, kind, title, chunks, chars``."""
+        docs: dict[str, dict] = {}
+        for r in self._rows():
+            d = docs.setdefault(r["doc_id"], {"doc_id": r["doc_id"], "source": r["source"],
+                                              "project": r["project"], "kind": r["kind"],
+                                              "title": r["title"], "chunks": 0, "chars": 0})
+            d["chunks"] += 1
+            d["chars"] += len(r["text"] or "")
+        return sorted(docs.values(), key=lambda d: d["doc_id"])
+
+    def doc_chunks(self, doc_id: str) -> list[dict]:
+        return [{"id": r["id"], "title": r["title"], "text": r["text"]} for r in self._rows(doc_id)]
+
     def size_bytes(self) -> int:
         total = 0
         if os.path.isfile(self.path):

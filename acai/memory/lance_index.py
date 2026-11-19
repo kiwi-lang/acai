@@ -140,6 +140,14 @@ class LanceIndex(MemoryIndex):
             tbl = self.table.to_arrow().select(["doc_id", "doc_hash"]).to_pylist()
         return {r["doc_id"]: r["doc_hash"] for r in tbl}
 
+    def _rows(self, doc_id: str | None = None) -> list[dict]:
+        cols = ["id", "doc_id", "source", "project", "kind", "title", "text"]
+        with self._lock:
+            if not self.table.count_rows():
+                return []
+            rows = self.table.to_arrow().select(cols).to_pylist()
+        return [r for r in rows if doc_id is None or r["doc_id"] == doc_id]
+
     def count(self) -> int:
         with self._lock:
             return self.table.count_rows()

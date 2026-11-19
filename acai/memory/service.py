@@ -156,6 +156,14 @@ def sync(workspace: str, *, project: str = "", project_path: str = "",
                     idx, os.path.join(ndir, scope), source=f"note:{scope}",
                     project="" if scope == _GLOBAL else scope, kind="note",
                 ).as_dict()
+    sdir = _summaries_dir(workspace)
+    if os.path.isdir(sdir):
+        for scope in sorted(os.listdir(sdir)):
+            if os.path.isdir(os.path.join(sdir, scope)):
+                out[f"summaries/{scope}"] = sync_dir(
+                    idx, os.path.join(sdir, scope), source=f"summary:{scope}",
+                    project="" if scope == _GLOBAL else scope, kind="summary",
+                ).as_dict()
     if project and project_path and os.path.isdir(project_path):
         out["project"] = sync_dir(
             idx, project_path, source=f"project:{project}", project=project,
@@ -251,3 +259,121 @@ def remember(workspace: str, text: str, name: str, *, project: str = "",
                               project=project, kind="note", meta={"path": path}))
     return {"status": "stored", "doc_id": doc_id, "path": path,
             "duplicate_of": "", "score": round(dup.score, 4) if dup else 0.0}
+
+
+# ── notes (memory page) ─────────────────────────────────────────────
+
+def _note_file(workspace: str, scope: str, name: str) -> str:
+    scope, name = _slug(scope), _slug(name)
+    if not scope or not name or scope.startswith(".") or name.startswith("."):
+        raise ValueError("bad note scope or name")
+    if not name.endswith(".md"):
+        name += ".md"
+    return os.path.join(_notes_dir(workspace), scope, name)
+
+
+def note_doc_id(scope: str, name: str) -> str:
+    name = _slug(name)
+    return f"note:{_slug(scope)}:{name if name.endswith('.md') else name + '.md'}"
+
+
+def list_notes(workspace: str) -> list[dict]:
+    """Every note file: ``scope`` (``_global`` or a project), ``name``, ``doc_id``, size, mtime, preview."""
+    out = []
+    root = _notes_dir(workspace)
+    for scope in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        d = os.path.join(root, scope)
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            if not name.endswith(".md"):
+                continue
+            path = os.path.join(d, name)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            out.append({"scope": scope, "project": "" if scope == _GLOBAL else scope, "name": name,
+                        "doc_id": f"note:{scope}:{name}", "bytes": len(text.encode()),
+                        "mtime": os.path.getmtime(path), "preview": text[:200]})
+    return out
+
+
+def read_note(workspace: str, scope: str, name: str) -> str | None:
+    try:
+        with open(_note_file(workspace, scope, name), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def write_note(workspace: str, scope: str, name: str, text: str) -> dict:
+    """Replace an existing note's text (no dedupe: an explicit edit) and re-index it."""
+    path = _note_file(workspace, scope, name)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    body = text if text.endswith("\n") else text + "\n"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body)
+    scope, fname = os.path.basename(os.path.dirname(path)), os.path.basename(path)
+    doc_id = f"note:{scope}:{fname}"
+    idx = workspace_index(workspace)
+    idx.delete(doc_id)
+    idx.upsert(chunk_document(body, doc_id, title=fname, source=f"note:{scope}",
+                              project="" if scope == _GLOBAL else scope, kind="note", meta={"path": path}))
+    return {"doc_id": doc_id, "path": path}
+
+
+def delete_note(workspace: str, scope: str, name: str) -> bool:
+    path = _note_file(workspace, scope, name)
+    if not os.path.isfile(path):
+        return False
+    os.remove(path)
+    scope, fname = os.path.basename(os.path.dirname(path)), os.path.basename(path)
+    workspace_index(workspace).delete(f"note:{scope}:{fname}")
+    return True
+
+
+# ── conversation summaries ──────────────────────────────────────────
+
+SUMMARY_MARKER = "[Conversation summary"
+
+
+def _summaries_dir(workspace: str) -> str:
+    return os.path.join(workspace, "memory", "summaries")
+
+
+def summary_of(messages: list[dict]) -> str:
+    """The text of the compaction summary in *messages* ("" when there is none)."""
+    for m in messages or []:
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, str) and content.startswith(SUMMARY_MARKER):
+            _, _, body = content.partition("\n\n")
+            return body.strip()
+    return ""
+
+
+def remember_summary(workspace: str, conversation: str, summary: str, *, project: str = "",
+                     title: str = "") -> dict | None:
+    """Index the compaction summary of *conversation* (one document per
+    conversation, replaced as the summary grows) → ``{"doc_id", "path"}``.
+
+    The file ``memory/summaries/<project|_global>/<conversation>.md`` keeps it
+    across index rebuilds.  ``None`` when there is nothing to store."""
+    summary = (summary or "").strip()
+    if not summary or not conversation:
+        return None
+    scope = _slug(project) if project else _GLOBAL
+    fname = _slug(conversation) + ".md"
+    path = os.path.join(_summaries_dir(workspace), scope, fname)
+    head = f"# {title}\n\n" if title else ""
+    body = f"{head}Summary of conversation {conversation}.\n\n{summary}\n"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body)
+    doc_id = f"summary:{scope}:{fname}"
+    workspace_index(workspace).upsert(chunk_document(
+        body, doc_id, title=title or fname, source=f"summary:{scope}", project=project,
+        kind="summary", meta={"path": path, "conversation": conversation}))
+    return {"doc_id": doc_id, "path": path}

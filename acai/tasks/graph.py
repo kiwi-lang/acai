@@ -1810,6 +1810,21 @@ class TaskGraph:
             threshold=threshold, keep_recent=keep_recent,
         )
 
+    def _remember_summary(self, conv: str, messages: list[dict], work: dict) -> None:
+        """Index the new compaction summary in memory (the Python graphs' twin of the
+        ``remember_summary`` node).  Never fails the turn."""
+        from acai.memory import service as memory
+
+        try:
+            summary = memory.summary_of(messages)
+            if not summary or not memory.enabled():
+                return
+            title = (self.chat.get_meta(conv) or {}).get("title", "") if self.chat else ""
+            memory.remember_summary(getattr(self.config, "workspace", ""), conv, summary,
+                                    project=work.get("project", "") or "", title=title or "")
+        except Exception:
+            log.exception("could not index the summary of %s", conv)
+
     async def _try_compress_conversation(self, work: dict, *, threshold: float = 0.60,
                                          keep_recent: int = 6) -> dict | None:
         """Compress the stored conversation if it's approaching the context limit.
@@ -1840,6 +1855,8 @@ class TaskGraph:
         except Exception:
             log.exception("Failed to persist compressed conversation %s", conv)
             return None
+
+        self._remember_summary(conv, compressed, work)
 
         ev = {
             "event_type": "context_compressed",

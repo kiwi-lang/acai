@@ -4,6 +4,9 @@
 ``GET  /memory/search?q=&k=&project=&mode=``
 ``POST /memory/remember``         ``{text, name, project?, title?}`` (deduplicated)
 ``POST /memory/sync``             ``{project?, force?}``
+``GET  /memory/documents?kind=&project=``   indexed documents (chunks, chars)
+``GET  /memory/document?id=``     one document's chunks
+``GET  /memory/notes``            note files; ``GET|PUT|DELETE /memory/notes/{scope}/{name}``
 """
 
 from __future__ import annotations
@@ -94,5 +97,72 @@ def create_memory_router(deps: RouterDeps) -> APIRouter:
         return memory.sync(config.workspace, project=project,
                            project_path=_project_path(project),
                            force=bool(data.get("force", True)))
+
+    def _index():
+        try:
+            return memory.workspace_index(config.workspace), None
+        except Exception as exc:  # EmbedderMismatch, provider embedder not startable, ...
+            return None, JSONResponse({"error": str(exc)}, status_code=503)
+
+    @router.get("/memory/documents")
+    def memory_documents(kind: str = "", project: str = ""):
+        idx, err = _index()
+        if err:
+            return err
+        docs = [d for d in idx.documents()
+                if (not kind or d["kind"] == kind) and (not project or d["project"] == project)]
+        for d in docs:
+            d["path"] = memory.doc_path(d["doc_id"])
+        return {"documents": docs}
+
+    @router.get("/memory/document")
+    def memory_document(id: str = ""):
+        idx, err = _index()
+        if err:
+            return err
+        chunks = idx.doc_chunks(id) if id else []
+        if not chunks:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return {"doc_id": id, "path": memory.doc_path(id), "chunks": chunks}
+
+    @router.get("/memory/notes")
+    def memory_notes():
+        return {"notes": memory.list_notes(config.workspace)}
+
+    @router.get("/memory/notes/{scope}/{name}")
+    def memory_note(scope: str, name: str):
+        try:
+            text = memory.read_note(config.workspace, scope, name)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if text is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return {"scope": scope, "name": name, "doc_id": memory.note_doc_id(scope, name), "text": text}
+
+    @router.put("/memory/notes/{scope}/{name}")
+    async def memory_note_put(scope: str, name: str, request: Request):
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return JSONResponse({"error": "text is required"}, status_code=400)
+        try:
+            return memory.write_note(config.workspace, scope, name, text)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError:
+            return JSONResponse({"error": "not found"}, status_code=404)
+
+    @router.delete("/memory/notes/{scope}/{name}")
+    def memory_note_delete(scope: str, name: str):
+        try:
+            ok = memory.delete_note(config.workspace, scope, name)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if not ok:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return {"deleted": True}
 
     return router

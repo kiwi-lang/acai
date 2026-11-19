@@ -164,6 +164,16 @@ class SqliteIndex(MemoryIndex):
             return dict(self.conn.execute(
                 "SELECT doc_id, MAX(doc_hash) FROM chunks GROUP BY doc_id").fetchall())
 
+    def _rows(self, doc_id: str | None = None) -> list[dict]:
+        cols = ("id", "doc_id", "source", "project", "kind", "title", "text")
+        sql = f"SELECT {', '.join(cols)} FROM chunks"
+        args: tuple = ()
+        if doc_id is not None:
+            sql += " WHERE doc_id = ?"
+            args = (doc_id,)
+        with self._lock:
+            return [dict(zip(cols, row)) for row in self.conn.execute(sql + " ORDER BY rowid", args)]
+
     def count(self) -> int:
         with self._lock:
             return self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]

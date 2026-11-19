@@ -1259,3 +1259,55 @@ export async function synthesizeSpeech(text: string, opts: { voice?: string; pro
     Promise<MediaResult> {
     return request('/hub/speech', { method: 'POST', body: JSON.stringify({ text, ...opts }) });
 }
+
+// ── Memory (hybrid index) ─────────────────────────────────────────────
+export interface MemoryStats {
+    backend: string; path: string; embedder: string; dim: number; chunks: number; documents: number;
+    bytes: number; enabled: boolean; settings: Record<string, any>; error?: string;
+}
+export interface MemoryHit {
+    doc_id: string; path: string; chunk_id: string; title: string; text: string; source: string;
+    project: string; kind: string; score: number; rank_fts: number | null; rank_vec: number | null;
+}
+export interface MemoryDoc {
+    doc_id: string; source: string; project: string; kind: string; title: string; chunks: number;
+    chars: number; path: string;
+}
+export interface MemoryNote {
+    scope: string; project: string; name: string; doc_id: string; bytes: number; mtime: number; preview: string;
+}
+
+export async function getMemoryStats(): Promise<MemoryStats> {
+    return request('/memory/stats');
+}
+export async function searchMemory(q: string, k = 10, mode = 'hybrid', project = ''): Promise<{ hits: MemoryHit[] }> {
+    const p = new URLSearchParams({ q, k: String(k), mode });
+    if (project) p.set('project', project);
+    return request(`/memory/search?${p}`);
+}
+export async function syncMemory(force = true): Promise<Record<string, any>> {
+    return request('/memory/sync', { method: 'POST', body: JSON.stringify({ force }) });
+}
+export async function listMemoryDocuments(kind = ''): Promise<{ documents: MemoryDoc[] }> {
+    return request(`/memory/documents${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`);
+}
+export async function getMemoryDocument(id: string): Promise<{ doc_id: string; path: string; chunks: { id: string; title: string; text: string }[] }> {
+    return request(`/memory/document?id=${encodeURIComponent(id)}`);
+}
+export async function listMemoryNotes(): Promise<{ notes: MemoryNote[] }> {
+    return request('/memory/notes');
+}
+export async function getMemoryNote(scope: string, name: string): Promise<{ text: string; doc_id: string }> {
+    return request(`/memory/notes/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`);
+}
+export async function saveMemoryNote(scope: string, name: string, text: string): Promise<{ doc_id: string }> {
+    return request(`/memory/notes/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`, {
+        method: 'PUT', body: JSON.stringify({ text }),
+    });
+}
+export async function deleteMemoryNote(scope: string, name: string): Promise<{ deleted: boolean }> {
+    return request(`/memory/notes/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`, { method: 'DELETE' });
+}
+export async function rememberNote(text: string, name = '', project = ''): Promise<{ status: string; doc_id: string; duplicate_of: string }> {
+    return request('/memory/remember', { method: 'POST', body: JSON.stringify({ text, name, project }) });
+}

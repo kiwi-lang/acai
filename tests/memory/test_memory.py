@@ -218,6 +218,15 @@ class TestContract:
         for q in ['"unbalanced', "a OR b AND NOT c", "gpu' OR 1=1 --", "NEAR(x y)", "*"]:
             index.search(q, 3)
 
+    def test_documents_and_chunks(self, index):
+        index.upsert(chunk_document("# A\n\nalpha text\n\n# B\n\nbeta text", "doc:x", title="x",
+                                    source="s", project="p", kind="note"))
+        docs = {d["doc_id"]: d for d in index.documents()}
+        assert docs["doc:x"]["chunks"] == len(index.doc_chunks("doc:x")) >= 1
+        assert docs["doc:x"]["project"] == "p" and docs["doc:x"]["kind"] == "note" and docs["doc:x"]["chars"] > 0
+        assert "alpha" in " ".join(c["text"] for c in index.doc_chunks("doc:x"))
+        assert index.doc_chunks("nope") == []
+
     def test_nearest_is_cosine(self, index):
         self._load(index)
         hit = index.nearest(DOCS["ui"])
@@ -427,6 +436,37 @@ class TestRoutes:
         st = cl.get("/memory/stats").json()
         assert st["backend"] == "sqlite" and st["chunks"] >= 3 and st["enabled"]
 
+
+    def test_documents_and_notes(self, workspace):
+        ws, _ = workspace
+        cl = self._client(ws)
+        cl.post("/memory/sync", json={})
+        docs = cl.get("/memory/documents").json()["documents"]
+        assert any(d["path"] == "infra/gpu/rules" for d in docs)
+        doc_id = docs[0]["doc_id"]
+        assert cl.get("/memory/document", params={"id": doc_id}).json()["chunks"]
+        assert cl.get("/memory/document", params={"id": "nope"}).status_code == 404
+
+        cl.post("/memory/remember", json={"text": "The zebra quota is seven.", "name": "zebra"})
+        notes = cl.get("/memory/notes").json()["notes"]
+        assert [(n["scope"], n["name"]) for n in notes] == [("_global", "zebra.md")]
+        assert cl.get("/memory/documents", params={"kind": "note"}).json()["documents"][0]["doc_id"] == \
+            "note:_global:zebra.md"
+        assert "zebra" in cl.get("/memory/notes/_global/zebra").json()["text"]
+        r = cl.put("/memory/notes/_global/zebra.md", json={"text": "The yak quota is three."}).json()
+        assert r["doc_id"] == "note:_global:zebra.md"
+        hits = cl.get("/memory/search", params={"q": "yak quota"}).json()["hits"]
+        assert hits[0]["doc_id"] == "note:_global:zebra.md"
+        assert cl.put("/memory/notes/_global/nope", json={"text": "x"}).status_code == 404
+        assert cl.put("/memory/notes/_global/zebra", json={}).status_code == 400
+        from acai.memory import service
+        for scope, name in (("..", "x"), ("_global", ".."), ("_global", ".hidden")):
+            with pytest.raises(ValueError):
+                service.read_note(str(ws), scope, name)
+        assert cl.delete("/memory/notes/_global/zebra").json() == {"deleted": True}
+        assert cl.get("/memory/notes").json()["notes"] == []
+        assert not cl.get("/memory/documents", params={"kind": "note"}).json()["documents"]
+        assert cl.delete("/memory/notes/_global/zebra").status_code == 404
 
     def test_search_hits_carry_knowledge_path(self, workspace):
         ws, _ = workspace
