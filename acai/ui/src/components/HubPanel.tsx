@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Box, VStack, HStack, Text, Heading, Badge, Input, IconButton, Spinner } from '@chakra-ui/react';
 import {
-    getHubStatus, startHubProvider, stopHubService, pinHubService, generateImage, synthesizeSpeech,
+    getHubStatus, saveHubSettings, startHubProvider, stopHubService, pinHubService, generateImage, synthesizeSpeech,
     type HubStatus, type MediaResult,
 } from '../services/api';
 
@@ -71,6 +71,24 @@ const HubPanel = () => {
                 )}
                 {error && <Text fontSize="xs" color="red.300" mt={1}>{error}</Text>}
             </Box>
+
+            <HStack gap={2} fontSize="xs" color="var(--text-secondary)" flexWrap="wrap">
+                <input type="checkbox" checked={st.settings.idle_minutes > 0} disabled={!!busy}
+                    onChange={e => run('idle', () => saveHubSettings({ idle_minutes: e.target.checked ? 30 : 0 }))} />
+                <Text>Stop unused servers after</Text>
+                <Input size="xs" w="60px" type="number" min={1} disabled={!!busy || st.settings.idle_minutes <= 0}
+                    defaultValue={st.settings.idle_minutes || 30} key={st.settings.idle_minutes}
+                    onBlur={e => {
+                        const v = Number(e.target.value);
+                        if (v > 0 && v !== st.settings.idle_minutes) run('idle', () => saveHubSettings({ idle_minutes: v }));
+                    }} />
+                <Text>min</Text>
+                <input type="checkbox" checked={st.settings.idle_include_chat}
+                    disabled={!!busy || st.settings.idle_minutes <= 0}
+                    onChange={e => run('idle', () => saveHubSettings({ idle_include_chat: e.target.checked }))} />
+                <Text>including the chat server</Text>
+                <Text color="var(--text-tertiary)">(pinned servers never stop)</Text>
+            </HStack>
 
             {st.services.length === 0 ? (
                 <Text fontSize="xs" color="var(--text-tertiary)">No model server is running.</Text>

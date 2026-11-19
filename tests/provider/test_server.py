@@ -163,7 +163,19 @@ class TestIsRunning:
         os.makedirs(os.path.dirname(server._lock_path), exist_ok=True)
         with open(server._lock_path, "w") as f:
             f.write(str(os.getpid()))
-        assert server.is_running() is True
+        with patch.object(LLMServer, "_lock_pid_is_ours", return_value=True):
+            assert server.is_running() is True
+
+    def test_reused_pid_in_lock_is_not_running(self, tmp_path):
+        """After a reboot the lock's pid may belong to anything: pytest here is not a vllm server."""
+        server = _make_server(tmp_path)
+        server.process = None
+        server._write_lock(os.getpid())
+        assert server.is_running() is False
+        with patch("acai.provider.server._kill_tree") as kill:
+            server._kill_stale_lock()
+        kill.assert_not_called()
+        assert not os.path.exists(server._lock_path)
 
     def test_not_running_lock_file_dead_pid(self, tmp_path):
         server = _make_server(tmp_path)
@@ -301,6 +313,7 @@ class TestKillStaleLock:
     @patch("acai.provider.server._pid_alive", side_effect=[True, False])
     def test_kills_alive_stale_process(self, mock_alive, mock_kill, mock_sleep, tmp_path):
         server = _make_server(tmp_path)
+        server._lock_pid_is_ours = lambda pid: True
         server._write_lock(12345)
         server._kill_stale_lock()
         mock_kill.assert_called_once_with(12345, signal.SIGTERM)
@@ -311,6 +324,7 @@ class TestKillStaleLock:
     @patch("acai.provider.server._pid_alive", return_value=True)
     def test_sends_sigkill_if_process_does_not_die(self, mock_alive, mock_kill, mock_sleep, tmp_path):
         server = _make_server(tmp_path)
+        server._lock_pid_is_ours = lambda pid: True
         server._write_lock(12345)
         server._kill_stale_lock()
         calls = mock_kill.call_args_list

@@ -83,9 +83,30 @@ class LLMServer:
             return True
         if self.process is None and os.path.isfile(self._lock_path):
             other_pid = self._read_lock()
-            if other_pid and _pid_alive(other_pid):
+            if other_pid and _pid_alive(other_pid) and self._lock_pid_is_ours(other_pid):
                 return True
         return False
+
+    def _lock_pid_is_ours(self, pid: int) -> bool:
+        """The lock's pid is our server, not a pid reused after a reboot.
+
+        Checked against the hub record (pid + start time) when there is one,
+        else against the process command line (a server started before the hub)."""
+        from acai.hub import manager as hub
+
+        rec = hub.get(self._ws, self.service_name)
+        if rec is not None:
+            return int(rec["pid"]) == int(pid)
+        try:
+            with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+                cmdline = f.read().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            return True        # cannot tell (no /proc): keep the historical behaviour
+        try:
+            exe = os.path.basename(shlex.split(self.config.build_command())[0])
+        except (ValueError, IndexError):
+            exe = ""
+        return bool(exe) and exe in cmdline
 
     # ------------------------------------------------------------------
     # Log access
@@ -137,7 +158,10 @@ class LLMServer:
         other_pid = self._read_lock()
         if other_pid is None:
             return
-        if _pid_alive(other_pid):
+        alive = _pid_alive(other_pid)
+        if alive and not self._lock_pid_is_ours(other_pid):
+            log.warning("lock file pid %d is not our server (reused pid): ignoring it", other_pid)
+        elif alive:
             log.warning(
                 "stale LLM server detected (pid %d), killing before start",
                 other_pid,
@@ -171,11 +195,16 @@ class LLMServer:
 
         from acai.hub import manager as hub
 
-        try:
-            fraction = hub.before_start(self._ws, self.service_name, self.config)
-        except hub.HubError as exc:
-            raise LLMServerError(str(exc)) from exc
+        with hub.start_lock(self._ws):
+            try:
+                fraction = hub.before_start(self._ws, self.service_name, self.config)
+            except hub.HubError as exc:
+                raise LLMServerError(str(exc)) from exc
+            self._launch()
+            hub.record(self._ws, self.service_name, self.config, self.process.pid, fraction, server=self)
+        log.info("LLM server started (pid %d)", self.process.pid)
 
+    def _launch(self) -> None:
         from acai.orchestrator.env import build_env
 
         cmd = self.config.build_command()
@@ -197,8 +226,6 @@ class LLMServer:
             start_new_session=True,
         )
         self._write_lock(self.process.pid)
-        hub.record(self._ws, self.service_name, self.config, self.process.pid, fraction)
-        log.info("LLM server started (pid %d)", self.process.pid)
 
     def start(self) -> None:
         """Launch and block until the server is healthy."""

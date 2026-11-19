@@ -255,8 +255,24 @@ def load_report(path: str | None) -> list[dict]:
 
 
 def _bench_base(bench: str) -> tuple[str, str]:
-    base, _, pass_name = bench.partition(".")
-    return base, pass_name
+    """``(bench, pass)``: the pass is what follows the last dot when it is a
+    pass name (model versions such as ``qwen3-0.6b`` also contain dots)."""
+    base, dot, pass_name = bench.rpartition(".")
+    if dot and re.fullmatch(r"[a-z][a-z0-9_-]*", pass_name) and not re.match(r"\d", pass_name):
+        return base, pass_name
+    return bench, ""
+
+
+def _match_entry(bench: str, entries) -> str:
+    """The catalog entry a report row belongs to."""
+    if bench in entries:
+        return bench
+    base, dot, _ = bench.rpartition(".")
+    while dot:
+        if base in entries:
+            return base
+        base, dot, _ = base.rpartition(".")
+    return _bench_base(bench)[0]
 
 
 def summarize_rows(rows: list[dict]) -> dict:
@@ -366,7 +382,7 @@ def build_catalog(config_dir: str, report_path: str | None = None, *, arch: str 
 
     rows_by_bench: dict[str, list[dict]] = {}
     for r in load_report(report_path):
-        rows_by_bench.setdefault(_bench_base(r["bench"])[0], []).append(r)
+        rows_by_bench.setdefault(_match_entry(r["bench"], cat.entries), []).append(r)
     for name, e in cat.entries.items():
         if name in rows_by_bench:
             e["results"] = summarize_rows(rows_by_bench[name])

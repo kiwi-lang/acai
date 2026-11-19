@@ -188,6 +188,14 @@ def create_worker_router(
                     media_type="text/event-stream",
                 )
 
+        if use_local and not extern_llm and llm_server.managed:
+            from acai.hub.manager import touch
+
+            try:
+                touch(config.workspace, llm_server.service_name)   # in use: evicted last, not reaped
+            except Exception:  # noqa: BLE001 — bookkeeping must never fail a request
+                log.debug("hub touch failed", exc_info=True)
+
         llm = create_llm(llm_cfg)
 
         stream_kwargs: dict = {}

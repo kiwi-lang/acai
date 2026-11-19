@@ -209,6 +209,15 @@ class TestCatalog:
         cat = build_catalog(*mb)
         assert any("broken.yaml" in e for e in cat.errors) and "homelab-vllm-gemma-x" in cat.entries
 
+    def test_report_names_with_dots(self, tmp_path):
+        from acai.catalog.milabench import _bench_base, _match_entry
+
+        names = {"homelab-embed-qwen3-0.6b", "homelab-x"}
+        assert _match_entry("homelab-embed-qwen3-0.6b", names) == "homelab-embed-qwen3-0.6b"
+        assert _match_entry("homelab-embed-qwen3-0.6b.single", names) == "homelab-embed-qwen3-0.6b"
+        assert _bench_base("homelab-embed-qwen3-0.6b.conc8") == ("homelab-embed-qwen3-0.6b", "conc8")
+        assert _bench_base("homelab-embed-qwen3-0.6b") == ("homelab-embed-qwen3-0.6b", "")
+
     def test_no_report(self, mb):
         assert build_catalog(mb[0], None).entries["homelab-vllm-gemma-x"]["results"] is None
 

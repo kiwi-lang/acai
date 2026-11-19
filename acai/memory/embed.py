@@ -163,6 +163,31 @@ class LocalEmbedder:
         return _normalise(np.concatenate(outs) if outs else np.zeros((0, self.dim)))
 
 
+def _hf_hidden_size(model: str) -> int | None:
+    """Embedding width of *model* from ``config.json`` in the local HF cache (no download)."""
+    import glob
+    import json
+    import os
+
+    from acai.orchestrator.env import build_env
+
+    env = build_env()
+    cache = env.get("HF_HUB_CACHE") or os.path.join(env.get("HF_HOME") or
+        os.path.expanduser("~/.cache/huggingface"), "hub")
+    for path in sorted(glob.glob(os.path.join(cache, "models--" + model.replace("/", "--"),
+                                              "snapshots", "*", "config.json"))):
+        try:
+            with open(path, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            continue
+        cfg = cfg.get("text_config") or cfg
+        for key in ("hidden_size", "d_model", "dim"):
+            if isinstance(cfg.get(key), int):
+                return cfg[key]
+    return None
+
+
 class ProviderEmbedder:
     """An ``embedding`` provider of *workspace*, started on demand by the hub.
 
@@ -186,10 +211,16 @@ class ProviderEmbedder:
         if self.provider.managed:
             from acai.hub import Hub
 
-            Hub.for_workspace(self.workspace).ensure(self.provider)
+            # a refused start (GPU busy, budget) is not retried for a minute: memory lookups on
+            # every turn would otherwise rescan /proc and nvidia-smi each time
+            Hub.for_workspace(self.workspace).ensure(self.provider, retry_after=60)
 
     @property
     def dim(self) -> int:
+        # opening the index reads dim: take it from the model's config in the HF cache rather
+        # than starting the server (which can take minutes) while the memory service is locked
+        if self._inner._dim is None:
+            self._inner._dim = _hf_hidden_size(self.provider.model)
         if self._inner._dim is None:
             self._ready()
         return self._inner.dim

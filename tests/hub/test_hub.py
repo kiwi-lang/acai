@@ -32,7 +32,11 @@ def no_guard(monkeypatch):
     manager.Hub._instances.clear()
 
 
-def _prov(name, kind="embedding", frac=0.1, managed=True, port=19999):
+_PORTS: dict[str, int] = {}
+
+
+def _prov(name, kind="embedding", frac=0.1, managed=True, port=0):
+    port = port or _PORTS.setdefault(name, 19900 + len(_PORTS))
     return ProviderConfig(name=name, backend="vllm" if managed else "openai", kind=kind,
                           gpu_memory=frac, server_port=port,
                           launch_template=SLEEP if managed else "",
@@ -83,13 +87,94 @@ class TestBudget:
         manager.touch(str(ws), "a")                        # b is now the least recently used
         _start(ws, _prov("c", frac=0.3))
         assert {r["name"] for r in manager.records(str(ws))} == {"a", "c"}
-        assert b.process.poll() is not None
+        assert b.process is None and b._log_file is None      # evicted through its own stop()
+
+    def test_chat_is_evicted_last(self, ws):
+        _start(ws, _prov("big", kind="chat", frac=0.4), service="chat")
+        time.sleep(0.01)
+        _start(ws, _prov("a", frac=0.2))
+        manager.touch(str(ws), "a")
+        time.sleep(0.01)
+        manager.touch(str(ws), "a")                        # a is the most recently used, still evicted first
+        _start(ws, _prov("b", frac=0.2))                   # 0.8 > 0.65: a goes, not chat
+        assert {r["name"] for r in manager.records(str(ws))} == {"chat", "b"}
+
+    def test_chat_wins_over_pins(self, ws):
+        _start(ws, _prov("a", frac=0.3))
+        manager.set_pinned(str(ws), "a", True)
+        _start(ws, _prov("legacy", kind="chat", frac=0.9), service="chat")
+        assert [r["name"] for r in manager.records(str(ws))] == ["chat"]
+
+    def test_port_clash(self, ws):
+        _start(ws, _prov("a", port=19950))
+        with pytest.raises(LLMServerError, match="already used by service a"):
+            _start(ws, _prov("b", port=19950))
+
+    def test_port_in_use_by_someone_else(self, ws):
+        import socket
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        try:
+            with pytest.raises(LLMServerError, match="already listens"):
+                _start(ws, _prov("a", port=sock.getsockname()[1]))
+        finally:
+            sock.close()
+
+    def test_reused_pid_record_is_dropped_not_killed(self, ws):
+        rec = {"name": "ghost", "provider": "ghost", "kind": "image", "pid": os.getpid(),
+               "pid_start": (manager.proc_start_time(os.getpid()) or 0) + 1, "fraction": 0.5,
+               "endpoint": "http://127.0.0.1:1", "last_used": 0, "pinned": False}
+        os.makedirs(manager.services_dir(str(ws)))
+        with open(os.path.join(manager.services_dir(str(ws)), "ghost.json"), "w") as f:
+            json.dump(rec, f)
+        assert manager.records(str(ws)) == []              # we are alive, but not that process
+        assert not os.path.exists(os.path.join(manager.services_dir(str(ws)), "ghost.json"))
+
+    def test_start_lock_serialises(self, ws):
+        import threading
+
+        order = []
+
+        def hold():
+            with manager.start_lock(str(ws)):
+                order.append("a-in")
+                time.sleep(0.3)
+                order.append("a-out")
+
+        t = threading.Thread(target=hold)
+        t.start()
+        time.sleep(0.05)
+        with manager.start_lock(str(ws)):
+            order.append("b")
+        t.join()
+        assert order == ["a-in", "a-out", "b"]
+
+    def test_idle_reaper(self, ws):
+        _start(ws, _prov("a", frac=0.1))
+        _start(ws, _prov("p", frac=0.1))
+        _start(ws, _prov("c", kind="chat", frac=0.1), service="chat")
+        manager.set_pinned(str(ws), "p", True)
+        assert manager.settings(str(ws)) == {"idle_minutes": 0.0, "idle_include_chat": False}
+        later = time.time() + 3600
+        assert manager.reap_idle(str(ws), now=later) == []                 # off by default
+        manager.save_settings(str(ws), idle_minutes=30)
+        assert manager.reap_idle(str(ws), now=time.time()) == []           # not idle yet
+        assert manager.reap_idle(str(ws), now=later) == ["a"]              # pinned and chat stay
+        manager.save_settings(str(ws), idle_include_chat=True)
+        assert manager.reap_idle(str(ws), now=later) == ["chat"]
+        assert manager.settings(str(ws))["idle_minutes"] == 30
 
     def test_pinned_and_alone(self, ws):
         _start(ws, _prov("a", frac=0.3))
         manager.set_pinned(str(ws), "a", True)
         with pytest.raises(LLMServerError, match="pinned services use 0.30"):
             _start(ws, _prov("b", frac=0.5))
+        manager.set_pinned(str(ws), "a", False)
+        with pytest.raises(LLMServerError, match="pinned"):
+            manager.set_pinned(str(ws), "a", True)
+            _start(ws, _prov("huge", frac=0.9))           # over budget + pinned, not chat: refused
         manager.set_pinned(str(ws), "a", False)
         _start(ws, _prov("big", kind="chat", frac=0.9), service="chat")   # over budget: runs alone
         assert [r["name"] for r in manager.records(str(ws))] == ["chat"]
@@ -130,7 +215,7 @@ class TestHub:
         assert Hub.for_workspace(str(ws)) is hub
         with pytest.raises(HubError, match="chat provider"):
             hub.ensure(_prov("c", kind="chat"))
-        assert hub.ensure(_prov("x", managed=False)) == "http://127.0.0.1:19999"
+        assert hub.ensure(_prov("x", managed=False, port=19999)) == "http://127.0.0.1:19999"
         p = _prov("e")
         hub.ensure(p, wait=False)
         pid = manager.get(str(ws), "e")["pid"]
@@ -167,7 +252,7 @@ class TestEmbedder:
         with patch("acai.provider.base.post_with_retry", return_value=resp) as post:
             out = emb.embed(["hello"])
         assert np.allclose(out, [[0.6, 0.8]]) and emb.dim == 2
-        assert post.call_args.args[0] == "http://127.0.0.1:19999/v1/embeddings"
+        assert post.call_args.args[0] == f"http://127.0.0.1:{_PORTS['emb']}/v1/embeddings"
         assert post.call_args.kwargs["json"]["model"] == "emb"
 
     def test_managed_provider_starts_on_demand(self, ws):
@@ -196,7 +281,7 @@ class TestMediaRoutes:
                             _prov("e", frac=0.1), _prov("c", kind="chat", managed=False)]
         config.get_provider = lambda n: next((p for p in config.providers if p.name == n), None)
         app = FastAPI()
-        app.include_router(create_hub_router(config))
+        app.include_router(create_hub_router(config, reaper=False))
         return TestClient(app)
 
     def test_image_and_media(self, client, ws):
@@ -206,7 +291,7 @@ class TestMediaRoutes:
         with patch("acai.hub.media.requests.post", return_value=resp) as post:
             r = client.post("/hub/images", json={"prompt": "A red fox, watercolor", "steps": 4, "seed": 1}).json()
         body = post.call_args.kwargs["json"]
-        assert post.call_args.args[0] == "http://127.0.0.1:19999/v1/images/generations"
+        assert post.call_args.args[0] == f"http://127.0.0.1:{_PORTS['img']}/v1/images/generations"
         assert body["model"] == "img" and body["num_inference_steps"] == 4 and body["size"] == "1024x1024"
         assert r["file"].endswith("-a-red-fox-watercolor.png") and open(r["path"], "rb").read() == png
         got = client.get(f"/hub/media/images/{r['file']}")
@@ -234,3 +319,11 @@ class TestMediaRoutes:
         assert client.post("/hub/services/e/pin", json={"pinned": True}).json()["pinned"] is True
         assert client.post("/hub/services/e/stop").json() == {"stopped": True}
         assert client.post("/hub/services/e/stop").status_code == 404
+
+    def test_settings(self, client):
+        assert client.get("/hub/settings").json() == {"idle_minutes": 0.0, "idle_include_chat": False}
+        r = client.put("/hub/settings", json={"idle_minutes": 20}).json()
+        assert r == {"idle_minutes": 20.0, "idle_include_chat": False}
+        assert client.put("/hub/settings", json={"idle_include_chat": True}).json()["idle_minutes"] == 20.0
+        assert client.put("/hub/settings", json={"idle_minutes": "x"}).status_code == 400
+        assert client.get("/hub/services").json()["settings"]["idle_include_chat"] is True

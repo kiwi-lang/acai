@@ -18,7 +18,7 @@ fixed served name, llama.cpp's milabench wrapper flags) and ACAI's
 host/port/name added.  Memory: ``--gpu-memory-utilization`` (and every
 ``--stage-overrides`` stage) is capped at ``hub.gpu_memory_max`` (0.55, so an
 embedding server fits next to it in the 0.65 budget of the hub); embedding
-servers get ``hub.embedding_memory_max`` (0.15) at most, sized from the
+servers get ``hub.embedding_memory_max`` (0.10: 0.55 + 0.10 = the 0.65 budget) at most, sized from the
 measured weights.  ``ProviderConfig.gpu_memory`` records the share for the
 hub's budget (from the flag, else the measured peak).
 
@@ -70,7 +70,7 @@ def memory_cap() -> float:
 
 
 def embedding_cap() -> float:
-    return float(_opt("hub.embedding_memory_max", float, 0.15))
+    return float(_opt("hub.embedding_memory_max", float, 0.10))
 
 
 # ── argv helpers ─────────────────────────────────────────────────────

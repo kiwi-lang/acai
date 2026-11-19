@@ -82,8 +82,15 @@ def workspace_index(workspace: str, *, backend: str | None = None,
     key = (os.path.abspath(workspace), backend, espec)
     with _lock:
         idx = _indexes.get(key)
+    if idx is not None:
+        return idx
+    # build the embedder and learn its width outside the lock: a provider embedder may have
+    # to start its server first (minutes), and other memory calls must not wait on that
+    emb = make_embedder(espec, workspace)
+    _ = emb.dim
+    with _lock:
+        idx = _indexes.get(key)
         if idx is None:
-            emb = make_embedder(espec, workspace)
             name = f"{backend}-{_slug(emb.name)}"
             path = os.path.join(workspace, "memory", name + (".db" if backend == "sqlite" else ""))
             idx = open_index(backend, path, emb)

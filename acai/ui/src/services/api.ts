@@ -1223,7 +1223,9 @@ export interface HubService {
     pinned: boolean;
     healthy: boolean;
 }
+export interface HubSettings { idle_minutes: number; idle_include_chat: boolean }
 export interface HubStatus {
+    settings: HubSettings;
     budget: number;
     used: number;
     services: HubService[];
@@ -1234,6 +1236,9 @@ export interface MediaResult { file: string; path: string; url: string; model: s
 
 export async function getHubStatus(): Promise<HubStatus> {
     return request('/hub/services');
+}
+export async function saveHubSettings(changes: Partial<HubSettings>): Promise<HubSettings> {
+    return request('/hub/settings', { method: 'PUT', body: JSON.stringify(changes) });
 }
 export async function startHubProvider(name: string): Promise<{ started: boolean }> {
     return request(`/hub/providers/${encodeURIComponent(name)}/start`, { method: 'POST' });

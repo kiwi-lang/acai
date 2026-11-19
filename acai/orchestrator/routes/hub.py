@@ -3,7 +3,8 @@
 ``GET  /hub/services``                    budget, used share, services (+ health), GPU guard
 ``POST /hub/providers/{name}/start``      start a non-chat provider's server (returns once launched)
 ``POST /hub/services/{name}/stop``        stop a service (any kind, including the chat server)
-``POST /hub/services/{name}/pin``         ``{pinned}``: never evicted to make room
+``POST /hub/services/{name}/pin``         ``{pinned}``: never evicted to make room, never idle-stopped
+``GET|PUT /hub/settings``                 ``{idle_minutes (0 = off), idle_include_chat}``
 ``POST /hub/images``                      ``{prompt, provider?, size?, steps?, seed?, negative_prompt?}``
 ``POST /hub/speech``                      ``{text, provider?, voice?, language?}``
 ``GET  /hub/media/{images|audio}/{file}``
@@ -47,8 +48,10 @@ def _healthy(endpoint: str) -> bool:
         return False
 
 
-def create_hub_router(config: AcaiConfig) -> APIRouter:
+def create_hub_router(config: AcaiConfig, *, reaper: bool = True) -> APIRouter:
     router = APIRouter(tags=["hub"])
+    if reaper:
+        manager.start_reaper(config.workspace)
 
     def hub() -> Hub:
         return Hub.for_workspace(config.workspace)
@@ -88,6 +91,22 @@ def create_hub_router(config: AcaiConfig) -> APIRouter:
         if rec is None:
             return JSONResponse({"error": "not running"}, status_code=404)
         return rec
+
+    @router.get("/hub/settings")
+    def get_settings():
+        return manager.settings(config.workspace)
+
+    @router.put("/hub/settings")
+    async def put_settings(request: Request):
+        body = await _body(request)
+        try:
+            minutes = body.get("idle_minutes")
+            minutes = None if minutes is None else max(0.0, float(minutes))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "idle_minutes must be a number"}, status_code=400)
+        chat = body.get("idle_include_chat")
+        return manager.save_settings(config.workspace, idle_minutes=minutes,
+                                     idle_include_chat=None if chat is None else bool(chat))
 
     @router.post("/hub/images")
     async def images(request: Request):

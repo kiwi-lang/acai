@@ -80,8 +80,9 @@ def create_catalog_router(config: AcaiConfig) -> APIRouter:
             return JSONResponse({"error": "not found"}, status_code=404)
         body = await _body(request)
         try:
-            port = int(body.get("port") or 9123)
-            prov, _ = to_provider(e, port=port, name=str(body.get("name") or ""))
+            pname = str(body.get("name") or "")
+            port = int(body.get("port") or 0) or _free_port(config, e, pname)
+            prov, _ = to_provider(e, port=port, name=pname)
             plan = activation_plan(e, port=port, name=prov.name)
         except (ActivationError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
@@ -96,6 +97,20 @@ def create_catalog_router(config: AcaiConfig) -> APIRouter:
         return {**plan, "saved": saved, "guard": gpu_busy().as_dict()}
 
     return router
+
+
+def _free_port(config, entry: dict, name: str = "") -> int:
+    """A port no other provider uses: 9123 for chat (ACAI's historical port), 9200+ otherwise.
+
+    Two servers on one port would make a dying start look healthy (the other answers /health)."""
+    from acai.catalog.milabench import provider_name
+
+    name = name or provider_name(entry["name"])
+    used = {p.server_port for p in config.providers if p.name != name}
+    port = 9123 if entry_kind(entry) == "chat" else 9200
+    while port in used:
+        port += 1
+    return port
 
 
 def _activatable(e: dict) -> bool:
