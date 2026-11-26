@@ -77,7 +77,14 @@ const HubPanel = () => {
     const [audio, setAudio] = useState<MediaResult | null>(null);
 
     const refresh = useCallback(() => {
-        getHubStatus().then(setSt).catch(e => setError(String(e?.message || e)));
+        // fill what an older server does not send yet, so a UI newer than the running service still renders
+        getHubStatus().then((r: Partial<HubStatus> & Pick<HubStatus, 'budget' | 'used'>) => setSt({
+            ...r,
+            services: r.services || [],
+            providers: (r.providers || []).map(p => ({ ...p, backend: p.backend || '', needs: p.needs || [] })),
+            guard: r.guard || { busy: false, reasons: [] },
+            settings: { idle_minutes: 0, idle_include_chat: false, ...(r.settings || {}) },
+        })).catch(e => setError(String(e?.message || e)));
     }, []);
     useEffect(() => {
         refresh();

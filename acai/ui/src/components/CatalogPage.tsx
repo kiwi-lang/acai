@@ -283,10 +283,10 @@ const CatalogPage = () => {
                                         {detail.plan.command}
                                     </Box>
                                     <Text fontSize="10px" color="var(--text-tertiary)">
-                                        {detail.plan.kind} provider · {Math.round(detail.plan.gpu_memory * 100)}% of the
+                                        {detail.plan.kind || 'chat'} provider · {Math.round((detail.plan.gpu_memory || 0) * 100)}% of the
                                         GPU memory (counts against the hub budget)
                                     </Text>
-                                    {detail.plan.warnings.map(w => (
+                                    {(detail.plan.warnings || []).map(w => (
                                         <Text key={w} fontSize="xs" color="orange.300">{w}</Text>
                                     ))}
                                     <HStack>
