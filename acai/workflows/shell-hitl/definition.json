@@ -1,0 +1,179 @@
+{
+ "id": "shell-hitl",
+ "name": "Shell with Approval",
+ "description": "Human in the loop: the user's message is shown for approval and, once approved, runs as a shell command in the sandbox. Without a connected user it is denied.",
+ "nodes": [
+  {
+   "id": "start",
+   "type": "start",
+   "position": {
+    "x": 0,
+    "y": 0
+   },
+   "data": {
+    "label": "Start"
+   }
+  },
+  {
+   "id": "content",
+   "type": "content",
+   "position": {
+    "x": 260,
+    "y": 0
+   },
+   "data": {
+    "label": "Command"
+   }
+  },
+  {
+   "id": "approve",
+   "type": "approve",
+   "position": {
+    "x": 520,
+    "y": 0
+   },
+   "data": {
+    "label": "Approve",
+    "message": "Run this command in the sandbox?",
+    "headless": "deny"
+   }
+  },
+  {
+   "id": "shell",
+   "type": "shell",
+   "position": {
+    "x": 780,
+    "y": -150
+   },
+   "data": {
+    "label": "Shell",
+    "timeout": 120
+   }
+  },
+  {
+   "id": "show",
+   "type": "print",
+   "position": {
+    "x": 1040,
+    "y": -150
+   },
+   "data": {
+    "label": "Show Output"
+   }
+  },
+  {
+   "id": "denied",
+   "type": "notify",
+   "position": {
+    "x": 1300,
+    "y": 150
+   },
+   "data": {
+    "label": "Denied",
+    "message": "Command not run (denied).",
+    "level": "warning"
+   }
+  },
+  {
+   "id": "output",
+   "type": "output",
+   "position": {
+    "x": 1560,
+    "y": 0
+   },
+   "data": {
+    "label": "Output"
+   }
+  }
+ ],
+ "edges": [
+  {
+   "id": "e-start-content-exec_out",
+   "source": "start",
+   "target": "content",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-content-approve-exec_out",
+   "source": "content",
+   "target": "approve",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-approve-shell-exec_approved",
+   "source": "approve",
+   "target": "shell",
+   "sourceHandle": "exec_approved",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-approve-denied-exec_denied",
+   "source": "approve",
+   "target": "denied",
+   "sourceHandle": "exec_denied",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-shell-show-exec_out",
+   "source": "shell",
+   "target": "show",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-show-output-exec_out",
+   "source": "show",
+   "target": "output",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-denied-output-exec_out",
+   "source": "denied",
+   "target": "output",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "d-start-data_message-content-data_message",
+   "source": "start",
+   "target": "content",
+   "sourceHandle": "data_message",
+   "targetHandle": "data_message",
+   "type": "data"
+  },
+  {
+   "id": "d-content-data_content-approve-data_details",
+   "source": "content",
+   "target": "approve",
+   "sourceHandle": "data_content",
+   "targetHandle": "data_details",
+   "type": "data"
+  },
+  {
+   "id": "d-content-data_content-shell-data_command",
+   "source": "content",
+   "target": "shell",
+   "sourceHandle": "data_content",
+   "targetHandle": "data_command",
+   "type": "data"
+  },
+  {
+   "id": "d-shell-data_result-show-data_value",
+   "source": "shell",
+   "target": "show",
+   "sourceHandle": "data_result",
+   "targetHandle": "data_value",
+   "type": "data"
+  }
+ ]
+}

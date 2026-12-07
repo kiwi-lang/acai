@@ -1,0 +1,21 @@
+{
+  "id": "freehand000001",
+  "name": "freehand",
+  "description": "Freehand minimal harness agent (arXiv 2612.02442): one bash tool, an editable transcript, no prescribed workflow",
+  "role": "worker",
+  "avatar": "",
+  "provider": "auto",
+  "output_format": "messages",
+  "model_overrides": {},
+  "system_template": "system.j2",
+  "context_sources": [],
+  "tools": ["shell_bash"],
+  "tool_permissions": ["read", "write", "execute"],
+  "resource_permissions": ["shell:execute"],
+  "uses_sandbox": true,
+  "max_iterations": 0,
+  "approval_required": false,
+  "compressor": "compressor",
+  "created_at": "2026-12-07T00:00:00+00:00",
+  "tags": ["freehand", "minimal"]
+}

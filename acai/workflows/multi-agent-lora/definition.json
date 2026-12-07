@@ -1,0 +1,275 @@
+{
+ "id": "multi-agent-lora",
+ "name": "Multi-Agent LoRA",
+ "description": "Several agents on one served base model, each with its own LoRA adapter (weights are shared): a router picks a specialist, which answers with its adapter. The adapters must be listed in the provider's `loras`.",
+ "nodes": [
+  {
+   "id": "start",
+   "type": "start",
+   "position": {
+    "x": 0,
+    "y": 0
+   },
+   "data": {
+    "label": "Start"
+   }
+  },
+  {
+   "id": "router_lora",
+   "type": "lora",
+   "position": {
+    "x": 260,
+    "y": 0
+   },
+   "data": {
+    "label": "Router LoRA",
+    "name": "router",
+    "scale": 1.0
+   }
+  },
+  {
+   "id": "route",
+   "type": "agent_call",
+   "position": {
+    "x": 520,
+    "y": 0
+   },
+   "data": {
+    "label": "Router",
+    "agent": "router",
+    "stream_mode": "silent"
+   }
+  },
+  {
+   "id": "acc",
+   "type": "accumulate",
+   "position": {
+    "x": 780,
+    "y": 0
+   },
+   "data": {
+    "label": "Accumulate",
+    "event_mode": "silent"
+   }
+  },
+  {
+   "id": "is_code",
+   "type": "condition",
+   "position": {
+    "x": 1040,
+    "y": 0
+   },
+   "data": {
+    "label": "Code?",
+    "expression": "'code' in input.lower()"
+   }
+  },
+  {
+   "id": "coder_lora",
+   "type": "lora",
+   "position": {
+    "x": 1300,
+    "y": -150
+   },
+   "data": {
+    "label": "Coder LoRA",
+    "name": "coder",
+    "scale": 1.0
+   }
+  },
+  {
+   "id": "coder",
+   "type": "agent_loop",
+   "position": {
+    "x": 1560,
+    "y": -150
+   },
+   "data": {
+    "label": "Coder",
+    "persist": true
+   }
+  },
+  {
+   "id": "writer_lora",
+   "type": "lora",
+   "position": {
+    "x": 1820,
+    "y": 150
+   },
+   "data": {
+    "label": "Writer LoRA",
+    "name": "writer",
+    "scale": 0.8
+   }
+  },
+  {
+   "id": "writer",
+   "type": "agent_loop",
+   "position": {
+    "x": 2080,
+    "y": 150
+   },
+   "data": {
+    "label": "Writer",
+    "persist": true
+   }
+  },
+  {
+   "id": "output",
+   "type": "output",
+   "position": {
+    "x": 2340,
+    "y": 0
+   },
+   "data": {
+    "label": "Output"
+   }
+  }
+ ],
+ "edges": [
+  {
+   "id": "e-start-router_lora-exec_out",
+   "source": "start",
+   "target": "router_lora",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-router_lora-route-exec_out",
+   "source": "router_lora",
+   "target": "route",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-route-acc-exec_out",
+   "source": "route",
+   "target": "acc",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-acc-is_code-exec_out",
+   "source": "acc",
+   "target": "is_code",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-is_code-coder_lora-exec_true",
+   "source": "is_code",
+   "target": "coder_lora",
+   "sourceHandle": "exec_true",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-is_code-writer_lora-exec_false",
+   "source": "is_code",
+   "target": "writer_lora",
+   "sourceHandle": "exec_false",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-coder_lora-coder-exec_out",
+   "source": "coder_lora",
+   "target": "coder",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-writer_lora-writer-exec_out",
+   "source": "writer_lora",
+   "target": "writer",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-coder-output-exec_out",
+   "source": "coder",
+   "target": "output",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-writer-output-exec_out",
+   "source": "writer",
+   "target": "output",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "d-start-data_conversation-route-data_context",
+   "source": "start",
+   "target": "route",
+   "sourceHandle": "data_conversation",
+   "targetHandle": "data_context",
+   "type": "data"
+  },
+  {
+   "id": "d-router_lora-data_options_out-route-data_options",
+   "source": "router_lora",
+   "target": "route",
+   "sourceHandle": "data_options_out",
+   "targetHandle": "data_options",
+   "type": "data"
+  },
+  {
+   "id": "d-route-data_stream-acc-data_stream",
+   "source": "route",
+   "target": "acc",
+   "sourceHandle": "data_stream",
+   "targetHandle": "data_stream",
+   "type": "data"
+  },
+  {
+   "id": "d-acc-data_text-is_code-data_value",
+   "source": "acc",
+   "target": "is_code",
+   "sourceHandle": "data_text",
+   "targetHandle": "data_value",
+   "type": "data"
+  },
+  {
+   "id": "d-start-data_agent-coder-data_agent",
+   "source": "start",
+   "target": "coder",
+   "sourceHandle": "data_agent",
+   "targetHandle": "data_agent",
+   "type": "data"
+  },
+  {
+   "id": "d-coder_lora-data_options_out-coder-data_options",
+   "source": "coder_lora",
+   "target": "coder",
+   "sourceHandle": "data_options_out",
+   "targetHandle": "data_options",
+   "type": "data"
+  },
+  {
+   "id": "d-start-data_agent-writer-data_agent",
+   "source": "start",
+   "target": "writer",
+   "sourceHandle": "data_agent",
+   "targetHandle": "data_agent",
+   "type": "data"
+  },
+  {
+   "id": "d-writer_lora-data_options_out-writer-data_options",
+   "source": "writer_lora",
+   "target": "writer",
+   "sourceHandle": "data_options_out",
+   "targetHandle": "data_options",
+   "type": "data"
+  }
+ ]
+}

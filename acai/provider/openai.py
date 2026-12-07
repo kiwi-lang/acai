@@ -16,6 +16,8 @@ from acai.provider.base import (
     strip_ui_keys,
 )
 
+from acai.provider.sampling import apply_sampling
+
 if TYPE_CHECKING:
     from acai.provider.config import ProviderConfig
 
@@ -64,6 +66,9 @@ class OpenAIAdapter(LLM):
             payload["tools"] = kwargs["tools"]
         if kwargs.get("enable_thinking") and "tools" not in payload:
             payload["reasoning_effort"] = "medium"
+        sampling = kwargs.get("sampling")
+        if sampling:
+            apply_sampling(payload, sampling, backend="openai")
         return payload
 
     def complete(self, messages, **kwargs):

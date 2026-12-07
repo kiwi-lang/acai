@@ -856,3 +856,49 @@ class TestTypecheckMultipleDiagnostics:
         codes = {d["code"] for d in diags}
         assert "unknown_node_type" in codes
         assert "dangling_edge" in codes
+
+
+class TestGrammarWithTools:
+    def _spec(self, agent, via_sampling=True):
+        nodes = [{"id": "s", "type": "start", "data": {}},
+                 {"id": "g", "type": "grammar", "data": {"grammar": "root ::= \"x\""}},
+                 {"id": "a", "type": "agent_call", "data": {"agent": agent}}]
+        edges = [{"id": "e1", "source": "s", "target": "a", "sourceHandle": "exec_out",
+                  "targetHandle": "exec_in", "type": "exec"}]
+        if via_sampling:
+            nodes.append({"id": "sp", "type": "sampling_options", "data": {}})
+            edges += [{"id": "d1", "source": "g", "target": "sp", "sourceHandle": "data_options_out",
+                       "targetHandle": "data_options", "type": "data"},
+                      {"id": "d2", "source": "sp", "target": "a",
+                       "sourceHandle": "data_options_out", "targetHandle": "data_options",
+                       "type": "data"}]
+        else:
+            edges.append({"id": "d1", "source": "g", "target": "a",
+                          "sourceHandle": "data_options_out", "targetHandle": "data_options",
+                          "type": "data"})
+        return {"nodes": nodes, "edges": edges}
+
+    def _codes(self, spec, **kw):
+        from acai.tasks.typecheck import typecheck
+
+        return [d for d in typecheck(spec, **kw) if d["code"] == "grammar_with_tools"]
+
+    def test_agent_store(self):
+        store = MagicMock()
+        store.get.side_effect = lambda n: MagicMock(tools=["fs"] if n == "tooly" else [])
+        hits = self._codes(self._spec("tooly"), agent_store=store)
+        assert hits and hits[0]["severity"] == "warning" and hits[0]["node_id"] == "a"
+        assert self._codes(self._spec("plain", via_sampling=False), agent_store=store) == []
+        store.get.side_effect = KeyError
+        assert self._codes(self._spec("gone"), agent_store=store) == []
+        assert self._codes(self._spec("tooly")) == []  # no store: nothing to check
+
+    def test_workflow_agent_dir(self, tmp_path):
+        import json
+
+        d = tmp_path / "agents" / "local"
+        d.mkdir(parents=True)
+        (d / "definition.json").write_text(json.dumps({"tools": ["shell_bash"]}))
+        assert self._codes(self._spec("local"), workflow_dir=str(tmp_path))
+        (d / "definition.json").write_text("{broken")
+        assert self._codes(self._spec("local"), workflow_dir=str(tmp_path)) == []

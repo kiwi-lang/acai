@@ -377,7 +377,25 @@ _AGENT_NODE_KEYS = frozenset({
     "label", "agent", "prompt_template", "stream_mode",
     "preview_message", "expression", "tool", "args", "args_json",
     "target_mode", "mode", "conversation_id", "debug",
+    "options", "hooks", "approval",
 })
+
+
+def _options_input(ctx: "NodeContext") -> dict | None:
+    """The ``options`` (sampling / grammar / LoRA) wired into an agent node."""
+    opts = ctx.inputs.get("options")
+    if opts is None:
+        opts = ctx.data.get("options")
+    if isinstance(opts, str) and opts.strip():
+        try:
+            opts = json.loads(opts)
+        except json.JSONDecodeError:
+            return None
+    return opts if isinstance(opts, dict) and opts else None
+
+
+def _options_pin() -> "Pin":
+    return Pin.data("data_options", "options", "#9f7aea", "left", pin_type="options")
 
 
 def _extra_context(ctx: NodeContext) -> dict[str, Any] | None:
@@ -486,6 +504,7 @@ class AgentCallNode(NodeType):
                  pin_type="format"),
         Pin.data("data_force_format", "force_format", "#c06cdb", "left",
                  pin_type="bool"),
+        _options_pin(),
         Pin.data("data_stream", "stream", Colors.green, "right",
                  pin_type="stream"),
         Pin.data("data_payload", "payload", Colors.blue, "right",
@@ -516,7 +535,9 @@ class AgentCallNode(NodeType):
                 ctx.data["prompt_template"], variables,
             )
 
-        extra = _extra_context(ctx) or {}
+        # Template variables set by earlier nodes (e.g. Load Transcript's
+        # transcript_path), then this node's own extras.
+        extra = {**(ctx.work.get("extra_context") or {}), **(_extra_context(ctx) or {})}
         fmt = ctx.inputs.get("format")
         if fmt and isinstance(fmt, dict):
             extra["response_format_schema"] = fmt
@@ -527,6 +548,8 @@ class AgentCallNode(NodeType):
         log.info("AgentCallNode[%s] agent=%s inputs=%s extra=%s",
                  ctx.node_id, agent_name, list(ctx.inputs.keys()),
                  list(extra.keys()) if extra else None)
+        if _options_input(ctx):
+            prepare_kwargs["options"] = _options_input(ctx)
         payload = ctx.graph.prepare(agent_name, agent_work, **prepare_kwargs)
 
         if isinstance(context, list) and context:
@@ -814,6 +837,7 @@ class SimpleAgentNode(NodeType):
                  pin_type="format"),
         Pin.data("data_force_format", "force_format", "#c06cdb", "left",
                  pin_type="bool"),
+        _options_pin(),
         Pin.data("data_response", "response", Colors.amber, "right",
                  pin_type="message"),
         Pin.data("data_text", "text", Colors.green, "right",
@@ -863,6 +887,8 @@ class SimpleAgentNode(NodeType):
         log.info("SimpleAgentNode[%s] agent=%s inputs=%s extra=%s",
                  ctx.node_id, agent_name, list(ctx.inputs.keys()),
                  list(extra.keys()) if extra else None)
+        if _options_input(ctx):
+            prepare_kwargs["options"] = _options_input(ctx)
         payload = ctx.graph.prepare(agent_name, agent_work, **prepare_kwargs)
 
         if isinstance(context, list) and context:
@@ -971,6 +997,37 @@ def _max_iterations(ctx: "NodeContext", agent_name: str = "") -> int:
             return value
     value = getattr(ctx.graph, "_agent_max_iterations", None)
     return value if isinstance(value, int) and value > 0 else _MAX_TOOL_ROUNDS
+
+
+def _loop_hooks(ctx: "NodeContext"):
+    """Hooks for an agent_loop node: the agent's own + the node's ``hooks`` / ``approval``.
+
+    Returns ``None`` when the node adds nothing (the loop then uses the
+    agent's hooks, set by ``prepare``).
+    """
+    from acai.tasks.hooks import HookChain, LoopHooks, build_chain
+
+    specs = ctx.inputs.get("hooks")
+    if specs is None:
+        specs = ctx.data.get("hooks")
+    if isinstance(specs, str):
+        try:
+            specs = json.loads(specs) if specs.strip() else []
+        except json.JSONDecodeError:
+            specs = [s.strip() for s in specs.split(",") if s.strip()]
+    if isinstance(specs, (dict, str)):
+        specs = [specs]
+    specs = list(specs or [])
+    approval = ctx.inputs.get("approval") or ctx.data.get("approval") or ""
+    if approval and approval != "none":
+        specs.append({"name": "approval", "config": {"mode": approval}})
+    if not specs:
+        return None
+    own = getattr(ctx.graph, "_agent_hooks", None)
+    chain = build_chain(specs)
+    if isinstance(own, LoopHooks):
+        return HookChain([own, *chain.hooks])
+    return chain
 
 
 def _truthy(value: Any) -> bool:
@@ -1096,6 +1153,7 @@ class BackgroundAgentNode(NodeType):
                  pin_type="format"),
         Pin.data("data_force_format", "force_format", "#c06cdb", "left",
                  pin_type="bool"),
+        _options_pin(),
         Pin.data("data_response", "response", Colors.amber, "right",
                  pin_type="message"),
         Pin.data("data_text", "text", Colors.green, "right",
@@ -1131,6 +1189,8 @@ class BackgroundAgentNode(NodeType):
         if extra:
             prepare_kwargs["extra_context"] = extra
 
+        if _options_input(ctx):
+            prepare_kwargs["options"] = _options_input(ctx)
         payload = ctx.graph.prepare(agent_name, agent_work, **prepare_kwargs)
 
         if isinstance(context, list) and context:
@@ -1462,6 +1522,10 @@ class AgentLoopNode(NodeType):
                  pin_type="message"),
         Pin.data("data_history", "history", Colors.blue, "left",
                  pin_type="message_list"),
+        _options_pin(),
+        Pin.data("data_approval", "approval", Colors.pink, "left", pin_type="string",
+                 choices=("", "none", "risky", "execute", "write", "all")),
+        Pin.data("data_hooks", "hooks", "#d53f8c", "left", pin_type="json"),
         Pin.data("data_response", "response", Colors.amber, "right",
                  pin_type="message"),
         Pin.data("data_text", "text", Colors.green, "right", pin_type="string"),
@@ -1486,6 +1550,8 @@ class AgentLoopNode(NodeType):
         if not extra.get("knowledge_context"):
             extra.pop("knowledge_context", None)
         prep_kwargs: dict[str, Any] = {"extra_context": extra} if extra else {}
+        if _options_input(ctx):
+            prep_kwargs["options"] = _options_input(ctx)
         history = ctx.inputs.get("history")
         if isinstance(history, list):
             prep_kwargs["messages"] = history
@@ -1521,6 +1587,7 @@ class AgentLoopNode(NodeType):
             payload, result=result,
             max_iterations=_max_iterations(ctx, agent_name),
             persist=persist,
+            hooks=_loop_hooks(ctx),
         ):
             yield {"type": "event", "data": _tag_node(event, ctx.node_id)}
 
@@ -2623,3 +2690,10 @@ class ReadReplyNode(NodeType):
             for key, value in parsed.items():
                 out[key] = value
         yield {"type": "output", "data": out}
+
+
+# ===================================================================
+# More node families (registered on import)
+# ===================================================================
+
+from acai.tasks import nodes_agent, nodes_context, nodes_hitl, nodes_hooks  # noqa: E402,F401

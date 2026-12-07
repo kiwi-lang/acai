@@ -272,6 +272,11 @@ class ProviderConfig:
     gpu_memory: float = 0.0
     # backend-specific settings (ComfyUI: workflow, models, placeholder values, needs)
     extra: dict = field(default_factory=dict)
+    # LoRA adapters loaded at start-up: [{"name": ..., "path": ..., "scale": 1.0}].
+    # Agents pick one per request (model option ``lora``); see acai.provider.sampling.
+    loras: list = field(default_factory=list)
+    # vLLM --max-lora-rank (0: server default)
+    lora_max_rank: int = 0
 
     def __post_init__(self):
         if not self.endpoint and self.server_port:
@@ -330,14 +335,22 @@ class ProviderConfig:
         else:
             d.setdefault("model", "")
             d.setdefault("slug", "")
+        from acai.provider.sampling import lora_launch_args
+
+        d["lora_args"] = lora_launch_args(self.backend, self.loras, max_rank=self.lora_max_rank)
         if self.launch_template:
+            # a custom template places the adapters itself with {lora_args}
             return self.launch_template.format(**d)
+        cmd = ""
         if self.backend == "vllm" and d.get("model"):
-            return _default_vllm_template(d["model"]).format(**d)
-        tpl = _DEFAULT_TEMPLATES.get(self.backend, "")
-        if tpl:
-            return tpl.format(**d)
-        return ""
+            cmd = _default_vllm_template(d["model"]).format(**d)
+        else:
+            tpl = _DEFAULT_TEMPLATES.get(self.backend, "")
+            if tpl:
+                cmd = tpl.format(**d)
+        if cmd and d["lora_args"]:
+            cmd = f"{cmd} {d['lora_args']}"
+        return cmd
 
     @property
     def managed(self) -> bool:
@@ -384,6 +397,8 @@ class ProviderConfig:
             kind=str(d.get("kind") or "chat"),
             gpu_memory=float(d.get("gpu_memory") or 0.0),
             extra=dict(d.get("extra") or {}),
+            loras=[dict(lo) for lo in (d.get("loras") or []) if isinstance(lo, dict)],
+            lora_max_rank=int(d.get("lora_max_rank") or 0),
         )
 
 

@@ -374,4 +374,71 @@ def typecheck(
                     ),
                 })
 
+    # ── 8. a grammar feeding an agent that has tools ─────────────
+    diags.extend(_grammar_with_tools(nodes_by_id, edges_list, agent_store, workflow_dir))
+
     return diags
+
+
+_AGENT_TYPES_WITH_OPTIONS = {"agent_call", "simple_agent", "background_agent", "agent_loop"}
+
+
+def _upstream_options_types(node_id: str, nodes_by_id: dict, edges: list[dict]) -> set[str]:
+    """Node types on the ``options`` chain feeding *node_id*."""
+    seen: set[str] = set()
+    types: set[str] = set()
+    stack = [node_id]
+    while stack:
+        nid = stack.pop()
+        for e in edges:
+            if e.get("target") != nid or e.get("targetHandle") != "data_options":
+                continue
+            src = e.get("source", "")
+            if src in seen or src not in nodes_by_id:
+                continue
+            seen.add(src)
+            types.add(nodes_by_id[src].get("type", ""))
+            stack.append(src)
+    return types
+
+
+def _agent_has_tools(agent_store: Any, agent_name: str, workflow_dir: str) -> bool:
+    import json
+    import os
+
+    if workflow_dir:
+        path = os.path.join(workflow_dir, "agents", agent_name, "definition.json")
+        if os.path.isfile(path):
+            try:
+                with open(path) as f:
+                    return bool(json.load(f).get("tools"))
+            except (OSError, ValueError):
+                return False
+    if agent_store is None:
+        return False
+    try:
+        agent = agent_store.get(agent_name)
+    except Exception:  # noqa: BLE001 — unknown agent: no warning
+        return False
+    return bool(getattr(agent, "tools", None))
+
+
+def _grammar_with_tools(nodes_by_id: dict, edges: list[dict], agent_store: Any,
+                        workflow_dir: str) -> list[dict]:
+    out: list[dict] = []
+    for nid, node in nodes_by_id.items():
+        if node.get("type") not in _AGENT_TYPES_WITH_OPTIONS:
+            continue
+        if "grammar" not in _upstream_options_types(nid, nodes_by_id, edges):
+            continue
+        agent_name = (node.get("data") or {}).get("agent", "")
+        if agent_name and _agent_has_tools(agent_store, agent_name, workflow_dir):
+            out.append({
+                "severity": "warning",
+                "code": "grammar_with_tools",
+                "node_id": nid,
+                "message": (f"{_node_label(node)}: a grammar constrains every reply, tool "
+                            f"calls included; agent '{agent_name}' has tools it may be "
+                            f"unable to call"),
+            })
+    return out

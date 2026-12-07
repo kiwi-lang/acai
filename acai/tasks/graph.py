@@ -35,6 +35,7 @@ import traceback as _tb
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, TYPE_CHECKING
 
+from acai.tasks.hooks import HookContext, LoopHooks, ToolDecision, build_chain, tool_call_parts
 from acai.utils.audit import AuditTrail, NullAuditTrail
 
 if TYPE_CHECKING:
@@ -163,6 +164,50 @@ class CompletedAcc:
     text: str = ""
     tool_calls: list = field(default_factory=list)
     reasoning: str = ""
+
+@dataclass
+class ToolCallOutcome:
+    """Outcome of :meth:`TaskGraph.execute_tool_call` (filled in place)."""
+
+    tool_name: str = ""
+    args: dict = field(default_factory=dict)
+    call_id: str = ""
+    result: str = ""
+    tool_msg: dict = field(default_factory=dict)
+    #: "" (no hook decided), approved, denied, skipped
+    decision: str = ""
+
+    @property
+    def is_error(self) -> bool:
+        return self.result.startswith(("[Tool error]", "[Denied", "[Sub-agent error]"))
+
+
+_AFFIRMATIVE = {"yes", "y", "approve", "approved", "allow", "allowed", "ok", "okay",
+                "confirm", "confirmed", "true", "1", "go", "run"}
+
+
+def is_affirmative(answer: Any) -> bool:
+    """True when a user's answer to a confirm prompt means yes."""
+    return str(answer or "").strip().lower().rstrip(".!") in _AFFIRMATIVE
+
+
+def approval_element(tool_name: str, tool_args: dict, call_id: str = "",
+                     question: str = "") -> dict:
+    """The ``confirm`` widget asking the user to approve one tool call."""
+    if not question:
+        preview = json.dumps(tool_args, ensure_ascii=False)
+        if len(preview) > 600:
+            preview = preview[:600] + "…"
+        question = f"Allow `{tool_name}` to run?\n\n{preview}"
+    return {
+        "type": "confirm",
+        "id": f"approve-{call_id or tool_name}",
+        "message": question,
+        "tool": tool_name,
+        "args": tool_args,
+        "options": [{"id": "yes", "label": "Approve"}, {"id": "no", "label": "Deny"}],
+    }
+
 
 @dataclass
 class ToolLoopResult:
@@ -313,6 +358,10 @@ class TaskGraph:
         self._scope_context: dict = {}
         self._workflow_dir: str | None = None
         self._last_agent_dir: str | None = None
+        #: Hooks of the last prepared agent (``AgentDef.hooks``), used by tool_loop.
+        self._agent_hooks: LoopHooks | None = None
+        #: Token / cost totals of this graph's LLM calls (for status footers, budgets).
+        self.usage: dict = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
 
     @classmethod
     def from_work(
@@ -363,6 +412,17 @@ class TaskGraph:
             allowed_permissions=allowed_perms,
             allowed_resources=allowed_res,
         )
+        # An entry may also name one tool exactly (e.g. "shell_bash").
+        have = {td.get("function", {}).get("name") for td in tool_defs}
+        wanted = set(agent_def.tools) - have
+        if wanted:
+            tool_defs = list(tool_defs) + [
+                td for td in self.tool_registry.mcp_definitions(
+                    namespaces=None, allowed_permissions=allowed_perms,
+                    allowed_resources=allowed_res,
+                )
+                if td.get("function", {}).get("name") in wanted
+            ]
         if not tool_defs:
             self._allowed_tools = set()
             return None, ""
@@ -415,10 +475,24 @@ class TaskGraph:
         router = ModelRouter(self.config.providers)
         return router.select(model_set, complexity=complexity, remaining_budget=remaining_budget)
 
+    def _record_usage(self, payload: dict, done_data: dict, token_count: int) -> None:
+        """Add one finished LLM call to :attr:`usage`."""
+        try:
+            inp = int(done_data.get("input_tokens") or done_data.get("prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            inp = 0
+        try:
+            out = int(done_data.get("output_tokens") or 0) or token_count
+        except (TypeError, ValueError):
+            out = token_count
+        self.usage["calls"] += 1
+        self.usage["input_tokens"] += inp or _estimate_tokens(payload.get("messages", []))
+        self.usage["output_tokens"] += out
+
     def _record_cost(self, payload: dict, done_data: dict) -> None:
         """Record the cost of a completed LLM call against the session budget."""
         entry_info = payload.get("_routed_entry")
-        if not entry_info or not self.conversation:
+        if not entry_info:
             return
 
         output_tokens = done_data.get("output_tokens", 0)
@@ -431,6 +505,8 @@ class TaskGraph:
             + (output_tokens * price_output) / 1_000_000
         )
         if cost > 0:
+            self.usage["cost_usd"] += cost
+        if cost > 0 and self.conversation:
             self.chat.record_spend(self.conversation, cost)
             self.audit.record(
                 "dispatch.cost", phase="dispatch",
@@ -585,6 +661,29 @@ class TaskGraph:
             if task_proxy.enable_thinking is not None:
                 payload["enable_thinking"] = task_proxy.enable_thinking
 
+            # Model options (sampling / grammar / LoRA): agent model_overrides,
+            # then options passed by the caller (workflow option nodes).
+            from acai.provider.sampling import merge_sampling
+
+            sampling = merge_sampling(
+                agent_def.model_overrides if agent_def else None,
+                kwargs.get("options"),
+            )
+            if sampling:
+                payload["sampling"] = sampling
+                if sampling.get("grammar") and tool_defs:
+                    self.audit.record("options.grammar_with_tools", phase="prepare",
+                                      agent=agent_name)
+                    log.warning("agent %s has a grammar and tools: the grammar may "
+                                "block tool calls", agent_name)
+
+            hook_specs = list(getattr(agent_def, "hooks", None) or []) if agent_def else []
+            if agent_def and agent_def.approval_required and not any(
+                    (h == "approval" or (isinstance(h, dict) and h.get("name") == "approval"))
+                    for h in hook_specs):
+                hook_specs.append("approval")
+            self._agent_hooks = build_chain(hook_specs) if hook_specs else None
+
             self._record_run_meta(agent_name, agent_def, messages, provider_info, work)
 
         return payload
@@ -696,6 +795,7 @@ class TaskGraph:
                                 itl_ms=itl,
                                 generation_ms=gen,
                             )
+                        self._record_usage(payload, edata, _token_count)
                         self._record_cost(payload, edata)
                         return
 
@@ -762,7 +862,9 @@ class TaskGraph:
                     return allowed
         return name
 
-    async def dispatch_tool(self, tool_name: str, args: dict) -> str:
+    async def dispatch_tool(self, tool_name: str, args: dict, *,
+                            enforce_agent_tools: bool = True,
+                            sandbox: bool | None = None) -> str:
         """Dispatch a tool call to the worker and return the result text.
 
         The worker handles sandbox proxying internally — the
@@ -772,10 +874,16 @@ class TaskGraph:
 
         The ``project_path`` is included in context so the sandbox
         proxy can scope each sandbox to a single project.
-        """
-        tool_name = self._resolve_tool_name(tool_name)
 
-        if self._allowed_tools is not None and tool_name not in self._allowed_tools:
+        ``enforce_agent_tools=False`` skips the agent's tool allow-list (for
+        tools a workflow author placed explicitly, e.g. the *Shell* node);
+        ``sandbox`` overrides the agent's sandbox flag.
+        """
+        if enforce_agent_tools:
+            tool_name = self._resolve_tool_name(tool_name)
+
+        if (enforce_agent_tools and self._allowed_tools is not None
+                and tool_name not in self._allowed_tools):
             log.warning("blocked disallowed tool call: %s", tool_name)
             return (
                 f"[Tool error] Tool '{tool_name}' is not permitted for this agent. "
@@ -796,7 +904,7 @@ class TaskGraph:
         }
         if self._last_work and self._last_work.get("project"):
             ctx["project"] = self._last_work["project"]
-        if self._agent_uses_sandbox:
+        if self._agent_uses_sandbox if sandbox is None else sandbox:
             ctx["uses_sandbox"] = True
 
         project_path = self._resolve_project_path()
@@ -1038,56 +1146,44 @@ class TaskGraph:
             tool_args = pending["tool_args"]
             call_id = pending.get("call_id", "")
 
-            # Reconstruct the UI element from saved tool_args (no need to re-call the tool)
-            try:
-                options_raw = tool_args.get("options", "[]")
-                parsed_options = json.loads(options_raw) if isinstance(options_raw, str) else options_raw
-            except (json.JSONDecodeError, TypeError):
-                parsed_options = []
+            ui_element = pending.get("ui_element")
+            if not isinstance(ui_element, dict):
+                # Reconstruct the UI element from saved tool_args (no need to re-call the tool)
+                try:
+                    options_raw = tool_args.get("options", "[]")
+                    parsed_options = (json.loads(options_raw) if isinstance(options_raw, str)
+                                      else options_raw)
+                except (json.JSONDecodeError, TypeError):
+                    parsed_options = []
 
-            ui_element = {
-                "type": "ask",
-                "question": tool_args.get("question", ""),
-                "options": parsed_options,
-                "allow_free_text": tool_args.get("allow_free_text", True),
-                "select_mode": tool_args.get("select_mode", "single"),
-                "context": tool_args.get("context", ""),
-            }
-            if tool_args.get("question_id"):
-                ui_element["id"] = tool_args["question_id"]
+                ui_element = {
+                    "type": "ask",
+                    "question": tool_args.get("question", ""),
+                    "options": parsed_options,
+                    "allow_free_text": tool_args.get("allow_free_text", True),
+                    "select_mode": tool_args.get("select_mode", "single"),
+                    "context": tool_args.get("context", ""),
+                }
+                if tool_args.get("question_id"):
+                    ui_element["id"] = tool_args["question_id"]
 
-            # Re-emit the widget so the frontend shows the question
-            interaction_ev = {
-                "event_type": "interaction",
-                "data": {"ui_element": ui_element},
-            }
-            if self.tracker and self.stream_id:
-                self.tracker.push(self.stream_id, interaction_ev)
-            yield interaction_ev
+            # Re-emit the widget and block until the user answers
+            box: dict = {}
+            async for ev in self.ask_user(ui_element, out=box, request_id=tool_name):
+                yield ev
+            result_text = box.get("answer", "")
 
-            wait_ev = {
-                "event_type": "waiting_for_input",
-                "data": {"conversation": self.conversation},
-            }
-            if self.tracker and self.stream_id:
-                self.tracker.push(self.stream_id, wait_ev)
-            yield wait_ev
-
-            # Block until user answers
-            from acai.orchestrator.input_queue import InputRequest
-            request = InputRequest(
-                conversation_id=self.conversation,
-                request_id=ui_element.get("id", tool_name),
-                question=ui_element.get("question", ""),
-                options=ui_element.get("options", []),
-            )
-            try:
-                response = await self.input_queue.wait_for_input(
-                    self.conversation, request,
-                )
-                result_text = response.get("text", "")
-            except TimeoutError:
-                result_text = "[No response — timed out]"
+            if pending.get("kind") == "approval":
+                if is_affirmative(result_text):
+                    try:
+                        result_text = await self.dispatch_tool(tool_name, tool_args)
+                    except Exception as exc:  # noqa: BLE001 — reported to the model
+                        result_text = f"[Tool error] {type(exc).__name__}: {exc}"
+                    if len(result_text) > _MAX_TOOL_RESULT_CHARS:
+                        result_text = (result_text[:_MAX_TOOL_RESULT_CHARS]
+                                       + _TOOL_RESULT_TRUNCATION_MSG)
+                else:
+                    result_text = f"[Denied by user] {result_text}".rstrip()
 
             # Persist the tool_result now that we have the answer
             self.chat.append(self.conversation, {
@@ -1407,7 +1503,7 @@ class TaskGraph:
             yield event
         self._last_acc = result.acc
 
-    async def tool_loop(  # noqa: C901
+    async def tool_loop(
         self,
         payload: dict,
         *,
@@ -1419,13 +1515,16 @@ class TaskGraph:
         event_prefix: str = "",
         token_event_type: str = "",
         silent_followups: bool = False,
+        hooks: LoopHooks | None = None,
     ) -> AsyncIterator[dict]:
         """The tool-call loop: dispatch → run tools → re-dispatch, until done.
 
         Used by the Python graphs (via :meth:`_run_with_tools`) and by the
-        ``tool_followup_loop`` / ``background_agent`` blueprint nodes, so
-        every path gets the same limits, checkpoints, sub-agent and
-        interaction handling, context budgeting and audit spans.
+        ``agent_loop`` / ``tool_followup_loop`` / ``background_agent``
+        blueprint nodes, so every path gets the same limits, checkpoints,
+        sub-agent and interaction handling, context budgeting and audit
+        spans.  Single tool calls run through :meth:`execute_tool_call`,
+        which the hand-built-loop nodes (*Run Tool Calls*) use as well.
 
         Parameters
         ----------
@@ -1451,7 +1550,70 @@ class TaskGraph:
             Rename follow-up ``token`` / ``reasoning`` events.
         silent_followups:
             Drop follow-up stream events (errors are still yielded).
+        hooks:
+            Loop callbacks (:mod:`acai.tasks.hooks`).  Defaults to the hooks
+            of the last prepared agent (``AgentDef.hooks``).
         """
+        if hooks is None:
+            hooks = getattr(self, "_agent_hooks", None)
+        if not isinstance(hooks, LoopHooks):
+            hooks = None
+        hctx = HookContext(graph=self, agent=str(payload.get("agent", "")),
+                           conversation=self.conversation)
+        if hooks:
+            new_payload = await hooks.before_agent_loop(hctx, payload)
+            for ev in self._drain_hook_events(hctx, persist):
+                yield ev
+            if isinstance(new_payload, dict):
+                payload = new_payload
+
+        async for event in self._tool_loop_impl(
+            payload, result=result, max_iterations=max_iterations,
+            initial_acc=initial_acc, persist=persist, follow_up=follow_up,
+            event_prefix=event_prefix, token_event_type=token_event_type,
+            silent_followups=silent_followups, hooks=hooks, hctx=hctx,
+        ):
+            yield event
+
+        if hooks:
+            await hooks.after_agent_loop(hctx, result)
+            for ev in self._drain_hook_events(hctx, persist):
+                yield ev
+
+    def _drain_hook_events(self, hctx: HookContext, persist: bool = True) -> list[dict]:
+        """Take the events hooks queued on *hctx* (pushed to the tracker when persisting)."""
+        events, hctx.events = list(hctx.events), []
+        if persist and self.tracker and self.stream_id:
+            for ev in events:
+                self.tracker.push(self.stream_id, ev)
+        return events
+
+    async def _hooked_llm_call(
+        self, payload: dict, hooks: LoopHooks | None, hctx: HookContext | None, persist: bool,
+        emitted: list[dict],
+    ) -> dict:
+        """Run ``before_llm_call``; return the payload to send (events go to *emitted*)."""
+        if not hooks or hctx is None:
+            return payload
+        new_payload = await hooks.before_llm_call(hctx, payload)
+        emitted.extend(self._drain_hook_events(hctx, persist))
+        return new_payload if isinstance(new_payload, dict) else payload
+
+    async def _tool_loop_impl(  # noqa: C901
+        self,
+        payload: dict,
+        *,
+        result: "ToolLoopResult",
+        max_iterations: int | None,
+        initial_acc: "Acc | None",
+        persist: bool,
+        follow_up: bool,
+        event_prefix: str,
+        token_event_type: str,
+        silent_followups: bool,
+        hooks: LoopHooks | None,
+        hctx: HookContext,
+    ) -> AsyncIterator[dict]:
         if max_iterations is None:
             max_iterations = getattr(self, "_agent_max_iterations", _MAX_TOOL_ROUNDS)
         conversation = self.conversation if persist else ""
@@ -1467,6 +1629,10 @@ class TaskGraph:
         if initial_acc is not None:
             acc = initial_acc
         else:
+            pre: list[dict] = []
+            payload = await self._hooked_llm_call(payload, hooks, hctx, persist, pre)
+            for ev in pre:
+                yield ev
             acc = Acc(self.dispatch(payload))
             async for event in acc:
                 yield event
@@ -1475,6 +1641,10 @@ class TaskGraph:
                     result.messages = list(payload.get("messages", []))
                     result.error = True
                     return
+            if hooks:
+                await hooks.after_llm_call(hctx, acc)
+                for ev in self._drain_hook_events(hctx, persist):
+                    yield ev
         result.acc = acc
         result.messages = list(payload.get("messages", []))
 
@@ -1516,186 +1686,22 @@ class TaskGraph:
                     "payload": {**payload, "messages": followup},
                 })
 
+            hctx.tool_round = _tool_round
             for call in acc.tool_calls:
-                fn = call.get("function", {})
-                tool_name = fn.get("name", "")
-                try:
-                    tool_args = json.loads(fn.get("arguments", "{}"))
-                except (json.JSONDecodeError, TypeError):
-                    tool_args = {}
+                outcome = ToolCallOutcome()
+                round_now, base_payload = _tool_round, payload
 
-                start_ev = {
-                    "event_type": _name("tool_start"),
-                    "data": {
-                        "conversation": self.conversation,
-                        "tool_name": tool_name,
-                        "args": tool_args,
-                    },
-                }
-                _push(start_ev)
-                yield start_ev
+                def _checkpoint(_r=round_now, _p=base_payload, _f=followup) -> dict:
+                    return {"tool_round": _r, "payload": {**_p, "messages": _f}}
 
-                if not tool_name:
-                    result_text = "[Tool error] Tool call has an empty function name"
-                elif self._is_subagent_tool(tool_name):
-                    # Sub-agent tools are handled orchestrator-side
-                    subagent_events: list[dict] = []
-                    async with self.audit.aspan(
-                        "tool", phase="subagent",
-                        tool=tool_name, args=tool_args,
-                        tool_round=_tool_round,
-                    ):
-                        try:
-                            result_text = await self._handle_subagent_tool(
-                                tool_name, tool_args, subagent_events,
-                            )
-                        except Exception as exc:
-                            log.exception("subagent tool error: %s", tool_name)
-                            result_text = f"[Tool error] {type(exc).__name__}: {exc}"
-                    for sev in subagent_events:
-                        yield sev
-                else:
-                    async with self.audit.aspan(
-                        "tool", phase="tool",
-                        tool=tool_name, args=tool_args,
-                        tool_round=_tool_round,
-                    ):
-                        try:
-                            result_text = await self.dispatch_tool(tool_name, tool_args)
-                        except Exception as exc:
-                            log.exception("tool dispatch error: %s", tool_name)
-                            result_text = f"[Tool error] {type(exc).__name__}: {exc}"
-
-                if len(result_text) > _MAX_TOOL_RESULT_CHARS:
-                    result_text = result_text[:_MAX_TOOL_RESULT_CHARS] + _TOOL_RESULT_TRUNCATION_MSG
-
-                is_interaction = self._is_interaction_tool(tool_name)
-
-                # Interaction tools execute on the user's browser — emit
-                # the UI widget, then block until the user answers.
-                if is_interaction and self.input_queue and conversation:
-                    ui_element = None
-                    try:
-                        parsed = json.loads(result_text)
-                        if isinstance(parsed, dict) and "ui_element" in parsed:
-                            ui_element = parsed["ui_element"]
-                    except (json.JSONDecodeError, TypeError):
-                        pass
-
-                    if ui_element:
-                        # Persist tool_call NOW (before blocking) so refresh shows the question
-                        self.chat.append(conversation, {
-                            "role": "tool_call",
-                            "content": json.dumps(
-                                {"tool": tool_name, "args": tool_args},
-                                ensure_ascii=False,
-                            ),
-                            "name": tool_name,
-                        })
-
-                        # Save checkpoint before blocking so a crash can resume
-                        self.chat.save_checkpoint(conversation, {
-                            "tool_round": _tool_round,
-                            "payload": {**payload, "messages": followup},
-                            "pending_interaction": {
-                                "tool_name": tool_name,
-                                "tool_args": tool_args,
-                                "call_id": call.get("id", ""),
-                            },
-                        })
-
-                        # Emit SSE so the frontend renders the widget
-                        interaction_ev = {
-                            "event_type": "interaction",
-                            "data": {"ui_element": ui_element},
-                        }
-                        _push(interaction_ev)
-                        yield interaction_ev
-
-                        # Tell frontend we're waiting on the user, not processing
-                        wait_ev = {
-                            "event_type": "waiting_for_input",
-                            "data": {"conversation": self.conversation},
-                        }
-                        _push(wait_ev)
-                        yield wait_ev
-
-                        # Wait for the user's answer
-                        from acai.orchestrator.input_queue import InputRequest
-                        request = InputRequest(
-                            conversation_id=self.conversation,
-                            request_id=ui_element.get("id", tool_name),
-                            question=ui_element.get("question", ui_element.get("message", "")),
-                            options=ui_element.get("options", []),
-                        )
-                        try:
-                            response = await self.input_queue.wait_for_input(
-                                self.conversation, request,
-                            )
-                            result_text = response.get("text", "")
-                        except TimeoutError:
-                            result_text = "[No response — timed out]"
-
-                        # Now persist the tool_result with the user's answer
-                        self.chat.append(conversation, {
-                            "role": "tool_result",
-                            "content": result_text,
-                            "name": tool_name,
-                        })
-
-                        tool_msg = {
-                            "role": "tool",
-                            "tool_call_id": call.get("id", ""),
-                            "content": result_text,
-                        }
-                        followup.append(tool_msg)
-                        result.added.append(tool_msg)
-
-                        end_ev = {
-                            "event_type": _name("tool_end"),
-                            "data": {
-                                "conversation": self.conversation,
-                                "tool_name": tool_name,
-                                "result_preview": result_text[:2000],
-                            },
-                        }
-                        _push(end_ev)
-                        yield end_ev
-                        continue
-
-                tool_msg = {
-                    "role": "tool",
-                    "tool_call_id": call.get("id", ""),
-                    "content": result_text,
-                }
-                followup.append(tool_msg)
-                result.added.append(tool_msg)
-
-                if conversation:
-                    self.chat.append(conversation, {
-                        "role": "tool_call",
-                        "content": json.dumps(
-                            {"tool": tool_name, "args": tool_args},
-                            ensure_ascii=False,
-                        ),
-                        "name": tool_name,
-                    })
-                    self.chat.append(conversation, {
-                        "role": "tool_result",
-                        "content": result_text,
-                        "name": tool_name,
-                    })
-
-                end_ev = {
-                    "event_type": _name("tool_end"),
-                    "data": {
-                        "conversation": self.conversation,
-                        "tool_name": tool_name,
-                        "result_preview": result_text[:2000],
-                    },
-                }
-                _push(end_ev)
-                yield end_ev
+                async for ev in self.execute_tool_call(
+                    call, out=outcome, tool_round=_tool_round, persist=persist,
+                    event_prefix=event_prefix, hooks=hooks, hook_ctx=hctx,
+                    checkpoint=_checkpoint,
+                ):
+                    yield ev
+                followup.append(outcome.tool_msg)
+                result.added.append(outcome.tool_msg)
 
             if not follow_up:
                 result.messages = followup
@@ -1740,8 +1746,14 @@ class TaskGraph:
                     _tool_round, estimated, _estimate_tokens(followup),
                 )
             followup_payload["messages"] = followup
-            payload = followup_payload
             _tool_round += 1
+            hctx.tool_round = _tool_round
+            pre = []
+            followup_payload = await self._hooked_llm_call(
+                followup_payload, hooks, hctx, persist, pre)
+            for ev in pre:
+                yield ev
+            payload = followup_payload
 
             # Checkpoint: save state so the loop can resume after a crash
             if conversation and self.chat:
@@ -1750,7 +1762,7 @@ class TaskGraph:
                     "payload": followup_payload,
                 })
 
-            result.messages = followup
+            result.messages = list(followup_payload.get("messages", followup))
             result.rounds = _tool_round
             acc = Acc(self.dispatch(followup_payload))
             async for event in acc:
@@ -1767,12 +1779,296 @@ class TaskGraph:
                 if token_event_type and etype in ("token", "reasoning"):
                     event = {**event, "event_type": token_event_type}
                 yield event
+            if hooks:
+                await hooks.after_llm_call(hctx, acc)
+                for ev in self._drain_hook_events(hctx, persist):
+                    yield ev
             result.acc = acc
 
         # Tool loop finished normally — clear checkpoint
         if conversation and self.chat:
             self.chat.clear_checkpoint(conversation)
         result.acc = acc
+
+    # ------------------------------------------------------------------
+    # One tool call (shared by tool_loop and the Run Tool Call(s) nodes)
+    # ------------------------------------------------------------------
+
+    async def execute_tool_call(  # noqa: C901
+        self,
+        call: dict,
+        *,
+        out: ToolCallOutcome,
+        tool_round: int = 0,
+        persist: bool = True,
+        event_prefix: str = "",
+        hooks: LoopHooks | None = None,
+        hook_ctx: HookContext | None = None,
+        checkpoint: Any = None,
+    ) -> AsyncIterator[dict]:
+        """Run one OpenAI-style tool call and yield its events.
+
+        Handles empty names, sub-agent tools (orchestrator side), regular
+        tools (worker / sandbox, scope checks), interaction tools (show the
+        widget and wait for the user), result truncation, audit spans,
+        ``before_tool_execution`` / ``after_tool_execution`` hooks
+        (including approval prompts) and, with *persist*, the
+        ``tool_call`` / ``tool_result`` rows of the conversation.
+
+        *out* is filled in place: ``tool_msg`` is the ``role: tool`` message
+        to append to the model's messages.  *checkpoint* is a callable
+        returning the tool-loop checkpoint to save before blocking on the
+        user (so a disconnect can resume).
+        """
+        conversation = self.conversation if persist else ""
+
+        def _name(base: str) -> str:
+            return f"{event_prefix}_{base}" if event_prefix else base
+
+        def _push(ev: dict) -> None:
+            if persist and self.tracker and self.stream_id:
+                self.tracker.push(self.stream_id, ev)
+
+        tool_name, tool_args = tool_call_parts(call)
+        call_id = call.get("id", "") if isinstance(call, dict) else ""
+        out.tool_name, out.args, out.call_id = tool_name, tool_args, call_id
+
+        start_ev = {
+            "event_type": _name("tool_start"),
+            "data": {
+                "conversation": self.conversation,
+                "tool_name": tool_name,
+                "args": tool_args,
+            },
+        }
+        _push(start_ev)
+        yield start_ev
+
+        result_text: str | None = None
+        call_row_written = False
+        hctx = hook_ctx
+        if hooks and tool_name:
+            if hctx is None:
+                hctx = HookContext(graph=self, conversation=self.conversation)
+            hctx.tool_round = tool_round
+            decision = await hooks.before_tool_execution(hctx, call)
+            for ev in self._drain_hook_events(hctx, persist):
+                yield ev
+            if isinstance(decision, ToolDecision):
+                if decision.action == "allow" and decision.args is not None:
+                    tool_args = out.args = dict(decision.args)
+                elif decision.action in ("skip", "deny"):
+                    result_text = decision.result or f"[Skipped] {tool_name} was not run"
+                    out.decision = "skipped" if decision.action == "skip" else "denied"
+                elif decision.action == "ask":
+                    if not (self.input_queue and self.conversation):
+                        result_text = ("[Denied] This tool needs approval and no user "
+                                       "is connected to approve it.")
+                        out.decision = "denied"
+                    else:
+                        ui_element = approval_element(tool_name, tool_args, call_id,
+                                                      decision.question)
+                        if conversation:
+                            self.chat.append(conversation, {
+                                "role": "tool_call",
+                                "content": json.dumps({"tool": tool_name, "args": tool_args},
+                                                      ensure_ascii=False),
+                                "name": tool_name,
+                            })
+                            call_row_written = True
+                            if checkpoint is not None:
+                                cp = checkpoint()
+                                cp["pending_interaction"] = {
+                                    "kind": "approval",
+                                    "tool_name": tool_name,
+                                    "tool_args": tool_args,
+                                    "call_id": call_id,
+                                    "ui_element": ui_element,
+                                }
+                                self.chat.save_checkpoint(conversation, cp)
+                        box: dict = {}
+                        async for ev in self.ask_user(ui_element, out=box):
+                            yield ev
+                        answer = box.get("answer", "")
+                        if is_affirmative(answer):
+                            out.decision = "approved"
+                            self.audit.record("tool.approved", phase="tool", tool=tool_name)
+                        else:
+                            out.decision = "denied"
+                            result_text = f"[Denied by user] {answer}".rstrip()
+                            self.audit.record("tool.denied", phase="tool", tool=tool_name,
+                                              answer=str(answer)[:200])
+
+        is_interaction = False
+        if result_text is None:
+            if not tool_name:
+                result_text = "[Tool error] Tool call has an empty function name"
+            elif self._is_subagent_tool(tool_name):
+                # Sub-agent tools are handled orchestrator-side
+                subagent_events: list[dict] = []
+                async with self.audit.aspan(
+                    "tool", phase="subagent",
+                    tool=tool_name, args=tool_args,
+                    tool_round=tool_round,
+                ):
+                    try:
+                        result_text = await self._handle_subagent_tool(
+                            tool_name, tool_args, subagent_events,
+                        )
+                    except Exception as exc:
+                        log.exception("subagent tool error: %s", tool_name)
+                        result_text = f"[Tool error] {type(exc).__name__}: {exc}"
+                for sev in subagent_events:
+                    yield sev
+            else:
+                async with self.audit.aspan(
+                    "tool", phase="tool",
+                    tool=tool_name, args=tool_args,
+                    tool_round=tool_round,
+                ):
+                    try:
+                        result_text = await self.dispatch_tool(tool_name, tool_args)
+                    except Exception as exc:
+                        log.exception("tool dispatch error: %s", tool_name)
+                        result_text = f"[Tool error] {type(exc).__name__}: {exc}"
+
+            if len(result_text) > _MAX_TOOL_RESULT_CHARS:
+                result_text = result_text[:_MAX_TOOL_RESULT_CHARS] + _TOOL_RESULT_TRUNCATION_MSG
+
+            is_interaction = bool(tool_name) and self._is_interaction_tool(tool_name)
+
+        # Interaction tools execute on the user's browser — emit
+        # the UI widget, then block until the user answers.
+        if is_interaction and self.input_queue and conversation:
+            ui_element = None
+            try:
+                parsed = json.loads(result_text)
+                if isinstance(parsed, dict) and "ui_element" in parsed:
+                    ui_element = parsed["ui_element"]
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+            if ui_element:
+                # Persist tool_call NOW (before blocking) so refresh shows the question
+                if not call_row_written:
+                    self.chat.append(conversation, {
+                        "role": "tool_call",
+                        "content": json.dumps(
+                            {"tool": tool_name, "args": tool_args},
+                            ensure_ascii=False,
+                        ),
+                        "name": tool_name,
+                    })
+                    call_row_written = True
+
+                # Save checkpoint before blocking so a crash can resume
+                if checkpoint is not None:
+                    cp = checkpoint()
+                    cp["pending_interaction"] = {
+                        "tool_name": tool_name,
+                        "tool_args": tool_args,
+                        "call_id": call_id,
+                    }
+                    self.chat.save_checkpoint(conversation, cp)
+
+                box = {}
+                async for ev in self.ask_user(ui_element, out=box, request_id=tool_name):
+                    yield ev
+                result_text = box.get("answer", "")
+
+        if hooks and tool_name and hctx is not None:
+            new_result = await hooks.after_tool_execution(hctx, call, result_text)
+            for ev in self._drain_hook_events(hctx, persist):
+                yield ev
+            if isinstance(new_result, str):
+                result_text = new_result
+
+        out.result = result_text
+        out.tool_msg = {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": result_text,
+        }
+
+        if conversation:
+            if not call_row_written:
+                self.chat.append(conversation, {
+                    "role": "tool_call",
+                    "content": json.dumps(
+                        {"tool": tool_name, "args": tool_args},
+                        ensure_ascii=False,
+                    ),
+                    "name": tool_name,
+                })
+            self.chat.append(conversation, {
+                "role": "tool_result",
+                "content": result_text,
+                "name": tool_name,
+            })
+
+        end_ev = {
+            "event_type": _name("tool_end"),
+            "data": {
+                "conversation": self.conversation,
+                "tool_name": tool_name,
+                "result_preview": result_text[:2000],
+            },
+        }
+        _push(end_ev)
+        yield end_ev
+
+    # ------------------------------------------------------------------
+    # Human in the loop
+    # ------------------------------------------------------------------
+
+    async def ask_user(self, ui_element: dict, *, out: dict,
+                       request_id: str = "") -> AsyncIterator[dict]:
+        """Show *ui_element* to the user and wait for the answer.
+
+        Yields the ``interaction`` (widget) and ``waiting_for_input``
+        events; ``out["answer"]`` holds the answer text afterwards
+        (``"[No response — timed out]"`` on timeout).  Without an input
+        queue (headless run) the answer is ``""`` and nothing is shown.
+        """
+        if not self.input_queue or not self.conversation:
+            out["answer"] = ""
+            out["timed_out"] = False
+            return
+
+        def _push(ev: dict) -> None:
+            if self.tracker and self.stream_id:
+                self.tracker.push(self.stream_id, ev)
+
+        # Emit SSE so the frontend renders the widget
+        interaction_ev = {
+            "event_type": "interaction",
+            "data": {"ui_element": ui_element},
+        }
+        _push(interaction_ev)
+        yield interaction_ev
+
+        # Tell frontend we're waiting on the user, not processing
+        wait_ev = {
+            "event_type": "waiting_for_input",
+            "data": {"conversation": self.conversation},
+        }
+        _push(wait_ev)
+        yield wait_ev
+
+        from acai.orchestrator.input_queue import InputRequest
+        request = InputRequest(
+            conversation_id=self.conversation,
+            request_id=ui_element.get("id", request_id or ui_element.get("type", "ask")),
+            question=ui_element.get("question", ui_element.get("message", "")),
+            options=ui_element.get("options", []),
+        )
+        try:
+            response = await self.input_queue.wait_for_input(self.conversation, request)
+            out["answer"] = response.get("text", "")
+            out["timed_out"] = False
+        except TimeoutError:
+            out["answer"] = "[No response — timed out]"
+            out["timed_out"] = True
 
     # ------------------------------------------------------------------
     # Context compression

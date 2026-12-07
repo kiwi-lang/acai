@@ -928,6 +928,10 @@ def _loop_graph(graph=None):
 
     graph = graph if graph is not None else MagicMock()
     graph.tool_loop = types.MethodType(TaskGraph.tool_loop, graph)
+    for name in ("_tool_loop_impl", "execute_tool_call", "_drain_hook_events",
+                 "_hooked_llm_call", "ask_user"):
+        setattr(graph, name, types.MethodType(getattr(TaskGraph, name), graph))
+    graph._agent_hooks = None
     graph._error_event = types.MethodType(TaskGraph._error_event, graph)
     graph.conversation = ""
     graph.tracker = None

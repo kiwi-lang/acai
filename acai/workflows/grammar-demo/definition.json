@@ -1,0 +1,122 @@
+{
+ "id": "grammar-demo",
+ "name": "Grammar Demo",
+ "description": "Grammar-constrained output: the answer can only be 'yes' or 'no' (GBNF; llama.cpp grammar / vLLM structured outputs). Grammars constrain every reply, so the agent has no tools.",
+ "nodes": [
+  {
+   "id": "start",
+   "type": "start",
+   "position": {
+    "x": 0,
+    "y": 0
+   },
+   "data": {
+    "label": "Start"
+   }
+  },
+  {
+   "id": "grammar",
+   "type": "grammar",
+   "position": {
+    "x": 260,
+    "y": 0
+   },
+   "data": {
+    "label": "Grammar",
+    "file": "yes-no.gbnf"
+   }
+  },
+  {
+   "id": "call",
+   "type": "agent_call",
+   "position": {
+    "x": 520,
+    "y": 0
+   },
+   "data": {
+    "label": "Agent Call",
+    "agent": "yes-no"
+   }
+  },
+  {
+   "id": "acc",
+   "type": "accumulate",
+   "position": {
+    "x": 780,
+    "y": 0
+   },
+   "data": {
+    "label": "Accumulate"
+   }
+  },
+  {
+   "id": "output",
+   "type": "output",
+   "position": {
+    "x": 1040,
+    "y": 0
+   },
+   "data": {
+    "label": "Output"
+   }
+  }
+ ],
+ "edges": [
+  {
+   "id": "e-start-grammar-exec_out",
+   "source": "start",
+   "target": "grammar",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-grammar-call-exec_out",
+   "source": "grammar",
+   "target": "call",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-call-acc-exec_out",
+   "source": "call",
+   "target": "acc",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-acc-output-exec_out",
+   "source": "acc",
+   "target": "output",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "d-start-data_conversation-call-data_context",
+   "source": "start",
+   "target": "call",
+   "sourceHandle": "data_conversation",
+   "targetHandle": "data_context",
+   "type": "data"
+  },
+  {
+   "id": "d-grammar-data_options_out-call-data_options",
+   "source": "grammar",
+   "target": "call",
+   "sourceHandle": "data_options_out",
+   "targetHandle": "data_options",
+   "type": "data"
+  },
+  {
+   "id": "d-call-data_stream-acc-data_stream",
+   "source": "call",
+   "target": "acc",
+   "sourceHandle": "data_stream",
+   "targetHandle": "data_stream",
+   "type": "data"
+  }
+ ]
+}

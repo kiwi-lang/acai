@@ -1,0 +1,94 @@
+{
+ "id": "hook-trim-before-llm",
+ "name": "Hook: Trim Before LLM",
+ "description": "Hook workflow (on_before_llm): keep only the last 30 messages before each model call. Use it from an Agent + Tools node: hooks = [{\"name\": \"workflow\", \"config\": {\"on_before_llm\": \"hook-trim-before-llm\"}}].",
+ "nodes": [
+  {
+   "id": "start",
+   "type": "start",
+   "position": {
+    "x": 0,
+    "y": 0
+   },
+   "data": {
+    "label": "Start"
+   }
+  },
+  {
+   "id": "input",
+   "type": "hook_input",
+   "position": {
+    "x": 260,
+    "y": 0
+   },
+   "data": {
+    "label": "Hook Input"
+   }
+  },
+  {
+   "id": "trim",
+   "type": "trim_context",
+   "position": {
+    "x": 520,
+    "y": 0
+   },
+   "data": {
+    "label": "Trim Context",
+    "keep_last": 30
+   }
+  },
+  {
+   "id": "ret",
+   "type": "hook_return",
+   "position": {
+    "x": 780,
+    "y": 0
+   },
+   "data": {
+    "label": "Hook Return"
+   }
+  }
+ ],
+ "edges": [
+  {
+   "id": "e-start-input-exec_out",
+   "source": "start",
+   "target": "input",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-input-trim-exec_out",
+   "source": "input",
+   "target": "trim",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-trim-ret-exec_out",
+   "source": "trim",
+   "target": "ret",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "d-input-data_messages-trim-data_messages",
+   "source": "input",
+   "target": "trim",
+   "sourceHandle": "data_messages",
+   "targetHandle": "data_messages",
+   "type": "data"
+  },
+  {
+   "id": "d-trim-data_messages_out-ret-data_messages",
+   "source": "trim",
+   "target": "ret",
+   "sourceHandle": "data_messages_out",
+   "targetHandle": "data_messages",
+   "type": "data"
+  }
+ ]
+}

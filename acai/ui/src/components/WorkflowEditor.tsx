@@ -138,6 +138,7 @@ const PIN_TYPE_COLORS: Record<string, string> = {
   int:          '#cc7832',  // orange
   float:        '#cc7832',  // orange (same as int)
   format:       '#c06cdb',  // magenta — reply format type
+  options:      '#9f7aea',  // violet — model options (sampling / grammar / LoRA)
   any:          '#888888',  // grey
 };
 

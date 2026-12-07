@@ -14,6 +14,7 @@ embeddings.
 | Event transport | `orchestrator/transport.py` | Graphs yield transport-free `{"event_type","data"}` dicts. `graph_events()` (meta/error/audit_complete, audit) + `stream_response()` (SSE default, NDJSON via `?transport=ndjson` or `Accept`, sequence `id`s, keepalive every `ACAI_STREAM_KEEPALIVE`=15 s) + `send_ws()`; WebSocket turn endpoint `/agent/converse/ws` (`{"type":"converse",...}` / `{"type":"cancel"}`). Never hand-write SSE in a route |
 | Agent loop | `tasks/graph.py` `TaskGraph` | `prepare()` → `dispatch()` → `_run_with_tools()` (capped by `_MAX_TOOL_ROUNDS=20`), checkpoint/resume, subagent tools, `_try_compress_conversation()` |
 | Graphs | `tasks/{converse,think,converse_scribe,uber}.py`, `tasks/dynamic.py` + `tasks/nodes.py` (JSON workflows) | registry in `tasks/registry.py` |
+| Agent-loop nodes | `tasks/nodes_agent.py` (options, tool steps, shell), `nodes_context.py` (context engineering, Freehand transcript), `nodes_hitl.py` (ask/approve/notify, memory), `nodes_hooks.py` (hook workflows); `tasks/hooks.py` (`LoopHooks`); `provider/sampling.py` | see roadmap item 6 |
 | Agents (data) | `agents/<name>/{definition.json,system.j2}` | `AgentDef` in `orchestrator/agent_store.py`. Copy-on-write overrides go in `workspace/agents/`. Workflow-local agents live in `workflows/<wf>/agents/` |
 | Prompt build | `orchestrator/agent_store.py` `resolve_task()` / `hydrate_task()` / `compress_messages()` | see `docs/agent-resolution.md` |
 | Tools | `tools/*.py`, discovered by `orchestrator/tools.py` | each public function becomes a tool named `<module>_<fn>`, with a schema built from type hints and the docstring. `@tool(permissions, resources, sandbox, scope)` |
@@ -300,3 +301,58 @@ event-sequence parity tests.
      audio/video, the Memory page.
    - Next: first real start once the queue is done (bge-m3 embedding, then the real-embedder memory bench; FLUX
      schnell through vLLM-Omni and ComfyUI); LoRA jobs; a KV budget like milabench's `kv_cache_budget`.
+6. **Build-your-own agent loop** (done 2026-12-07; mock-tested only, live GPU checks pending)
+   - Every agent-loop capability is a node, so a loop can be wired by hand in the editor. The packaged
+     `agent_loop` still works and gets hooks.
+   - Executor (`tasks/dynamic.py`):
+     - Any node can branch by returning `_exec: "<handle>"`.
+     - `max_steps` on the spec or the Start node (default `nodes*4+20`; `0` = unbounded, with a 100k ceiling).
+     - Start `budget_seconds` / `budget_tokens` emit `budget_limit` and stop the run.
+     - A pin fed by several edges takes the **newest** value, so loop back-edges work.
+     - `_final_reset` drops earlier reply text.
+     - Nodes with `pauses = True` (Ask User, Approve) save a `workflow_resume` checkpoint, so a disconnect resumes at
+       that node.
+   - Model options: an `options` pin (dict). Precedence is node options > agent `model_overrides` > provider default.
+     **`model_overrides` now reach the model**: they used to be ignored, so agents that set them (e.g.
+     `temperature 0.7, max_tokens 4096`) now behave differently.
+     - The payload carries `sampling`; `provider/sampling.py::apply_sampling` maps it per backend.
+     - Grammar: llama.cpp `grammar`, vLLM `structured_outputs.grammar`. OpenAI and Anthropic raise `UnsupportedOption`.
+     - LoRA: llama.cpp `lora:[{id,scale}]`, with ids from `GET /lora-adapters` (cached). vLLM uses
+       `model=<adapter>`.
+     - Provider `loras:` / `lora_max_rank` turn into launch flags.
+     - `typecheck` warns `grammar_with_tools`.
+   - Nodes:
+     - Options: Sampling, Grammar, LoRA.
+     - Tool steps: Has Tool Calls, Assistant Message, Run Tool Calls, Split Tool Calls, Run Tool Call, Tool Result,
+       Loop Guard, Shell.
+     - Context: Trim Context, Fold Tool History, Filter Messages, Insert Message, Count Tokens.
+     - Freehand transcript: Load / Save / Sync Transcript, Status Footer.
+     - HITL: Ask User, Approve, Notify.
+     - Memory: Memory Search, Forget Memory, Memory Sync.
+     - Hooks: Hook Input, Hook Return.
+   - `TaskGraph.execute_tool_call` (one tool call, shared by `tool_loop` and the nodes) and `TaskGraph.ask_user`
+     (show a widget and wait).
+   - Hooks (`tasks/hooks.py`):
+     - Callbacks: `before/after_agent_loop`, `before/after_llm_call`, `before/after_tool_execution`.
+     - `before_tool_execution` returns allow, skip, deny or ask.
+     - Built-ins: `approval`, `context_window`, `workflow`. `workflow` runs a hook blueprint ending in Hook Return,
+       e.g. `hook-approve-risky-tools` or `hook-trim-before-llm`.
+     - Set on `AgentDef.hooks` or on the `agent_loop` node's `hooks` / `approval` config. `approval_required`
+       adds the approval hook.
+   - Blueprints: `freehand`, `custom-agent-loop`, `grammar-demo`, `multi-agent-lora`, `shell-hitl`.
+   - **Freehand** (arXiv 2612.02442, prompt verbatim from microsoft/FreeHand, MIT):
+     - One tool, `shell_bash` (`tools/shell.py::bash`, timeout 1–86400 s).
+     - The agent can edit `transcript.json`, at `<project|workspace>/.freehand/<conversation>/`.
+     - After each tool round: if the file's hash changed, the edit is validated. Valid → adopted. Malformed →
+       reverted, and the reason is appended to the last tool result.
+     - The footer is `[harness] turn N | context T tokens | total in I out O | $C | M min elapsed`.
+     - `reasoning_effort=high`. No step cap; the budget is 1 h.
+     - Differences from upstream: the tool is named `shell_bash`, edits are checked before the next call (no API
+       rejection round-trip), and there is no `description` argument.
+   - Tests: `tests/tasks/test_{hooks,nodes_agent,nodes_context,nodes_hitl,dynamic_loops,freehand,graph_tools}.py`,
+     `tests/provider/test_sampling.py`. Coverage of the new modules is 95–100%.
+   - To do (needs the GPU, after the queue):
+     - llama-server + 2 LoRAs on `multi-agent-lora`.
+     - `grammar-demo` on vLLM and on llama.cpp.
+     - `shell-hitl` from the UI.
+     - Freehand vs `converse` on Terminal-Bench, with local models.

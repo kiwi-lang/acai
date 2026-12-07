@@ -119,6 +119,7 @@ def create_worker_router(
         provider_override = body.get("provider")
         enable_thinking = body.get("enable_thinking")
         response_format = body.get("response_format")
+        sampling = body.get("sampling") if isinstance(body.get("sampling"), dict) else None
 
         log.info(
             "[%s] llm/complete  messages=%d  tools=%s  provider=%s",
@@ -205,6 +206,8 @@ def create_worker_router(
             stream_kwargs["enable_thinking"] = enable_thinking
         if response_format:
             stream_kwargs["response_format"] = response_format
+        if sampling:
+            stream_kwargs["sampling"] = sampling
 
         def generate():
             idx = 0

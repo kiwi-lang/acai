@@ -1379,3 +1379,35 @@ def _parse_sse(text: str) -> list[dict]:
             events.append({"event": current_event, "data": current_data})
 
     return events
+
+
+class TestSamplingForwarded:
+    def test_sampling_passed_to_llm(self, streaming_client, llm_mock):
+        llm_mock.stream.return_value = [StreamDone()]
+        resp = streaming_client.post("/worker/llm/complete", json={
+            "messages": [{"role": "user", "content": "Hi"}],
+            "task_id": "t11",
+            "sampling": {"temperature": 0.2, "grammar": 'root ::= "y"'},
+        })
+        assert resp.status_code == 200
+        assert llm_mock.stream.call_args[1]["sampling"] == {"temperature": 0.2,
+                                                            "grammar": 'root ::= "y"'}
+
+    def test_non_dict_sampling_ignored(self, streaming_client, llm_mock):
+        llm_mock.stream.return_value = [StreamDone()]
+        streaming_client.post("/worker/llm/complete", json={
+            "messages": [{"role": "user", "content": "Hi"}], "task_id": "t12", "sampling": "x"})
+        assert "sampling" not in llm_mock.stream.call_args[1]
+
+    def test_unsupported_option_becomes_error_event(self, streaming_client, llm_mock):
+        from acai.provider.sampling import UnsupportedOption
+
+        def boom(*a, **kw):
+            raise UnsupportedOption("the OpenAI API does not accept a GBNF grammar")
+            yield  # pragma: no cover
+
+        llm_mock.stream.side_effect = boom
+        resp = streaming_client.post("/worker/llm/complete", json={
+            "messages": [{"role": "user", "content": "Hi"}], "task_id": "t13",
+            "sampling": {"grammar": "root ::= x"}})
+        assert "event: error" in resp.text and "GBNF" in resp.text

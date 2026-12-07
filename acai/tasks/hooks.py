@@ -1,0 +1,394 @@
+"""Agent-loop callbacks (hooks) for :meth:`TaskGraph.tool_loop`.
+
+A hook sees the agent loop at fixed points and may change what happens:
+
+* ``before_agent_loop(ctx, payload)`` / ``after_agent_loop(ctx, result)``
+* ``before_llm_call(ctx, payload)`` — return a new payload to change the
+  messages, tools or options sent to the model (context engineering).
+* ``after_llm_call(ctx, acc)`` — inspect or edit the reply (``acc.text``,
+  ``acc.tool_calls``).
+* ``before_tool_execution(ctx, call)`` — return a :class:`ToolDecision`:
+  run the tool (``allow``), skip it with a given result (``skip``), or ask
+  the user first (``ask``; a refusal becomes ``[Denied by user] …``).
+* ``after_tool_execution(ctx, call, result)`` — return a new result text
+  (e.g. to redact or to recover from an error).
+
+Every method is optional (the base class does nothing).  Hooks may append
+client events to ``ctx.events``; the loop yields them right after the call.
+
+In a hand-built workflow loop the same points are simply nodes wired
+between the steps; hooks exist for the packaged ``agent_loop`` /
+``tool_followup_loop`` nodes and the Python graphs, which run the loop
+internally.  Hooks are named in ``AgentDef.hooks`` or in an ``agent_loop``
+node's ``hooks`` config, as a name or ``{"name": ..., "config": {...}}``.
+Plugins add their own with :func:`register_hook`.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+log = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Data types
+# ---------------------------------------------------------------------------
+
+@dataclass
+class HookContext:
+    """What a hook knows about the loop it runs in."""
+
+    graph: Any
+    agent: str = ""
+    conversation: str = ""
+    tool_round: int = 0
+    #: Free-form state shared by all hooks for the duration of one loop.
+    state: dict = field(default_factory=dict)
+    #: Client events a hook wants to emit; drained by the loop.
+    events: list = field(default_factory=list)
+
+    def emit(self, event_type: str, data: dict | None = None) -> None:
+        self.events.append({"event_type": event_type, "data": dict(data or {})})
+
+
+@dataclass
+class ToolDecision:
+    """What to do with one tool call (see :meth:`LoopHooks.before_tool_execution`)."""
+
+    action: str = "allow"          # allow | skip | ask | deny
+    result: str = ""               # tool result to use for skip / deny
+    question: str = ""             # prompt shown to the user for ask
+    args: dict | None = None       # replacement arguments for allow
+
+    @classmethod
+    def allow(cls, args: dict | None = None) -> "ToolDecision":
+        return cls("allow", args=args)
+
+    @classmethod
+    def skip(cls, result: str) -> "ToolDecision":
+        return cls("skip", result=result)
+
+    @classmethod
+    def deny(cls, reason: str = "") -> "ToolDecision":
+        return cls("deny", result=f"[Denied] {reason}".rstrip())
+
+    @classmethod
+    def ask(cls, question: str = "") -> "ToolDecision":
+        return cls("ask", question=question)
+
+
+def tool_call_parts(call: dict) -> tuple[str, dict]:
+    """Return ``(name, args)`` of an OpenAI-style tool call (bad JSON → ``{}``)."""
+    fn = call.get("function", {}) if isinstance(call, dict) else {}
+    name = fn.get("name", "") or ""
+    raw = fn.get("arguments", "{}")
+    if isinstance(raw, dict):
+        return name, raw
+    try:
+        args = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError):
+        args = {}
+    return name, args if isinstance(args, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# Base class + chain
+# ---------------------------------------------------------------------------
+
+class LoopHooks:
+    """Base class: every callback is a no-op."""
+
+    name: str = ""
+
+    def __init__(self, config: dict | None = None):
+        self.config = dict(config or {})
+
+    async def before_agent_loop(self, ctx: HookContext, payload: dict) -> dict | None:
+        return None
+
+    async def after_agent_loop(self, ctx: HookContext, result: Any) -> None:
+        return None
+
+    async def before_llm_call(self, ctx: HookContext, payload: dict) -> dict | None:
+        return None
+
+    async def after_llm_call(self, ctx: HookContext, acc: Any) -> None:
+        return None
+
+    async def before_tool_execution(self, ctx: HookContext, call: dict) -> ToolDecision | None:
+        return None
+
+    async def after_tool_execution(self, ctx: HookContext, call: dict, result: str) -> str | None:
+        return None
+
+
+class HookChain(LoopHooks):
+    """Run several hooks in order.
+
+    Payload / result rewrites are threaded through the chain.  For
+    ``before_tool_execution`` the first decision that is not ``allow``
+    wins; an ``allow`` with new arguments replaces the call's arguments
+    for the hooks after it.
+    """
+
+    name = "chain"
+
+    def __init__(self, hooks: list[LoopHooks] | None = None):
+        super().__init__()
+        self.hooks: list[LoopHooks] = [h for h in (hooks or []) if h is not None]
+
+    def __bool__(self) -> bool:
+        return bool(self.hooks)
+
+    def __len__(self) -> int:
+        return len(self.hooks)
+
+    async def before_agent_loop(self, ctx, payload):
+        changed = None
+        for h in self.hooks:
+            new = await h.before_agent_loop(ctx, changed or payload)
+            if isinstance(new, dict):
+                changed = new
+        return changed
+
+    async def after_agent_loop(self, ctx, result):
+        for h in self.hooks:
+            await h.after_agent_loop(ctx, result)
+
+    async def before_llm_call(self, ctx, payload):
+        changed = None
+        for h in self.hooks:
+            new = await h.before_llm_call(ctx, changed or payload)
+            if isinstance(new, dict):
+                changed = new
+        return changed
+
+    async def after_llm_call(self, ctx, acc):
+        for h in self.hooks:
+            await h.after_llm_call(ctx, acc)
+
+    async def before_tool_execution(self, ctx, call):
+        args_override = None
+        for h in self.hooks:
+            cur = call
+            if args_override is not None:
+                cur = {**call, "function": {**call.get("function", {}),
+                                            "arguments": json.dumps(args_override)}}
+            decision = await h.before_tool_execution(ctx, cur)
+            if decision is None:
+                continue
+            if decision.action == "allow":
+                if decision.args is not None:
+                    args_override = decision.args
+                continue
+            return decision
+        if args_override is not None:
+            return ToolDecision.allow(args_override)
+        return None
+
+    async def after_tool_execution(self, ctx, call, result):
+        changed = None
+        for h in self.hooks:
+            new = await h.after_tool_execution(ctx, call, changed if changed is not None else result)
+            if isinstance(new, str):
+                changed = new
+        return changed
+
+
+# ---------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------
+
+_HOOKS: dict[str, Callable[[dict], LoopHooks]] = {}
+
+
+def register_hook(name: str, factory: Callable[[dict], LoopHooks]) -> None:
+    """Register a hook factory under *name* (``factory(config) -> LoopHooks``)."""
+    if not name:
+        raise ValueError("hook name must be non-empty")
+    _HOOKS[name] = factory
+
+
+def registered_hooks() -> list[str]:
+    return sorted(_HOOKS)
+
+
+def create_hook(spec: Any) -> LoopHooks | None:
+    """Build a hook from ``"name"`` or ``{"name": ..., "config": {...}}``.
+
+    A :class:`LoopHooks` instance is returned as is.  Unknown names are
+    logged and ignored (``None``), so a stale agent definition never
+    breaks a turn.
+    """
+    if isinstance(spec, LoopHooks):
+        return spec
+    if isinstance(spec, str):
+        name, config = spec, {}
+    elif isinstance(spec, dict):
+        name = str(spec.get("name", ""))
+        config = spec.get("config") or {k: v for k, v in spec.items() if k != "name"}
+    else:
+        return None
+    factory = _HOOKS.get(name)
+    if factory is None:
+        log.warning("unknown loop hook %r ignored (known: %s)", name, ", ".join(registered_hooks()))
+        return None
+    return factory(dict(config))
+
+
+def build_chain(specs: list | None) -> HookChain:
+    return HookChain([create_hook(s) for s in (specs or [])])
+
+
+# ---------------------------------------------------------------------------
+# Built-in hooks
+# ---------------------------------------------------------------------------
+
+_RISKY_PERMISSIONS = {"execute", "write"}
+
+
+class ApprovalHook(LoopHooks):
+    """Ask the user before running risky tools (human in the loop).
+
+    Config:
+
+    * ``mode`` — ``all`` (every tool), ``execute`` / ``write`` (tools with
+      that permission), ``risky`` (execute or write; the default) or
+      ``tools`` (only the patterns in ``tools``).
+    * ``tools`` — tool-name glob patterns that always need approval.
+    * ``allow`` — tool-name glob patterns that never do.
+    """
+
+    name = "approval"
+
+    def _permissions(self, ctx: HookContext, tool: str) -> set[str]:
+        registry = getattr(ctx.graph, "tool_registry", None)
+        if registry is None:
+            return set()
+        td = None
+        try:
+            td = registry.get(tool)
+        except Exception:  # noqa: BLE001 — registries differ; no permissions known
+            td = None
+        return set(getattr(td, "permissions", ()) or ())
+
+    def needs_approval(self, ctx: HookContext, tool: str) -> bool:
+        if any(fnmatch.fnmatch(tool, p) for p in self.config.get("allow", []) or []):
+            return False
+        if any(fnmatch.fnmatch(tool, p) for p in self.config.get("tools", []) or []):
+            return True
+        mode = str(self.config.get("mode", "risky"))
+        if mode == "all":
+            return True
+        if mode == "tools":
+            return False
+        perms = self._permissions(ctx, tool)
+        if not perms:
+            # Unknown permissions: be safe with anything that looks like a shell.
+            perms = {"execute"} if tool.startswith(("shell", "code_run", "python")) else set()
+        wanted = _RISKY_PERMISSIONS if mode == "risky" else {mode}
+        return bool(perms & wanted)
+
+    async def before_tool_execution(self, ctx, call):
+        tool, args = tool_call_parts(call)
+        if not tool or not self.needs_approval(ctx, tool):
+            return None
+        preview = json.dumps(args, ensure_ascii=False)
+        if len(preview) > 600:
+            preview = preview[:600] + "…"
+        return ToolDecision.ask(f"Allow `{tool}` to run?\n\n{preview}")
+
+
+class ContextWindowHook(LoopHooks):
+    """Context engineering example: shorten old tool results before each call.
+
+    Config: ``keep_recent`` (tool messages left untouched, default 4) and
+    ``max_chars`` (older tool results are cut to this, default 400).
+    """
+
+    name = "context_window"
+
+    async def before_llm_call(self, ctx, payload):
+        keep = int(self.config.get("keep_recent", 4))
+        limit = int(self.config.get("max_chars", 400))
+        msgs = list(payload.get("messages", []))
+        tool_idx = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "tool"]
+        old = tool_idx[:-keep] if keep > 0 else tool_idx
+        changed = False
+        for i in old:
+            content = msgs[i].get("content")
+            if isinstance(content, str) and len(content) > limit:
+                msgs[i] = {**msgs[i], "content": content[:limit] + " …[trimmed]"}
+                changed = True
+        if not changed:
+            return None
+        return {**payload, "messages": msgs}
+
+
+class WorkflowHook(LoopHooks):
+    """Run a workflow (blueprint) at hook points.
+
+    Config maps hook points to workflow ids: ``on_before_llm``,
+    ``on_after_llm``, ``on_before_tool``, ``on_after_tool``, ``on_start``,
+    ``on_end``.  The hook workflow's Start node exposes the hook inputs
+    (``payload`` / ``call`` / ``result``) and a *Hook Return* node gives
+    back the new value (see :mod:`acai.tasks.nodes_hooks`).
+    """
+
+    name = "workflow"
+
+    async def _run(self, ctx: HookContext, point: str, inputs: dict) -> dict:
+        wf_id = self.config.get(point)
+        if not wf_id:
+            return {}
+        from acai.tasks.nodes_hooks import run_hook_workflow
+
+        return await run_hook_workflow(ctx, str(wf_id), point, inputs)
+
+    async def before_agent_loop(self, ctx, payload):
+        out = await self._run(ctx, "on_start", {"payload": payload})
+        return out.get("payload") if isinstance(out.get("payload"), dict) else None
+
+    async def after_agent_loop(self, ctx, result):
+        await self._run(ctx, "on_end", {"text": getattr(result, "text", "")})
+
+    async def before_llm_call(self, ctx, payload):
+        out = await self._run(ctx, "on_before_llm", {"payload": payload,
+                                                     "messages": payload.get("messages", [])})
+        if isinstance(out.get("payload"), dict):
+            return out["payload"]
+        if isinstance(out.get("messages"), list):
+            return {**payload, "messages": out["messages"]}
+        return None
+
+    async def after_llm_call(self, ctx, acc):
+        out = await self._run(ctx, "on_after_llm", {"text": acc.text, "tool_calls": acc.tool_calls})
+        if isinstance(out.get("text"), str):
+            acc.text = out["text"]
+        if isinstance(out.get("tool_calls"), list):
+            acc.tool_calls = out["tool_calls"]
+
+    async def before_tool_execution(self, ctx, call):
+        out = await self._run(ctx, "on_before_tool", {"call": call})
+        action = out.get("action")
+        if action in ("skip", "deny"):
+            return ToolDecision(action, result=str(out.get("result", "")))
+        if action == "ask":
+            return ToolDecision.ask(str(out.get("result", "") or ""))
+        if isinstance(out.get("args"), dict):
+            return ToolDecision.allow(out["args"])
+        return None
+
+    async def after_tool_execution(self, ctx, call, result):
+        out = await self._run(ctx, "on_after_tool", {"call": call, "result": result})
+        return out.get("result") if isinstance(out.get("result"), str) else None
+
+
+register_hook("approval", ApprovalHook)
+register_hook("context_window", ContextWindowHook)
+register_hook("workflow", WorkflowHook)

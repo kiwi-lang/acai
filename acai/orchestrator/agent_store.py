@@ -60,6 +60,8 @@ class AgentDef:
     uses_sandbox: bool = True
     max_iterations: int = 20
     approval_required: bool = False
+    #: Agent-loop callbacks (acai.tasks.hooks): names or {"name", "config"}.
+    hooks: list = field(default_factory=list)
     compressor: str = "compressor"
     complexity: str = "medium"
     model_set: str = ""

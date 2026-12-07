@@ -1,0 +1,87 @@
+{
+ "id": "hook-approve-risky-tools",
+ "name": "Hook: Approve Shell Tools",
+ "description": "Hook workflow (on_before_tool): ask the user before any shell tool runs. Use it from an Agent + Tools node: hooks = [{\"name\": \"workflow\", \"config\": {\"on_before_tool\": \"hook-approve-risky-tools\"}}].",
+ "nodes": [
+  {
+   "id": "start",
+   "type": "start",
+   "position": {
+    "x": 0,
+    "y": 0
+   },
+   "data": {
+    "label": "Start"
+   }
+  },
+  {
+   "id": "input",
+   "type": "hook_input",
+   "position": {
+    "x": 260,
+    "y": 0
+   },
+   "data": {
+    "label": "Hook Input"
+   }
+  },
+  {
+   "id": "is_shell",
+   "type": "condition",
+   "position": {
+    "x": 520,
+    "y": 0
+   },
+   "data": {
+    "label": "Shell tool?",
+    "expression": "value.startswith('shell')"
+   }
+  },
+  {
+   "id": "ask",
+   "type": "hook_return",
+   "position": {
+    "x": 780,
+    "y": -150
+   },
+   "data": {
+    "label": "Ask First",
+    "action": "ask"
+   }
+  }
+ ],
+ "edges": [
+  {
+   "id": "e-start-input-exec_out",
+   "source": "start",
+   "target": "input",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-input-is_shell-exec_out",
+   "source": "input",
+   "target": "is_shell",
+   "sourceHandle": "exec_out",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "e-is_shell-ask-exec_true",
+   "source": "is_shell",
+   "target": "ask",
+   "sourceHandle": "exec_true",
+   "targetHandle": "exec_in",
+   "type": "exec"
+  },
+  {
+   "id": "d-input-data_tool-is_shell-data_value",
+   "source": "input",
+   "target": "is_shell",
+   "sourceHandle": "data_tool",
+   "targetHandle": "data_value",
+   "type": "data"
+  }
+ ]
+}

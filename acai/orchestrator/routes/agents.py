@@ -80,7 +80,7 @@ def create_agents_router(deps: RouterDeps) -> APIRouter:
             "description", "role", "avatar", "provider", "output_format",
             "model_overrides", "system_template", "context_sources",
             "tools", "tool_permissions", "resource_permissions", "scope",
-            "uses_sandbox", "max_iterations", "approval_required", "tags",
+            "uses_sandbox", "max_iterations", "approval_required", "hooks", "tags",
             "provider_allow", "provider_forbid",
         )
         for key in updatable:

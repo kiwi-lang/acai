@@ -1,0 +1,22 @@
+{
+  "name": "yes-no",
+  "role": "worker",
+  "provider": "auto",
+  "output_format": "messages",
+  "model_overrides": {},
+  "system_template": "system.j2",
+  "context_sources": [],
+  "tools": [],
+  "tool_permissions": [
+    "read"
+  ],
+  "resource_permissions": [],
+  "uses_sandbox": false,
+  "max_iterations": 1,
+  "approval_required": false,
+  "compressor": "compressor",
+  "created_at": "2026-12-07T00:00:00+00:00",
+  "tags": [],
+  "description": "Answers yes or no",
+  "id": "yesno0000001"
+}

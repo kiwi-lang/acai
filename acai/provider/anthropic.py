@@ -161,7 +161,25 @@ class AnthropicAdapter(LLM):
         tools = kwargs.get("tools")
         if tools:
             payload["tools"] = self._convert_tools(tools)
+        self._apply_sampling(payload, kwargs.get("sampling"))
         return payload
+
+    @staticmethod
+    def _apply_sampling(payload: dict, sampling: dict | None) -> None:
+        """Map model options onto the Messages API (see :mod:`acai.provider.sampling`)."""
+        from acai.provider.sampling import UnsupportedOption, filter_sampling
+
+        opts = filter_sampling(sampling)
+        for key in ("temperature", "top_p", "top_k", "max_tokens"):
+            if key in opts:
+                payload[key] = opts[key]
+        if "stop" in opts:
+            stop = opts["stop"]
+            payload["stop_sequences"] = stop if isinstance(stop, list) else [stop]
+        if opts.get("grammar"):
+            raise UnsupportedOption("the Anthropic API does not accept a GBNF grammar")
+        if opts.get("lora"):
+            raise UnsupportedOption("the Anthropic API does not serve LoRA adapters")
 
     def complete(self, messages, **kwargs):
         payload = self._payload(messages, stream=False, **kwargs)

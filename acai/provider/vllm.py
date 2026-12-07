@@ -17,6 +17,8 @@ from acai.provider.base import (
     strip_ui_keys,
 )
 
+from acai.provider.sampling import apply_sampling
+
 if TYPE_CHECKING:
     from acai.provider.config import ProviderConfig
 
@@ -36,6 +38,7 @@ class VLLMAdapter(LLM):
         self.max_tokens = config.max_tokens
         self.temperature = config.temperature
         self.api_key = config.api_key
+        self.backend = config.backend
         self.timeout = 300
 
     def _url(self) -> str:
@@ -116,6 +119,9 @@ class VLLMAdapter(LLM):
             payload["tools"] = kwargs["tools"]
         if resp_fmt:
             payload["response_format"] = resp_fmt
+        sampling = kwargs.get("sampling")
+        if sampling:
+            apply_sampling(payload, sampling, backend=self.backend, endpoint=self.endpoint)
         return payload
 
     def complete(self, messages, **kwargs):
