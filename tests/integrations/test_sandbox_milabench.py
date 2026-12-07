@@ -5,7 +5,7 @@ into the container image.  The agent installs milabench at runtime
 via ``shell.run`` tool calls, exactly as a real agent would.
 
 Flow:
-    1.  ``create_sandbox(SandboxConfig(type="docker"))`` starts a generic
+    1.  ``create_sandbox(SandboxConfig(type="container"))`` (podman, else docker) starts a generic
         ``acai-sandbox`` container with the project worktree mounted at
         ``/workspace``.
     2.  The container runs ``acai mcp`` (lightweight tool server).
@@ -15,7 +15,7 @@ Flow:
 
 Prerequisites::
 
-    docker build -t acai-sandbox -f Containerfile .
+    podman build -t acai-sandbox -f Containerfile .   # or docker
 
 Run::
 
@@ -46,9 +46,16 @@ IMAGE = os.environ.get("SANDBOX_IMAGE", "acai-sandbox")
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _runtime() -> str:
+    """The container CLI the sandbox itself uses (podman first, then docker)."""
+    from acai.worker.sandbox.container import _detect_runtime
+
+    return _detect_runtime()
+
+
 def _image_exists(image: str) -> bool:
     proc = subprocess.run(
-        ["docker", "inspect", "--type=image", image],
+        [_runtime(), "inspect", "--type=image", image],
         capture_output=True, text=True,
     )
     return proc.returncode == 0
@@ -57,7 +64,7 @@ def _image_exists(image: str) -> bool:
 def _build_image():
     log.info("Building sandbox image from %s …", REPO_ROOT)
     proc = subprocess.run(
-        ["docker", "build", "-t", IMAGE, "-f", "Containerfile", "."],
+        [_runtime(), "build", "-t", IMAGE, "-f", "Containerfile", "."],
         cwd=REPO_ROOT,
         timeout=600,
     )
@@ -100,7 +107,7 @@ def test_sandbox_lifecycle():
     if not _image_exists(IMAGE):
         _build_image()
 
-    sandbox = create_sandbox(SandboxConfig(type="docker", image=IMAGE))
+    sandbox = create_sandbox(SandboxConfig(type="container", image=IMAGE))
     try:
         sandbox.start(REPO_ROOT, session_id="test-lifecycle")
         assert sandbox.running, "sandbox should be running after start()"
@@ -125,7 +132,7 @@ def test_sandbox_tool_list():
     if not _image_exists(IMAGE):
         _build_image()
 
-    sandbox = create_sandbox(SandboxConfig(type="docker", image=IMAGE))
+    sandbox = create_sandbox(SandboxConfig(type="container", image=IMAGE))
     try:
         sandbox.start(REPO_ROOT, session_id="test-tools")
         tools_resp = requests.get(f"{sandbox.endpoint}/tools/list", timeout=10)
@@ -146,7 +153,7 @@ def test_milabench_help_inside_sandbox():
     if not _image_exists(IMAGE):
         _build_image()
 
-    sandbox = create_sandbox(SandboxConfig(type="docker", image=IMAGE))
+    sandbox = create_sandbox(SandboxConfig(type="container", image=IMAGE))
     try:
         sandbox.start(REPO_ROOT, session_id="test-milabench", agent_name="coder")
         ep = sandbox.endpoint
@@ -187,7 +194,7 @@ def test_agent_git_identity():
     if not _image_exists(IMAGE):
         _build_image()
 
-    sandbox = create_sandbox(SandboxConfig(type="docker", image=IMAGE))
+    sandbox = create_sandbox(SandboxConfig(type="container", image=IMAGE))
     try:
         sandbox.start(REPO_ROOT, session_id="test-git-id", agent_name="coder")
         ep = sandbox.endpoint
