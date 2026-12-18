@@ -1666,7 +1666,7 @@ class TestRunWithToolsFailureModes:
 
     @pytest.mark.asyncio
     async def test_invalid_json_args_uses_empty_dict(self):
-        """LLM returns tool_call with unparseable arguments → {} used, tool still called."""
+        """Unparseable arguments → the tool is not run; the model gets an error to retry."""
         g = _make_graph(config=_make_config(), conversation="conv-1")
         g.chat = MagicMock()
 
@@ -1695,7 +1695,8 @@ class TestRunWithToolsFailureModes:
 
         tool_starts = [e for e in events if e["event_type"] == "tool_start"]
         assert tool_starts[0]["data"]["args"] == {}
-        assert tool_called_with[0] == ("read_file", {})
+        assert tool_starts[0]["data"]["args_status"] == "invalid"
+        assert tool_called_with == []
 
     @pytest.mark.asyncio
     async def test_tool_dispatch_exception_format(self):

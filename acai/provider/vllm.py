@@ -149,7 +149,9 @@ class VLLMAdapter(LLM):
                              headers=self._headers(), stream=True,
                              timeout=self.timeout)
         _error_or_raise(resp)
-        split_reasoning = kwargs.get("enable_thinking") is True
+        # True: split; False: thinking off, reasoning fields are the reply; None: the model's default (auto)
+        et = kwargs.get("enable_thinking")
+        split_reasoning = None if et is None else bool(et)
         yield from _parse_openai_sse(resp, split_reasoning=split_reasoning)
 
 

@@ -710,6 +710,97 @@ export interface ValidationResult {
     valid: boolean;
 }
 
+/** Send a message into the conversation's running turn (taken at its next tool round). */
+export async function steerConversation(conversation: string, message: string): Promise<{ delivery: string; pending: number }> {
+    return request(`/conversations/${encodeURIComponent(conversation)}/steer`, {
+        method: 'POST', body: JSON.stringify({ message }),
+    });
+}
+
+/** Stop the conversation's running turn. */
+export async function cancelConversationRun(conversation: string): Promise<{ ok: boolean }> {
+    return request(`/conversations/${encodeURIComponent(conversation)}/cancel`, { method: 'POST' });
+}
+
+// Automation: triggers, permission rules, MCP servers
+export interface Trigger {
+    id: string;
+    name: string;
+    enabled: boolean;
+    schedule: { cron?: string; every?: number; at?: string };
+    target: { graph?: string; agent?: string; project?: string; provider?: string;
+              message: string; conversation?: string };
+    last_run: number;
+    next_run: number;
+    last_status: string;
+    last_conversation: string;
+    last_error: string;
+    runs: number;
+}
+
+export async function listTriggers(): Promise<Trigger[]> {
+    return request<Trigger[]>('/triggers');
+}
+
+export async function saveTrigger(t: Partial<Trigger> & { id: string }): Promise<Trigger> {
+    return request<Trigger>(`/triggers/${encodeURIComponent(t.id)}`, {
+        method: 'PUT', body: JSON.stringify(t),
+    });
+}
+
+export async function deleteTrigger(id: string): Promise<{ deleted: boolean }> {
+    return request(`/triggers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function fireTrigger(id: string): Promise<{ conversation: string }> {
+    return request(`/triggers/${encodeURIComponent(id)}/fire`, { method: 'POST', body: '{}' });
+}
+
+export interface PermissionRule {
+    tool: string; match: string; action: 'allow' | 'ask' | 'deny';
+    project: string; reason: string; source: string; created: number;
+}
+
+export async function listPermissionRules(): Promise<{ rules: PermissionRule[] }> {
+    return request('/permissions');
+}
+
+export async function addPermissionRule(rule: Partial<PermissionRule>): Promise<PermissionRule> {
+    return request('/permissions', { method: 'POST', body: JSON.stringify(rule) });
+}
+
+export async function deletePermissionRule(index: number): Promise<{ deleted: boolean }> {
+    return request(`/permissions/${index}`, { method: 'DELETE' });
+}
+
+export interface McpServerStatus {
+    name: string; connected: boolean; error: string; tools: string[]; transport: string;
+}
+
+export async function listMcpServers(): Promise<{ servers: McpServerStatus[]; config: string }> {
+    return request('/mcp/servers');
+}
+
+// Workflows as Python (acai.tasks.dsl)
+export async function workflowToPython(spec: WorkflowSpec): Promise<{ code: string }> {
+    return request<{ code: string }>('/workflows/dsl/to-python', {
+        method: 'POST', body: JSON.stringify({ spec }),
+    });
+}
+
+export interface PythonParseResult {
+    spec: WorkflowSpec;
+    diagnostics: ValidationResult['diagnostics'];
+    valid: boolean;
+}
+
+/** Parse DSL code into a graph (the server interprets it, never runs it). */
+export async function workflowFromPython(code: string): Promise<PythonParseResult> {
+    return request<PythonParseResult>('/workflows/dsl/to-graph', {
+        method: 'POST', body: JSON.stringify({ code }),
+    });
+}
+
 export async function validateWorkflow(id: string): Promise<ValidationResult> {
     return request<ValidationResult>(`/workflows/${id}/validate`, { method: 'POST' });
 }
@@ -825,6 +916,49 @@ export async function applyProposal(id: string, force = false): Promise<{ propos
 }
 export async function rejectProposal(id: string, note = ''): Promise<Proposal> {
     return request(`/improve/proposals/${encodeURIComponent(id)}/reject`, {
+        method: 'POST', body: JSON.stringify({ note }),
+    });
+}
+
+// Approvals: runs parked on a question nobody could answer
+export type ApprovalStatus = 'pending' | 'answered' | 'resumed' | 'failed' | 'dismissed';
+export interface Approval {
+    id: string;
+    status: ApprovalStatus;
+    created: number;
+    conversation: string;
+    request_id: string;
+    reason: string;
+    kind: 'approval' | 'question';
+    message: string;
+    tool?: string;
+    args?: unknown;
+    options: { id: string; label: string }[];
+    allow_free_text: boolean;
+    context?: string;
+    origin: {
+        route: string; graph: string; workflow?: string; agent?: string;
+        project?: string; provider?: string; task_id?: string;
+    };
+    answer: string | null;
+    answered_at: number | null;
+    resume_audit?: string;
+    history: { ts: number; status: string; note: string }[];
+}
+
+export async function listApprovals(status?: string): Promise<Approval[]> {
+    return request(`/approvals${status ? `?status=${encodeURIComponent(status)}` : ''}`);
+}
+export async function approvalsSummary(): Promise<{ pending: number }> {
+    return request('/approvals/summary');
+}
+export async function answerApproval(id: string, answer: string): Promise<Approval> {
+    return request(`/approvals/${encodeURIComponent(id)}/answer`, {
+        method: 'POST', body: JSON.stringify({ answer }),
+    });
+}
+export async function dismissApproval(id: string, note = ''): Promise<Approval> {
+    return request(`/approvals/${encodeURIComponent(id)}/dismiss`, {
         method: 'POST', body: JSON.stringify({ note }),
     });
 }

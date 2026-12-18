@@ -10,9 +10,11 @@
 
 Ask User and Approve *pause* the workflow: the executor saves the workflow
 state before they run, so after a disconnect the next turn starts again at
-the question (see ``DynamicGraph._save_workflow_resume``).  In a headless
-run (no user connected) they answer with their ``default`` / ``headless``
-setting instead of waiting.
+the question (see ``DynamicGraph._save_workflow_resume``).  With nobody
+connected (or no answer in time) the run *parks*: it ends ``waiting`` and the
+question shows on the Approvals page; answering it resumes the run (see
+:mod:`acai.orchestrator.approvals`).  Ask User with a ``default`` and Approve
+with ``headless: deny|approve`` answer by themselves instead of parking.
 """
 
 from __future__ import annotations
@@ -70,16 +72,21 @@ class AskUserNode(NodeType):
 
     async def execute(self, ctx: NodeContext):
         question = str(value(ctx, "question", "") or "")
-        if _headless(ctx):
-            yield {"type": "output", "data": {"answer": str(value(ctx, "default", "") or ""),
-                                              "timed_out": False}}
+        default = str(value(ctx, "default", "") or "")
+        rid = f"ask-{ctx.node_id}"
+        preset = ctx.graph.take_preset_answer(rid)
+        if preset is not None:
+            yield {"type": "output", "data": {"answer": preset, "timed_out": False}}
+            return
+        if _headless(ctx) and default:
+            yield {"type": "output", "data": {"answer": default, "timed_out": False}}
             return
         context = value(ctx, "context", "")
         if not isinstance(context, str):
             context = json.dumps(context, ensure_ascii=False, default=str)[:2000]
         ui = {
             "type": "ask",
-            "id": f"ask-{ctx.node_id}",
+            "id": rid,
             "question": question,
             "options": _options(value(ctx, "options")),
             "allow_free_text": as_bool(value(ctx, "allow_free_text", True), True),
@@ -87,9 +94,9 @@ class AskUserNode(NodeType):
             "context": context,
         }
         box: dict = {}
-        async for ev in ctx.graph.ask_user(ui, out=box, request_id=ui["id"]):
+        async for ev in ctx.graph.ask_user(ui, out=box, request_id=ui["id"], park=True):
             yield {"type": "event", "data": ev}
-        yield {"type": "output", "data": {"answer": box.get("answer", ""),
+        yield {"type": "output", "data": {"answer": box.get("answer", "") or default,
                                           "timed_out": bool(box.get("timed_out"))}}
 
 
@@ -98,8 +105,8 @@ class ApproveNode(NodeType):
     """Ask for approval and branch: ``approved`` / ``denied``.
 
     ``details`` (e.g. a tool call or a command) is shown under the
-    message.  ``headless`` decides when no user is connected
-    (``deny`` by default).
+    message.  ``headless`` decides when no user is connected: ``park``
+    (default: wait on the Approvals page), ``deny`` or ``approve``.
     """
 
     type = "approve"
@@ -115,7 +122,7 @@ class ApproveNode(NodeType):
         Pin.data("data_message", "message", Colors.green, "left", pin_type="string"),
         Pin.data("data_details", "details", Colors.amber, "left", pin_type="any"),
         Pin.data("data_headless", "headless", Colors.pink, "left", pin_type="string",
-                 choices=("deny", "approve")),
+                 choices=("park", "deny", "approve")),
         Pin.data("data_approved", "approved", Colors.pink, "right", pin_type="bool"),
         Pin.data("data_comment", "comment", Colors.green, "right", pin_type="string"),
     ]
@@ -131,20 +138,26 @@ class ApproveNode(NodeType):
             if len(text) > 1500:
                 text = text[:1500] + "…"
             message = f"{message}\n\n{text}"
-        if _headless(ctx):
-            ok = str(value(ctx, "headless", "deny")) == "approve"
+        rid = f"approve-{ctx.node_id}"
+        mode = str(value(ctx, "headless", "park") or "park")
+        preset = ctx.graph.take_preset_answer(rid)
+        if preset is not None:
+            comment = preset
+            ok = is_affirmative(comment)
+        elif _headless(ctx) and mode in ("deny", "approve"):
+            ok = mode == "approve"
             comment = "approved (headless)" if ok else "denied (no user connected)"
         else:
             ui = {
                 "type": "confirm",
-                "id": f"approve-{ctx.node_id}",
+                "id": rid,
                 "message": message,
                 "options": [{"id": "yes", "label": "Approve"}, {"id": "no", "label": "Deny"}],
             }
             box: dict = {}
-            async for ev in ctx.graph.ask_user(ui, out=box, request_id=ui["id"]):
+            async for ev in ctx.graph.ask_user(ui, out=box, request_id=rid, park=True):
                 yield {"type": "event", "data": ev}
-            comment = str(box.get("answer", ""))
+            comment = str(box.get("answer", "")) or "denied (no user connected)"
             ok = is_affirmative(comment)
         ctx.graph.audit.record("node.approval", phase="node", node_id=ctx.node_id,
                                approved=ok, comment=comment[:200])

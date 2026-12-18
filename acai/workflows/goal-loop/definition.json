@@ -1,0 +1,289 @@
+{
+  "id": "goal-loop",
+  "name": "Goal Loop",
+  "description": "Agent + Tools works on the request; a judge reads the transcript and answers DONE or CONTINUE with what is missing; the loop goes on (at most 3 rounds) until the judge is satisfied.",
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start",
+      "position": {
+        "x": 50,
+        "y": 100
+      },
+      "data": {
+        "label": "Start",
+        "max_steps": 200
+      }
+    },
+    {
+      "id": "turn",
+      "type": "append",
+      "position": {
+        "x": 330,
+        "y": 100
+      },
+      "data": {
+        "label": "Turn"
+      }
+    },
+    {
+      "id": "rounds",
+      "type": "loop_start",
+      "position": {
+        "x": 610,
+        "y": 100
+      },
+      "data": {
+        "vars": [
+          "history"
+        ],
+        "max_iterations": 3,
+        "label": "Rounds (at most 3)"
+      }
+    },
+    {
+      "id": "rounds_end",
+      "type": "loop_end",
+      "position": {
+        "x": 2010,
+        "y": 100
+      },
+      "data": {
+        "loop": "rounds"
+      }
+    },
+    {
+      "id": "work",
+      "type": "agent_loop",
+      "position": {
+        "x": 890,
+        "y": 300
+      },
+      "data": {
+        "persist": true,
+        "label": "Work (Agent + Tools)"
+      }
+    },
+    {
+      "id": "judge",
+      "type": "simple_agent",
+      "position": {
+        "x": 1170,
+        "y": 300
+      },
+      "data": {
+        "agent": "default",
+        "stream_mode": "silent",
+        "prompt_template": "You check whether an assistant finished what the user asked. Conversation:\n\n{{context}}\n\nJudge only the user's request as written: ignore improvements, extra analysis or anything the user did not ask for. If the last assistant reply answers the request, answer DONE. Only if a part of the request is missing or wrong, answer CONTINUE: <that missing part, as one short instruction>. Reply with that one line only.",
+        "label": "Judge"
+      }
+    },
+    {
+      "id": "if_1",
+      "type": "condition",
+      "position": {
+        "x": 1450,
+        "y": 300
+      },
+      "data": {
+        "expression": "value"
+      }
+    },
+    {
+      "id": "if_1_value",
+      "type": "expression",
+      "position": {
+        "x": 1450,
+        "y": 450.0
+      },
+      "data": {
+        "expression": "'DONE' in judge_text[:40]"
+      }
+    },
+    {
+      "id": "feedback",
+      "type": "append",
+      "position": {
+        "x": 1730,
+        "y": 300
+      },
+      "data": {
+        "role": "user",
+        "label": "Judge feedback"
+      }
+    },
+    {
+      "id": "end",
+      "type": "output",
+      "position": {
+        "x": 2290,
+        "y": 100
+      },
+      "data": {
+        "label": "Output"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-start.data_history-turn.data_a",
+      "source": "start",
+      "sourceHandle": "data_history",
+      "target": "turn",
+      "targetHandle": "data_a",
+      "type": "data"
+    },
+    {
+      "id": "e-start.data_message-turn.data_b",
+      "source": "start",
+      "sourceHandle": "data_message",
+      "target": "turn",
+      "targetHandle": "data_b",
+      "type": "data"
+    },
+    {
+      "id": "e-start.exec_out-turn.exec_in",
+      "source": "start",
+      "sourceHandle": "exec_out",
+      "target": "turn",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-turn.data_result-rounds.data_init_history",
+      "source": "turn",
+      "sourceHandle": "data_result",
+      "target": "rounds",
+      "targetHandle": "data_init_history",
+      "type": "data"
+    },
+    {
+      "id": "e-turn.exec_out-rounds.exec_in",
+      "source": "turn",
+      "sourceHandle": "exec_out",
+      "target": "rounds",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-rounds.data_history-work.data_history",
+      "source": "rounds",
+      "sourceHandle": "data_history",
+      "target": "work",
+      "targetHandle": "data_history",
+      "type": "data"
+    },
+    {
+      "id": "e-start.data_agent-work.data_agent",
+      "source": "start",
+      "sourceHandle": "data_agent",
+      "target": "work",
+      "targetHandle": "data_agent",
+      "type": "data"
+    },
+    {
+      "id": "e-rounds.exec_body-work.exec_in",
+      "source": "rounds",
+      "sourceHandle": "exec_body",
+      "target": "work",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-work.data_messages-judge.data_context",
+      "source": "work",
+      "sourceHandle": "data_messages",
+      "target": "judge",
+      "targetHandle": "data_context",
+      "type": "data"
+    },
+    {
+      "id": "e-work.exec_out-judge.exec_in",
+      "source": "work",
+      "sourceHandle": "exec_out",
+      "target": "judge",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-judge.data_text-if_1_value.data_judge_text",
+      "source": "judge",
+      "sourceHandle": "data_text",
+      "target": "if_1_value",
+      "targetHandle": "data_judge_text",
+      "type": "data"
+    },
+    {
+      "id": "e-if_1_value.data_value-if_1.data_value",
+      "source": "if_1_value",
+      "sourceHandle": "data_value",
+      "target": "if_1",
+      "targetHandle": "data_value",
+      "type": "data"
+    },
+    {
+      "id": "e-judge.exec_out-if_1.exec_in",
+      "source": "judge",
+      "sourceHandle": "exec_out",
+      "target": "if_1",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-if_1.exec_true-rounds_end.exec_break",
+      "source": "if_1",
+      "sourceHandle": "exec_true",
+      "target": "rounds_end",
+      "targetHandle": "exec_break",
+      "type": "exec"
+    },
+    {
+      "id": "e-work.data_messages-feedback.data_a",
+      "source": "work",
+      "sourceHandle": "data_messages",
+      "target": "feedback",
+      "targetHandle": "data_a",
+      "type": "data"
+    },
+    {
+      "id": "e-judge.data_text-feedback.data_b",
+      "source": "judge",
+      "sourceHandle": "data_text",
+      "target": "feedback",
+      "targetHandle": "data_b",
+      "type": "data"
+    },
+    {
+      "id": "e-if_1.exec_false-feedback.exec_in",
+      "source": "if_1",
+      "sourceHandle": "exec_false",
+      "target": "feedback",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-feedback.data_result-rounds_end.data_next_history",
+      "source": "feedback",
+      "sourceHandle": "data_result",
+      "target": "rounds_end",
+      "targetHandle": "data_next_history",
+      "type": "data"
+    },
+    {
+      "id": "e-feedback.exec_out-rounds_end.exec_in",
+      "source": "feedback",
+      "sourceHandle": "exec_out",
+      "target": "rounds_end",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-rounds_end.exec_out-end.exec_in",
+      "source": "rounds_end",
+      "sourceHandle": "exec_out",
+      "target": "end",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    }
+  ]
+}

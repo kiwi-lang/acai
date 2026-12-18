@@ -65,9 +65,10 @@ def stop_container(name: str, runtime: str = "podman", *, kill: bool = False, ti
 
 
 def memory_scope_argv(gib) -> list[str]:
-    """``systemd-run --user --scope`` with ``MemoryMax`` = *gib* (no swap): a hard cap on a server
-    that runs without a container, as ``podman run --memory`` for one that does. On the GB10 the
-    cgroup is charged for the GPU allocations too. ``[]`` when *gib* is 0 or there is no systemd-run."""
+    """``systemd-run --user --scope`` with ``MemoryMax`` = *gib* (no swap): a hard cap on a server's
+    host memory when it runs without a container, as ``podman run --memory`` for one that does. CUDA
+    allocations are not charged to the cgroup (see ``container_memory_gib``): this does not cap GPU
+    memory. ``[]`` when *gib* is 0 or there is no systemd-run."""
     import shutil
 
     try:

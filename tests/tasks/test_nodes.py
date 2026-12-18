@@ -929,9 +929,11 @@ def _loop_graph(graph=None):
     graph = graph if graph is not None else MagicMock()
     graph.tool_loop = types.MethodType(TaskGraph.tool_loop, graph)
     for name in ("_tool_loop_impl", "execute_tool_call", "_drain_hook_events",
-                 "_hooked_llm_call", "ask_user"):
+                 "_hooked_llm_call", "ask_user", "run_tool_round",
+                 "_parallel_calls", "parallel_safe", "take_steering"):
         setattr(graph, name, types.MethodType(getattr(TaskGraph, name), graph))
     graph._agent_hooks = None
+    graph.tool_registry = None
     graph._error_event = types.MethodType(TaskGraph._error_event, graph)
     graph.conversation = ""
     graph.tracker = None
@@ -1621,7 +1623,7 @@ class TestToolFollowUpLoopNode:
         assert "[Tool error] RuntimeError: connection refused" in tool_end[0]["data"]["result_preview"]
 
     @pytest.mark.asyncio
-    async def test_invalid_json_arguments_default_to_empty_dict(self):
+    async def test_invalid_json_arguments_are_not_run(self):
         node = ToolFollowUpLoopNode()
         graph = _loop_graph()
         graph.dispatch_tool = AsyncMock(return_value="ok")
@@ -1643,7 +1645,7 @@ class TestToolFollowUpLoopNode:
                 work={},
             )
             await _collect(node, ctx)
-        graph.dispatch_tool.assert_awaited_once_with("my_tool", {})
+        graph.dispatch_tool.assert_not_awaited()  # invalid JSON: not run, the model is told
 
     @pytest.mark.asyncio
     async def test_follow_up_false_stops_after_tool_dispatch(self):
@@ -1880,7 +1882,7 @@ class TestBackgroundAgentNode:
         assert outputs["text"] == "final"
 
     @pytest.mark.asyncio
-    async def test_invalid_json_tool_arguments_default_to_empty(self):
+    async def test_invalid_json_tool_arguments_are_not_run(self):
         node = BackgroundAgentNode()
         graph = _loop_graph()
         graph.prepare.return_value = {"messages": []}
@@ -1899,7 +1901,7 @@ class TestBackgroundAgentNode:
                 inputs={}, work={"message": "go"},
             )
             await _collect(node, ctx)
-        graph.dispatch_tool.assert_awaited_with("my_tool", {})
+        graph.dispatch_tool.assert_not_awaited()  # invalid JSON: not run, the model is told
 
     @pytest.mark.asyncio
     async def test_context_string_conversion(self):

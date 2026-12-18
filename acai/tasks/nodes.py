@@ -262,6 +262,34 @@ class NodeType:
         }
 
 
+#: Settings any node accepts, applied by the executor (``tasks/dynamic.py``):
+#: ``on_error`` stop | continue | branch (``branch`` adds an ``error`` exec
+#: output and ``error`` data output), ``retries`` and ``retry_delay``
+#: (seconds, doubled each retry), ``fallback_providers`` (tried in order
+#: after the retries), ``provider`` / ``provider_model`` (run this node on
+#: another provider, e.g. a small model for a side task).
+RUN_SETTINGS = ("on_error", "retries", "retry_delay", "fallback_providers",
+                "provider", "provider_model")
+
+
+def settings_pins(data: dict | None) -> list[Pin]:
+    """Pins the node settings add (see :data:`RUN_SETTINGS`)."""
+    on_error = str((data or {}).get("on_error") or "")
+    pins: list[Pin] = []
+    if on_error == "branch":
+        pins.append(Pin.exec("exec_error", "error", Colors.red, "right"))
+    if on_error in ("branch", "continue"):
+        pins.append(Pin.data("data_error", "error", Colors.red, "right", pin_type="string"))
+    return pins
+
+
+def node_pins(nt: "NodeType", data: dict | None, spec: dict | None = None,
+              **ctx: Any) -> list[Pin]:
+    """Static, dynamic and settings pins of a node."""
+    data = dict(data or {})
+    return list(nt.pins) + list(nt.dynamic_pins(data, spec, **ctx)) + settings_pins(data)
+
+
 # ===================================================================
 # Registry
 # ===================================================================
@@ -422,6 +450,24 @@ def _extra_context(ctx: NodeContext) -> dict[str, Any] | None:
 # Built-in node types
 # ===================================================================
 
+def _templated_turn(ctx: NodeContext, context: list, agent_work: dict) -> list[dict]:
+    """The messages an agent node sends for a *context* message list.
+
+    Without a ``prompt_template`` the context is sent as is.  A template that
+    holds ``{{context}}`` already carries the transcript: it is sent as one
+    user turn.  Any other template is an instruction about the conversation:
+    it is asked after it.  (Before 2026-12-18 a template was dropped
+    whenever a context list was wired.)
+    """
+    template = str(ctx.data.get("prompt_template") or "")
+    if not template:
+        return list(context)
+    turn = {"role": "user", "content": agent_work.get("message", "")}
+    if "{{context}}" in template.replace(" ", ""):
+        return [turn]
+    return list(context) + [turn]
+
+
 @register
 class StartNode(NodeType):
     type = "start"
@@ -453,6 +499,10 @@ class StartNode(NodeType):
         conv_id = getattr(ctx.graph, "conversation", "")
         if conv_id and hasattr(ctx.graph, "chat"):
             conversation = list(ctx.graph.chat.read(conv_id))
+        elif isinstance(ctx.work.get("history_override"), list):
+            # A workflow run by Call Workflow with a history wired in.
+            conversation = list(ctx.work["history_override"]) + (
+                [message] if msg_text else [])
 
         # The route stores the user's message before the graph runs.
         history = conversation
@@ -555,7 +605,7 @@ class AgentCallNode(NodeType):
         if isinstance(context, list) and context:
             prepared = payload.get("messages", [])
             system_msgs = [m for m in prepared if m.get("role") == "system"]
-            payload["messages"] = system_msgs + list(context)
+            payload["messages"] = system_msgs + _templated_turn(ctx, context, agent_work)
 
         force_format = ctx.inputs.get("force_format", ctx.data.get("force_format", False))
         if fmt and isinstance(fmt, dict) and force_format:
@@ -894,7 +944,7 @@ class SimpleAgentNode(NodeType):
         if isinstance(context, list) and context:
             prepared = payload.get("messages", [])
             system_msgs = [m for m in prepared if m.get("role") == "system"]
-            payload["messages"] = system_msgs + list(context)
+            payload["messages"] = system_msgs + _templated_turn(ctx, context, agent_work)
 
         force_format = ctx.inputs.get("force_format", ctx.data.get("force_format", False))
         if fmt and isinstance(fmt, dict) and force_format:
@@ -1196,7 +1246,7 @@ class BackgroundAgentNode(NodeType):
         if isinstance(context, list) and context:
             prepared = payload.get("messages", [])
             system_msgs = [m for m in prepared if m.get("role") == "system"]
-            payload["messages"] = system_msgs + list(context)
+            payload["messages"] = system_msgs + _templated_turn(ctx, context, agent_work)
 
         force_format = ctx.inputs.get("force_format", ctx.data.get("force_format", False))
         if fmt and isinstance(fmt, dict) and force_format:
@@ -1259,6 +1309,8 @@ class AppendNode(NodeType):
         Pin.data("data_a", "array", Colors.blue, "left",
                  pin_type="message_list"),
         Pin.data("data_b", "item", Colors.amber, "left", pin_type="any"),
+        Pin.data("data_role", "role", Colors.amber, "left", pin_type="string",
+                 choices=("assistant", "user", "system")),
         Pin.data("data_result", "result", Colors.blue, "right",
                  pin_type="message_list"),
     ]
@@ -1274,7 +1326,9 @@ class AppendNode(NodeType):
         elif isinstance(b, list):
             result.extend(b)
         elif b:
-            result.append({"role": "assistant", "content": str(b)})
+            role = str(ctx.inputs.get("role") or "assistant")
+            result.append({"role": role if role in ("assistant", "user", "system") else "assistant",
+                           "content": str(b)})
         yield {"type": "output", "data": {"result": result}}
 
 
@@ -2697,3 +2751,4 @@ class ReadReplyNode(NodeType):
 # ===================================================================
 
 from acai.tasks import nodes_agent, nodes_context, nodes_hitl, nodes_hooks  # noqa: E402,F401
+from acai.tasks import nodes_flow  # noqa: E402,F401

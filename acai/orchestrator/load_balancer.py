@@ -2,7 +2,13 @@
 
 Workers register themselves on startup via ``POST /workers/register``.
 The orchestrator acquires a worker for each task using an async context
-manager that waits for a free worker and auto-releases it.
+manager that waits for a free slot and auto-releases it.
+
+Each worker runs up to ``slots`` graph runs at once (its concurrency: the
+``concurrency`` capability it registers with, else the balancer's default,
+``worker.concurrency`` in the config).  A worker is *busy* only when every
+slot is taken.  The model server queues what it can't batch, so the limit
+bounds how much parallel work ACAI starts, not what vLLM can do.
 
 A background reaper thread marks workers *offline* when no heartbeat
 has been received within the configured timeout.
@@ -39,6 +45,13 @@ class WorkerInfo:
     status: WorkerStatus = WorkerStatus.IDLE
     current_task: str = ""
     telemetry: dict = field(default_factory=dict)
+    #: concurrent runs this worker accepts
+    slots: int = 1
+    #: runs holding a slot now
+    active: int = 0
+    #: True when ``slots`` came from the worker's own ``concurrency``
+    #: capability (``set_concurrency`` leaves it alone)
+    own_slots: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -47,6 +60,8 @@ class WorkerInfo:
             "capabilities": self.capabilities,
             "status": self.status.value,
             "current_task": self.current_task,
+            "slots": self.slots,
+            "active": self.active,
             "last_heartbeat": self.last_heartbeat,
             "telemetry": self.telemetry,
         }
@@ -67,8 +82,10 @@ class LoadBalancer:
         self,
         heartbeat_timeout: float = 30.0,
         reaper_interval: float = 10.0,
+        concurrency: int = 1,
     ):
         self._lock = threading.Lock()
+        self._concurrency = _slots(concurrency)
         self._workers: dict[str, WorkerInfo] = {}
         self._rr_index = 0
         self._heartbeat_timeout = heartbeat_timeout
@@ -106,10 +123,14 @@ class LoadBalancer:
     def register(self, url: str, capabilities: dict | None = None) -> str:
         """Register a worker and return its id."""
         worker_id = uuid.uuid4().hex[:12]
+        capabilities = capabilities or {}
+        own = capabilities.get("concurrency")
         info = WorkerInfo(
             worker_id=worker_id,
             url=url.rstrip("/"),
-            capabilities=capabilities or {},
+            capabilities=capabilities,
+            slots=_slots(own) if own else self._concurrency,
+            own_slots=bool(own),
         )
         with self._lock:
             self._workers[worker_id] = info
@@ -123,6 +144,27 @@ class LoadBalancer:
         if removed:
             log.info("worker unregistered  id=%s  url=%s", worker_id, removed.url)
         return removed is not None
+
+    @property
+    def concurrency(self) -> int:
+        return self._concurrency
+
+    def set_concurrency(self, n: int) -> int:
+        """Set the default number of concurrent runs per worker.
+
+        Applies at once to every worker that did not register its own
+        ``concurrency``; runs already above a lowered limit finish normally.
+        """
+        n = _slots(n)
+        with self._lock:
+            self._concurrency = n
+            for w in self._workers.values():
+                if not w.own_slots:
+                    w.slots = n
+                    _set_status(w)
+        self._notify_available()
+        log.info("worker concurrency set to %d", n)
+        return n
 
     # ------------------------------------------------------------------
     # Health
@@ -139,6 +181,7 @@ class LoadBalancer:
                 w.telemetry = telemetry
             if w.status == WorkerStatus.OFFLINE:
                 w.status = WorkerStatus.IDLE
+                _set_status(w)
                 log.info("worker back online  id=%s", worker_id)
                 self._notify_available()
             return True
@@ -148,28 +191,34 @@ class LoadBalancer:
     # ------------------------------------------------------------------
 
     def _try_select(self, task_id: str = "") -> WorkerInfo | None:
-        """Pick the next idle worker (round-robin), mark it busy atomically."""
+        """Take a slot on the least loaded worker (round-robin among equals)."""
         with self._lock:
             candidates = [
                 w for w in self._workers.values()
-                if w.status == WorkerStatus.IDLE
+                if w.status != WorkerStatus.OFFLINE and w.active < w.slots
             ]
             if not candidates:
                 return None
+            least = min(w.active / w.slots for w in candidates)
+            candidates = [w for w in candidates if w.active / w.slots == least]
             self._rr_index = self._rr_index % len(candidates)
             chosen = candidates[self._rr_index]
             self._rr_index += 1
-            chosen.status = WorkerStatus.BUSY
+            chosen.active += 1
             chosen.current_task = task_id
+            _set_status(chosen)
             return chosen
 
     def release(self, worker_id: str) -> None:
-        """Mark a worker as idle and notify waiters."""
+        """Give back one slot and notify waiters."""
         with self._lock:
             w = self._workers.get(worker_id)
             if w:
-                w.status = WorkerStatus.IDLE
-                w.current_task = ""
+                w.active = max(0, w.active - 1)
+                if w.active == 0:
+                    w.current_task = ""
+                if w.status != WorkerStatus.OFFLINE:
+                    _set_status(w)
         self._notify_available()
 
     # ------------------------------------------------------------------
@@ -178,7 +227,7 @@ class LoadBalancer:
 
     @asynccontextmanager
     async def acquire(self, task_id: str = "", timeout: float = 300):
-        """Wait for an idle worker and yield it; release on exit.
+        """Wait for a free slot on a worker and yield it; release on exit.
 
         Usage::
 
@@ -221,11 +270,11 @@ class LoadBalancer:
     # ------------------------------------------------------------------
 
     def select(self) -> WorkerInfo | None:
-        """Pick the next idle worker (round-robin). Does NOT mark busy."""
+        """Pick the next worker with a free slot (round-robin). Does NOT take it."""
         with self._lock:
             candidates = [
                 w for w in self._workers.values()
-                if w.status == WorkerStatus.IDLE
+                if w.status != WorkerStatus.OFFLINE and w.active < w.slots
             ]
             if not candidates:
                 return None
@@ -235,11 +284,13 @@ class LoadBalancer:
             return chosen
 
     def mark_busy(self, worker_id: str, task_id: str = "") -> None:
+        """Take one slot on *worker_id*."""
         with self._lock:
             w = self._workers.get(worker_id)
             if w:
-                w.status = WorkerStatus.BUSY
+                w.active += 1
                 w.current_task = task_id
+                _set_status(w)
 
     def mark_idle(self, worker_id: str) -> None:
         self.release(worker_id)
@@ -289,3 +340,17 @@ class LoadBalancer:
                     )
                     w.status = WorkerStatus.OFFLINE
                     w.current_task = ""
+                    # Runs still holding slots release them as they end.
+
+
+def _slots(n) -> int:
+    """A concurrency value as a slot count (at least 1)."""
+    try:
+        return max(1, int(n))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _set_status(w: WorkerInfo) -> None:
+    """Busy when every slot is taken (call with the lock held)."""
+    w.status = WorkerStatus.BUSY if w.active >= w.slots else WorkerStatus.IDLE

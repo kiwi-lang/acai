@@ -1,0 +1,215 @@
+"""The code form of workflows: Python control flow ↔ node graph."""
+
+from __future__ import annotations
+
+import json
+import os
+import textwrap
+
+import pytest
+
+from acai.tasks.dsl import DSLError, normalize_spec, parse_python, to_python
+from acai.tasks.flow_dsl import CodeError, compile_code, decompile, is_code_form
+from acai.tasks.typecheck import typecheck
+
+from .loop_helpers import collect, make_graph, types
+
+HERE = os.path.dirname(__file__)
+
+
+def _code(body: str, head: str = "") -> str:
+    return (f"from acai.tasks.flow import *\n{textwrap.dedent(head)}\n"
+            f"@workflow(\"t\")\ndef t(start):\n{textwrap.indent(textwrap.dedent(body), '    ')}")
+
+
+def _edges(spec):
+    return {(e["source"], e["sourceHandle"], e["target"], e["targetHandle"]) for e in spec["edges"]}
+
+
+def _errors(spec):
+    return [d for d in typecheck(spec) if d.get("severity") == "error" or d.get("level") == "error"]
+
+
+def _round_trip(spec):
+    code = decompile(spec)
+    assert code is not None, "expected a code form"
+    assert normalize_spec(compile_code(code)) == normalize_spec(spec)
+    assert decompile(compile_code(code)) == code
+    return code
+
+
+def test_sequence_and_data():
+    spec = compile_code(_code("""
+        ctx = append(a=start.history, b=start.message)
+        reply = simple_agent(context=ctx.result, agent="default", label="Reply")
+        end = output()
+    """))
+    assert [n["id"] for n in spec["nodes"]] == ["start", "ctx", "reply", "end"]
+    e = _edges(spec)
+    assert ("start", "exec_out", "ctx", "exec_in") in e
+    assert ("ctx", "exec_out", "reply", "exec_in") in e and ("reply", "exec_out", "end", "exec_in") in e
+    assert ("ctx", "data_result", "reply", "data_context") in e
+    assert next(n for n in spec["nodes"] if n["id"] == "reply")["data"] == {"agent": "default",
+                                                                           "label": "Reply"}
+    assert not _errors(spec)
+    _round_trip(spec)
+
+
+def test_if_else_join_and_merged_variable():
+    spec = compile_code(_code("""
+        if len(start.message) > 100:
+            a = simple_agent(context=start.history, agent="big")
+            text = a.text
+        else:
+            b = simple_agent(context=start.history, agent="small")
+            text = b.text
+        say = notify(message=text)
+    """))
+    e = _edges(spec)
+    assert ("if_1", "exec_true", "a", "exec_in") in e and ("if_1", "exec_false", "b", "exec_in") in e
+    assert ("a", "exec_out", "say", "exec_in") in e and ("b", "exec_out", "say", "exec_in") in e
+    # the variable set on both branches: both wired, the newest wins at run time
+    assert ("a", "data_text", "say", "data_message") in e and ("b", "data_text", "say", "data_message") in e
+    expr = next(n for n in spec["nodes"] if n["type"] == "expression")
+    assert expr["data"]["expression"] == "len(start_message) > 100"
+    code = decompile(spec)
+    assert code is None or "if len(start.message) > 100:" in code
+
+
+def test_if_break_and_loop_variables():
+    src = _code("""
+        n = 0
+        trail = ""
+        for rounds in loop(n, trail, max_iterations=10):
+            trail = trail + str(n)
+            n = n + 1
+            if n >= 4:
+                break
+        w = notify(message=trail)
+    """)
+    spec = compile_code(src)
+    start = next(n for n in spec["nodes"] if n["type"] == "loop_start")
+    assert start["data"]["vars"] == ["n", "trail"] and start["data"]["init_n"] == 0
+    assert not _errors(spec)
+    code = _round_trip(spec)
+    assert "for rounds in loop(n, trail, max_iterations=10):" in code
+
+
+@pytest.mark.asyncio
+async def test_compiled_loop_runs(graph_deps):
+    spec = compile_code(_code("""
+        n = 0
+        trail = ""
+        for rounds in loop(n, trail, max_iterations=10):
+            trail = trail + str(n)
+            n = n + 1
+            if n >= 4:
+                break
+        say = notify(message=trail)
+    """))
+    events = await collect(make_graph(graph_deps), {"workflow_spec": spec, "message": "x"})
+    assert "error" not in types(events)
+    say = [e for e in events if e["event_type"] == "node_end" and e["data"]["node_id"] == "say"]
+    assert say, types(events)
+    assert any("0123" in json.dumps(e) for e in events if e["event_type"] == "interaction")
+
+
+def test_each_and_collect():
+    spec = compile_code(_code("""
+        for item in each(start.history):
+            r = simple_agent(context=item, agent="default")
+            collect(r.text)
+        say = notify(message=item.results)
+    """))
+    e = _edges(spec)
+    assert ("item", "exec_body", "r", "exec_in") in e and ("item", "exec_then", "say", "exec_in") in e
+    assert ("item", "data_item", "r", "data_context") in e
+    assert ("r", "data_text", "item", "data_result") in e
+    assert ("item", "data_results", "say", "data_message") in e
+    _round_trip(spec)
+
+
+def test_two_way_node_with_walrus():
+    spec = compile_code(_code("""
+        history = start.history
+        for rounds in loop(history, max_iterations=5):
+            work = agent_loop(history=history, agent="default")
+            if not (guard := loop_guard(max=3)):
+                break
+            history = work.messages
+        end = output()
+    """))
+    e = _edges(spec)
+    assert ("guard", "exec_exhausted", "rounds_end", "exec_break") in e
+    assert ("guard", "exec_continue", "rounds_end", "exec_in") in e
+    assert ("work", "data_messages", "rounds_end", "data_next_history") in e
+    _round_trip(spec)
+
+
+def test_constants_and_multiline_prompt():
+    spec = compile_code(_code("""
+        r = simple_agent(context=start.history, prompt_template=PROMPT)
+    """, head='PROMPT = """Line one\n{{context}}\nline three\nline four"""\n'))
+    r = next(n for n in spec["nodes"] if n["id"] == "r")
+    assert r["data"]["prompt_template"] == "Line one\n{{context}}\nline three\nline four"
+    code = _round_trip(spec)
+    assert 'R_PROMPT_TEMPLATE = """Line one' in code
+
+
+@pytest.mark.parametrize("body,msg", [
+    ("import os\n", "imported"),
+    ("x = os.system('ls')\n", "unknown name"),
+    ("x = start.message.__class__\n", "private"),
+    ("while True:\n    pass\n", "not part of the workflow language"),
+    ("end = output()\nx = notify(message='late')\n", "unreachable"),
+    ("break\n", "outside a loop"),
+    ("x = nosuchnode()\n", "unknown name"),
+    ("g = loop_guard(max=3)\n", "branches"),
+    ("for i in range(3):\n    pass\n", "loop("),
+    ("r = simple_agent(nope=start.message)\n", "no input 'nope'"),
+])
+def test_compile_errors(body, msg):
+    code = _code(body) if not body.startswith("import") else "import os\n" + _code("pass\n")
+    with pytest.raises(CodeError) as exc:
+        compile_code(code)
+    assert msg in str(exc.value)
+    assert exc.value.lineno
+
+
+def test_code_error_is_a_dsl_error_and_never_runs(tmp_path):
+    marker = tmp_path / "ran"
+    src = _code(f"x = notify(message=open({str(marker)!r}, 'w'))\n")
+    with pytest.raises(DSLError):
+        parse_python(src)
+    assert not marker.exists()
+
+
+def test_detection_and_entry_points():
+    src = _code("end = output()\n")
+    assert is_code_form(src) and not is_code_form("wf = Workflow('x')\n")
+    spec = parse_python(src)
+    assert to_python(spec).startswith('"""Workflow in code form')
+
+
+def test_parallel_falls_back_to_builder():
+    path = os.path.join(HERE, "..", "..", "acai", "workflows", "parallel-review", "definition.json")
+    with open(path) as f:
+        spec = json.load(f)
+    assert decompile(spec) is None
+    code = to_python(spec)
+    assert "Workflow(" in code
+    with pytest.raises(DSLError):
+        to_python(spec, style="code")
+
+
+def test_goal_loop_source_matches_definition():
+    base = os.path.join(HERE, "..", "..", "acai", "workflows", "goal-loop")
+    with open(os.path.join(base, "workflow.py")) as f:
+        spec = compile_code(f.read())
+    with open(os.path.join(base, "definition.json")) as f:
+        saved = json.load(f)
+    assert normalize_spec(spec) == normalize_spec(saved)
+    assert not _errors(spec)
+    code = decompile(saved)
+    assert code is not None and "for rounds in loop(history" in code
+    assert "if 'DONE' in judge.text[:40]:\n            break" in code

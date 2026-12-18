@@ -292,6 +292,9 @@ class CuratorConfig:
 @dataclass
 class WorkerConfig:
     max_retries: int = defaultfield("worker.max_retries", int, 3)
+    #: Graph runs (conversation turns, workflow runs, tasks) a worker runs at
+    #: once; more wait for a slot.  The model server batches what it can.
+    concurrency: int = defaultfield("worker.concurrency", int, 8)
     timeout: int = defaultfield("worker.timeout", int, 300)
     tasks_dir: str = defaultfield("worker.tasks_dir", str, "tasks")
     host: str = defaultfield("worker.host", str, "0.0.0.0")

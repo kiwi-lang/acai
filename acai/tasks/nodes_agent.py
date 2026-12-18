@@ -354,6 +354,7 @@ class RunToolCallsNode(NodeType):
         Pin.data("data_messages", "messages", Colors.blue, "left", pin_type="message_list"),
         Pin.data("data_text", "text", Colors.green, "left", pin_type="string"),
         Pin.data("data_persist", "persist", Colors.pink, "left", pin_type="bool"),
+        Pin.data("data_parallel", "parallel", Colors.pink, "left", pin_type="bool"),
         Pin.data("data_approval", "approval", Colors.pink, "left", pin_type="string",
                  choices=("none", "risky", "execute", "write", "all")),
         Pin.data("data_include_assistant", "include_assistant", Colors.pink, "left",
@@ -388,12 +389,13 @@ class RunToolCallsNode(NodeType):
             ctx.graph.chat.append(ctx.graph.conversation, {"role": "assistant", "content": text})
 
         results: list[dict] = []
-        for call in calls:
-            out = ToolCallOutcome()
-            async for ev in ctx.graph.execute_tool_call(
-                call, out=out, tool_round=tool_round, persist=persist, hooks=hooks,
-            ):
-                yield {"type": "event", "data": _tag_node(ev, ctx.node_id)}
+        outcomes: list[ToolCallOutcome] = []
+        async for ev in ctx.graph.run_tool_round(
+            calls, outcomes, tool_round=tool_round, persist=persist, hooks=hooks,
+            parallel=as_bool(value(ctx, "parallel", True), True),
+        ):
+            yield {"type": "event", "data": _tag_node(ev, ctx.node_id)}
+        for out in outcomes:
             added.append(out.tool_msg)
             results.append({"tool": out.tool_name, "args": out.args, "result": out.result,
                             "error": out.is_error, "decision": out.decision})

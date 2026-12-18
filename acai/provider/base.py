@@ -53,7 +53,7 @@ class StreamDone(StreamEvent):
 # ---------------------------------------------------------------------------
 
 #: Keys stored on chat messages for the UI only; never sent to a model.
-UI_ONLY_KEYS = ("audit_id", "feedback")
+UI_ONLY_KEYS = ("audit_id", "feedback", "steered")
 
 
 def strip_ui_keys(messages: list[dict]) -> list[dict]:
@@ -184,7 +184,7 @@ def post_with_retry(
 def _parse_openai_sse(
     resp: requests.Response,
     *,
-    split_reasoning: bool = True,
+    split_reasoning: bool | None = True,
 ) -> Generator[StreamEvent, None, None]:
     """Parse an OpenAI-format SSE stream into :class:`StreamEvent` objects.
 
@@ -193,7 +193,18 @@ def _parse_openai_sse(
     When *split_reasoning* is false (native thinking disabled), those fields are
     treated as normal completion text so the UI does not label the whole reply
     as "Reasoning".
+
+    ``None`` (the request left thinking to the model's default): reasoning is
+    split off, as models that think by default (Qwen4) put their chain of thought
+    there; if the stream ends with reasoning only (no content, no tool call), that
+    text is yielded again as content, so a parser that filed the answer under
+    reasoning still gives a reply.
     """
+    auto = split_reasoning is None
+    if auto:
+        split_reasoning = True
+    reasoning_text: list[str] = []
+    saw_content = saw_tools = False
     for line in resp.iter_lines(decode_unicode=True):
         if not line or not line.startswith("data: "):
             continue
@@ -220,8 +231,11 @@ def _parse_openai_sse(
 
         if split_reasoning:
             if reasoning:
+                if auto:
+                    reasoning_text.append(reasoning)
                 yield ReasoningToken(text=reasoning)
             if content:
+                saw_content = True
                 yield ContentToken(text=content)
         else:
             if reasoning:
@@ -230,6 +244,7 @@ def _parse_openai_sse(
                 yield ContentToken(text=content)
 
         for tc in delta.get("tool_calls", []):
+            saw_tools = True
             yield ToolCallDelta(
                 index=tc.get("index", 0),
                 id=tc.get("id"),
@@ -237,4 +252,6 @@ def _parse_openai_sse(
                 arguments=tc.get("function", {}).get("arguments"),
             )
 
+    if auto and reasoning_text and not saw_content and not saw_tools:
+        yield ContentToken(text="".join(reasoning_text))
     yield StreamDone()

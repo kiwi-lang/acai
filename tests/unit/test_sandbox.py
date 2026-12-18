@@ -198,6 +198,14 @@ class TestBuildRunCmd:
         assert ":9200" in cmd[cmd.index("-p") + 1]
         assert cmd[-1] == sb.image
 
+    def test_mounts_host_package_read_only(self):
+        import acai.worker as w
+        sb = self._sandbox()
+        cmd = sb._build_run_cmd("t", "/w", None)
+        host = os.path.dirname(os.path.dirname(os.path.abspath(w.__file__)))
+        assert f"{host}:/opt/acai/acai:ro" in cmd
+        assert cmd.index(f"{host}:/opt/acai/acai:ro") < cmd.index(sb.image)
+
     def test_volume_mount_uses_absolute_path(self, tmp_path):
         sb = self._sandbox()
         cmd = sb._build_run_cmd("test", str(tmp_path), None)

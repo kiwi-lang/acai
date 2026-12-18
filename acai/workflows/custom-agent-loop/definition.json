@@ -1,365 +1,388 @@
 {
- "id": "custom-agent-loop",
- "name": "Custom Agent Loop",
- "description": "An agent loop spelled out with nodes instead of the packaged Agent + Tools: memory, a system note, trimming, sampling options, then Agent Call \u2192 Has Tool Calls \u2192 Run Tool Calls (approval for risky tools) \u2192 Loop Guard \u2192 back. Copy it and change any step.",
- "nodes": [
-  {
-   "id": "start",
-   "type": "start",
-   "position": {
-    "x": 0,
-    "y": 0
-   },
-   "data": {
-    "label": "Start",
-    "max_steps": 400
-   }
-  },
-  {
-   "id": "memory",
-   "type": "retrieve_memory",
-   "position": {
-    "x": 260,
-    "y": 0
-   },
-   "data": {
-    "label": "Retrieve Memory",
-    "limit": "5"
-   }
-  },
-  {
-   "id": "turn",
-   "type": "append",
-   "position": {
-    "x": 520,
-    "y": 0
-   },
-   "data": {
-    "label": "Append Message"
-   }
-  },
-  {
-   "id": "note",
-   "type": "insert_system",
-   "position": {
-    "x": 780,
-    "y": 0
-   },
-   "data": {
-    "label": "Memory Note",
-    "position": "after_system"
-   }
-  },
-  {
-   "id": "trim",
-   "type": "trim_context",
-   "position": {
-    "x": 1040,
-    "y": 0
-   },
-   "data": {
-    "label": "Trim Context",
-    "keep_last": 60
-   }
-  },
-  {
-   "id": "sampling",
-   "type": "sampling_options",
-   "position": {
-    "x": 1300,
-    "y": 0
-   },
-   "data": {
-    "label": "Sampling",
-    "temperature": 0.7
-   }
-  },
-  {
-   "id": "call",
-   "type": "agent_call",
-   "position": {
-    "x": 1560,
-    "y": 0
-   },
-   "data": {
-    "label": "Agent Call"
-   }
-  },
-  {
-   "id": "acc",
-   "type": "accumulate",
-   "position": {
-    "x": 1820,
-    "y": 0
-   },
-   "data": {
-    "label": "Accumulate"
-   }
-  },
-  {
-   "id": "has",
-   "type": "has_tool_calls",
-   "position": {
-    "x": 2080,
-    "y": 0
-   },
-   "data": {
-    "label": "Has Tool Calls"
-   }
-  },
-  {
-   "id": "output",
-   "type": "output",
-   "position": {
-    "x": 2340,
-    "y": -150
-   },
-   "data": {
-    "label": "Output"
-   }
-  },
-  {
-   "id": "run",
-   "type": "run_tool_calls",
-   "position": {
-    "x": 2600,
-    "y": 150
-   },
-   "data": {
-    "label": "Run Tool Calls",
-    "approval": "risky",
-    "persist": true
-   }
-  },
-  {
-   "id": "guard",
-   "type": "loop_guard",
-   "position": {
-    "x": 2860,
-    "y": 150
-   },
-   "data": {
-    "label": "Loop Guard",
-    "max": 20
-   }
-  }
- ],
- "edges": [
-  {
-   "id": "e-start-memory-exec_out",
-   "source": "start",
-   "target": "memory",
-   "sourceHandle": "exec_out",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-memory-turn-exec_out",
-   "source": "memory",
-   "target": "turn",
-   "sourceHandle": "exec_out",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-turn-note-exec_out",
-   "source": "turn",
-   "target": "note",
-   "sourceHandle": "exec_out",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-note-trim-exec_out",
-   "source": "note",
-   "target": "trim",
-   "sourceHandle": "exec_out",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-trim-sampling-exec_out",
-   "source": "trim",
-   "target": "sampling",
-   "sourceHandle": "exec_out",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-sampling-call-exec_out",
-   "source": "sampling",
-   "target": "call",
-   "sourceHandle": "exec_out",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-call-acc-exec_out",
-   "source": "call",
-   "target": "acc",
-   "sourceHandle": "exec_out",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-acc-has-exec_out",
-   "source": "acc",
-   "target": "has",
-   "sourceHandle": "exec_out",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-has-output-exec_no",
-   "source": "has",
-   "target": "output",
-   "sourceHandle": "exec_no",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-has-run-exec_yes",
-   "source": "has",
-   "target": "run",
-   "sourceHandle": "exec_yes",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-run-guard-exec_out",
-   "source": "run",
-   "target": "guard",
-   "sourceHandle": "exec_out",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-guard-trim-exec_continue",
-   "source": "guard",
-   "target": "trim",
-   "sourceHandle": "exec_continue",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "e-guard-output-exec_exhausted",
-   "source": "guard",
-   "target": "output",
-   "sourceHandle": "exec_exhausted",
-   "targetHandle": "exec_in",
-   "type": "exec"
-  },
-  {
-   "id": "d-start-data_history-turn-data_a",
-   "source": "start",
-   "target": "turn",
-   "sourceHandle": "data_history",
-   "targetHandle": "data_a",
-   "type": "data"
-  },
-  {
-   "id": "d-start-data_message-turn-data_b",
-   "source": "start",
-   "target": "turn",
-   "sourceHandle": "data_message",
-   "targetHandle": "data_b",
-   "type": "data"
-  },
-  {
-   "id": "d-memory-data_knowledge_context-note-data_text",
-   "source": "memory",
-   "target": "note",
-   "sourceHandle": "data_knowledge_context",
-   "targetHandle": "data_text",
-   "type": "data"
-  },
-  {
-   "id": "d-turn-data_result-note-data_messages",
-   "source": "turn",
-   "target": "note",
-   "sourceHandle": "data_result",
-   "targetHandle": "data_messages",
-   "type": "data"
-  },
-  {
-   "id": "d-note-data_messages_out-trim-data_messages",
-   "source": "note",
-   "target": "trim",
-   "sourceHandle": "data_messages_out",
-   "targetHandle": "data_messages",
-   "type": "data"
-  },
-  {
-   "id": "d-run-data_messages_out-trim-data_messages",
-   "source": "run",
-   "target": "trim",
-   "sourceHandle": "data_messages_out",
-   "targetHandle": "data_messages",
-   "type": "data"
-  },
-  {
-   "id": "d-start-data_agent-call-data_agent",
-   "source": "start",
-   "target": "call",
-   "sourceHandle": "data_agent",
-   "targetHandle": "data_agent",
-   "type": "data"
-  },
-  {
-   "id": "d-trim-data_messages_out-call-data_context",
-   "source": "trim",
-   "target": "call",
-   "sourceHandle": "data_messages_out",
-   "targetHandle": "data_context",
-   "type": "data"
-  },
-  {
-   "id": "d-sampling-data_options_out-call-data_options",
-   "source": "sampling",
-   "target": "call",
-   "sourceHandle": "data_options_out",
-   "targetHandle": "data_options",
-   "type": "data"
-  },
-  {
-   "id": "d-call-data_stream-acc-data_stream",
-   "source": "call",
-   "target": "acc",
-   "sourceHandle": "data_stream",
-   "targetHandle": "data_stream",
-   "type": "data"
-  },
-  {
-   "id": "d-acc-data_tool_calls-has-data_tool_calls",
-   "source": "acc",
-   "target": "has",
-   "sourceHandle": "data_tool_calls",
-   "targetHandle": "data_tool_calls",
-   "type": "data"
-  },
-  {
-   "id": "d-acc-data_tool_calls-run-data_tool_calls",
-   "source": "acc",
-   "target": "run",
-   "sourceHandle": "data_tool_calls",
-   "targetHandle": "data_tool_calls",
-   "type": "data"
-  },
-  {
-   "id": "d-acc-data_text-run-data_text",
-   "source": "acc",
-   "target": "run",
-   "sourceHandle": "data_text",
-   "targetHandle": "data_text",
-   "type": "data"
-  },
-  {
-   "id": "d-trim-data_messages_out-run-data_messages",
-   "source": "trim",
-   "target": "run",
-   "sourceHandle": "data_messages_out",
-   "targetHandle": "data_messages",
-   "type": "data"
-  }
- ]
+  "id": "custom-agent-loop",
+  "name": "Custom Agent Loop",
+  "description": "An agent loop spelled out with nodes instead of the packaged Agent + Tools: memory, a system note, sampling options, then a loop (at most 20 rounds) of Trim Context \u2192 Agent Call \u2192 Has Tool Calls \u2192 Run Tool Calls (approval for risky tools); the messages the tools return are the next round's messages. Copy it and change any step.",
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start",
+      "position": {
+        "x": 50,
+        "y": 100
+      },
+      "data": {
+        "label": "Start",
+        "max_steps": 400
+      }
+    },
+    {
+      "id": "memory",
+      "type": "retrieve_memory",
+      "position": {
+        "x": 330,
+        "y": 100
+      },
+      "data": {
+        "limit": "5",
+        "label": "Retrieve Memory"
+      }
+    },
+    {
+      "id": "turn",
+      "type": "append",
+      "position": {
+        "x": 610,
+        "y": 100
+      },
+      "data": {
+        "label": "Append Message"
+      }
+    },
+    {
+      "id": "note",
+      "type": "insert_system",
+      "position": {
+        "x": 890,
+        "y": 100
+      },
+      "data": {
+        "position": "after_system",
+        "label": "Memory Note"
+      }
+    },
+    {
+      "id": "sampling",
+      "type": "sampling_options",
+      "position": {
+        "x": 1170,
+        "y": 100
+      },
+      "data": {
+        "temperature": 0.7,
+        "label": "Sampling"
+      }
+    },
+    {
+      "id": "rounds",
+      "type": "loop_start",
+      "position": {
+        "x": 1450,
+        "y": 100
+      },
+      "data": {
+        "vars": [
+          "messages"
+        ],
+        "max_iterations": 20,
+        "label": "Agent Loop (at most 20 rounds)"
+      }
+    },
+    {
+      "id": "rounds_end",
+      "type": "loop_end",
+      "position": {
+        "x": 3130,
+        "y": 100
+      },
+      "data": {
+        "loop": "rounds",
+        "label": "Next Round"
+      }
+    },
+    {
+      "id": "trim",
+      "type": "trim_context",
+      "position": {
+        "x": 1730,
+        "y": 300
+      },
+      "data": {
+        "keep_last": 60,
+        "label": "Trim Context"
+      }
+    },
+    {
+      "id": "call",
+      "type": "agent_call",
+      "position": {
+        "x": 2010,
+        "y": 300
+      },
+      "data": {
+        "label": "Agent Call"
+      }
+    },
+    {
+      "id": "acc",
+      "type": "accumulate",
+      "position": {
+        "x": 2290,
+        "y": 300
+      },
+      "data": {
+        "label": "Accumulate"
+      }
+    },
+    {
+      "id": "has",
+      "type": "has_tool_calls",
+      "position": {
+        "x": 2570,
+        "y": 300
+      },
+      "data": {
+        "label": "Has Tool Calls"
+      }
+    },
+    {
+      "id": "run",
+      "type": "run_tool_calls",
+      "position": {
+        "x": 2850,
+        "y": 300
+      },
+      "data": {
+        "approval": "risky",
+        "persist": true,
+        "label": "Run Tool Calls"
+      }
+    },
+    {
+      "id": "output",
+      "type": "output",
+      "position": {
+        "x": 3410,
+        "y": 100
+      },
+      "data": {
+        "label": "Output"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-start.exec_out-memory.exec_in",
+      "source": "start",
+      "sourceHandle": "exec_out",
+      "target": "memory",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-start.data_history-turn.data_a",
+      "source": "start",
+      "sourceHandle": "data_history",
+      "target": "turn",
+      "targetHandle": "data_a",
+      "type": "data"
+    },
+    {
+      "id": "e-start.data_message-turn.data_b",
+      "source": "start",
+      "sourceHandle": "data_message",
+      "target": "turn",
+      "targetHandle": "data_b",
+      "type": "data"
+    },
+    {
+      "id": "e-memory.exec_out-turn.exec_in",
+      "source": "memory",
+      "sourceHandle": "exec_out",
+      "target": "turn",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-turn.data_result-note.data_messages",
+      "source": "turn",
+      "sourceHandle": "data_result",
+      "target": "note",
+      "targetHandle": "data_messages",
+      "type": "data"
+    },
+    {
+      "id": "e-memory.data_knowledge_context-note.data_text",
+      "source": "memory",
+      "sourceHandle": "data_knowledge_context",
+      "target": "note",
+      "targetHandle": "data_text",
+      "type": "data"
+    },
+    {
+      "id": "e-turn.exec_out-note.exec_in",
+      "source": "turn",
+      "sourceHandle": "exec_out",
+      "target": "note",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-note.exec_out-sampling.exec_in",
+      "source": "note",
+      "sourceHandle": "exec_out",
+      "target": "sampling",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-note.data_messages_out-rounds.data_init_messages",
+      "source": "note",
+      "sourceHandle": "data_messages_out",
+      "target": "rounds",
+      "targetHandle": "data_init_messages",
+      "type": "data"
+    },
+    {
+      "id": "e-sampling.exec_out-rounds.exec_in",
+      "source": "sampling",
+      "sourceHandle": "exec_out",
+      "target": "rounds",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-rounds.data_messages-trim.data_messages",
+      "source": "rounds",
+      "sourceHandle": "data_messages",
+      "target": "trim",
+      "targetHandle": "data_messages",
+      "type": "data"
+    },
+    {
+      "id": "e-rounds.exec_body-trim.exec_in",
+      "source": "rounds",
+      "sourceHandle": "exec_body",
+      "target": "trim",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-start.data_agent-call.data_agent",
+      "source": "start",
+      "sourceHandle": "data_agent",
+      "target": "call",
+      "targetHandle": "data_agent",
+      "type": "data"
+    },
+    {
+      "id": "e-trim.data_messages_out-call.data_context",
+      "source": "trim",
+      "sourceHandle": "data_messages_out",
+      "target": "call",
+      "targetHandle": "data_context",
+      "type": "data"
+    },
+    {
+      "id": "e-sampling.data_options_out-call.data_options",
+      "source": "sampling",
+      "sourceHandle": "data_options_out",
+      "target": "call",
+      "targetHandle": "data_options",
+      "type": "data"
+    },
+    {
+      "id": "e-trim.exec_out-call.exec_in",
+      "source": "trim",
+      "sourceHandle": "exec_out",
+      "target": "call",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-call.data_stream-acc.data_stream",
+      "source": "call",
+      "sourceHandle": "data_stream",
+      "target": "acc",
+      "targetHandle": "data_stream",
+      "type": "data"
+    },
+    {
+      "id": "e-call.exec_out-acc.exec_in",
+      "source": "call",
+      "sourceHandle": "exec_out",
+      "target": "acc",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-acc.data_tool_calls-has.data_tool_calls",
+      "source": "acc",
+      "sourceHandle": "data_tool_calls",
+      "target": "has",
+      "targetHandle": "data_tool_calls",
+      "type": "data"
+    },
+    {
+      "id": "e-acc.exec_out-has.exec_in",
+      "source": "acc",
+      "sourceHandle": "exec_out",
+      "target": "has",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-has.exec_no-rounds_end.exec_break",
+      "source": "has",
+      "sourceHandle": "exec_no",
+      "target": "rounds_end",
+      "targetHandle": "exec_break",
+      "type": "exec"
+    },
+    {
+      "id": "e-acc.data_tool_calls-run.data_tool_calls",
+      "source": "acc",
+      "sourceHandle": "data_tool_calls",
+      "target": "run",
+      "targetHandle": "data_tool_calls",
+      "type": "data"
+    },
+    {
+      "id": "e-acc.data_text-run.data_text",
+      "source": "acc",
+      "sourceHandle": "data_text",
+      "target": "run",
+      "targetHandle": "data_text",
+      "type": "data"
+    },
+    {
+      "id": "e-trim.data_messages_out-run.data_messages",
+      "source": "trim",
+      "sourceHandle": "data_messages_out",
+      "target": "run",
+      "targetHandle": "data_messages",
+      "type": "data"
+    },
+    {
+      "id": "e-has.exec_yes-run.exec_in",
+      "source": "has",
+      "sourceHandle": "exec_yes",
+      "target": "run",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-run.data_messages_out-rounds_end.data_next_messages",
+      "source": "run",
+      "sourceHandle": "data_messages_out",
+      "target": "rounds_end",
+      "targetHandle": "data_next_messages",
+      "type": "data"
+    },
+    {
+      "id": "e-run.exec_out-rounds_end.exec_in",
+      "source": "run",
+      "sourceHandle": "exec_out",
+      "target": "rounds_end",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-rounds_end.exec_out-output.exec_in",
+      "source": "rounds_end",
+      "sourceHandle": "exec_out",
+      "target": "output",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    }
+  ]
 }

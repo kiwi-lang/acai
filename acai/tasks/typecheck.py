@@ -43,8 +43,8 @@ def _all_pins(
     """Return static + dynamic pins for a node type."""
     data = dict(node.get("data") or {})
     data["_node_id"] = node.get("id", "")
-    dynamic = nt.dynamic_pins(data, spec, **ctx)
-    return list(nt.pins) + dynamic
+    from acai.tasks.nodes import node_pins
+    return node_pins(nt, data, spec, **ctx)
 
 
 def _find_pin(
@@ -60,7 +60,8 @@ def _find_pin(
         return pin
     data = dict(node.get("data") or {})
     data["_node_id"] = node.get("id", "")
-    for p in nt.dynamic_pins(data, spec, **ctx):
+    from acai.tasks.nodes import settings_pins
+    for p in list(nt.dynamic_pins(data, spec, **ctx)) + settings_pins(data):
         if p.id == handle_id:
             return p
     return None

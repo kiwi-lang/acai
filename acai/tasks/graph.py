@@ -29,13 +29,17 @@ Usage in a FastAPI endpoint::
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 import traceback as _tb
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, TYPE_CHECKING
 
-from acai.tasks.hooks import HookContext, LoopHooks, ToolDecision, build_chain, tool_call_parts
+from acai.orchestrator.permissions import answer_kind
+from acai.tasks.hooks import (HookChain, HookContext, LoopGuardHook, LoopHooks, ToolDecision, build_chain,
+                              tool_call_args, tool_call_parts)
 from acai.utils.audit import AuditTrail, NullAuditTrail
 
 if TYPE_CHECKING:
@@ -59,7 +63,19 @@ _TRUNCATION_MARKER = "[Earlier messages were truncated to fit the context window
 
 # Tool-loop safety limits
 _MAX_TOOL_ROUNDS = 20
+def with_loop_guard(hooks: "LoopHooks | None") -> "LoopHooks | None":
+    """*hooks* plus a default :class:`LoopGuardHook`, unless one is there or it is turned off."""
+    members = list(hooks.hooks) if isinstance(hooks, HookChain) else ([hooks] if hooks else [])
+    for h in members:
+        if isinstance(h, LoopGuardHook):
+            return hooks if h.config.get("enabled", True) is not False else (
+                HookChain([m for m in members if m is not h]) or None)
+    return HookChain([LoopGuardHook(), *members])
+
+
 _MAX_TOOL_RESULT_CHARS = 50_000
+#: Read-only tool calls of one round run at most this many at a time.
+PARALLEL_TOOL_LIMIT = 8
 _TOOL_RESULT_TRUNCATION_MSG = "\n...[truncated — result exceeded 50 KB]"
 
 # Context budget warning threshold (emit event when usage exceeds this)
@@ -192,7 +208,7 @@ def is_affirmative(answer: Any) -> bool:
 
 
 def approval_element(tool_name: str, tool_args: dict, call_id: str = "",
-                     question: str = "") -> dict:
+                     question: str = "", options: list | None = None) -> dict:
     """The ``confirm`` widget asking the user to approve one tool call."""
     if not question:
         preview = json.dumps(tool_args, ensure_ascii=False)
@@ -205,8 +221,20 @@ def approval_element(tool_name: str, tool_args: dict, call_id: str = "",
         "message": question,
         "tool": tool_name,
         "args": tool_args,
-        "options": [{"id": "yes", "label": "Approve"}, {"id": "no", "label": "Deny"}],
+        "options": list(options) if options else [{"id": "yes", "label": "Approve"},
+                                                  {"id": "no", "label": "Deny"}],
     }
+
+
+def _unanswered_calls(messages: list[dict]) -> list[tuple[str, str]]:
+    """``(id, name)`` of the last assistant message's tool calls without a result."""
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            answered = {r.get("tool_call_id") for r in messages[i + 1:] if r.get("role") == "tool"}
+            return [(c.get("id", ""), (c.get("function") or {}).get("name", ""))
+                    for c in m["tool_calls"] if c.get("id") and c.get("id") not in answered]
+    return []
 
 
 @dataclass
@@ -362,6 +390,12 @@ class TaskGraph:
         self._agent_hooks: LoopHooks | None = None
         #: Token / cost totals of this graph's LLM calls (for status footers, budgets).
         self.usage: dict = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+        #: Answers given while the run was parked, by question id (``"*"``: the
+        #: next question); :meth:`ask_user` uses them instead of asking.
+        self.preset_answers: dict[str, str] = {}
+        #: ``(request_id, ui_element)`` while waiting on a question the run can
+        #: park on: a client that disconnects then leaves it on the Approvals page.
+        self.waiting_on: tuple[str, dict] | None = None
 
     @classmethod
     def from_work(
@@ -860,6 +894,13 @@ class TaskGraph:
                 if a_parts[0].rstrip("s") == n_parts[0].rstrip("s"):
                     log.info("resolved tool alias %s -> %s", name, allowed)
                     return allowed
+        # Case, dots and dashes (e.g. "Filesystem.read-file").  No fuzzy spelling
+        # match: it could turn a forbidden tool into a different, allowed one.
+        norm = {re.sub(r"[^a-z0-9]+", "_", a.lower()): a for a in self._allowed_tools}
+        key = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        if key in norm:
+            log.info("resolved tool alias %s -> %s", name, norm[key])
+            return norm[key]
         return name
 
     async def dispatch_tool(self, tool_name: str, args: dict, *,
@@ -879,6 +920,13 @@ class TaskGraph:
         tools a workflow author placed explicitly, e.g. the *Shell* node);
         ``sandbox`` overrides the agent's sandbox flag.
         """
+        from acai.tasks import tool_output
+
+        if tool_name == tool_output.TOOL_NAME:
+            # saved long results (ToolOutputHook): answered here, never by a worker
+            return tool_output.read(self.config.workspace, args.get("id", ""),
+                                    args.get("offset", 0), args.get("limit", 8000))
+
         if enforce_agent_tools:
             tool_name = self._resolve_tool_name(tool_name)
 
@@ -893,6 +941,13 @@ class TaskGraph:
         scope_err = self._check_scope(tool_name, args)
         if scope_err:
             return scope_err
+
+        from acai.orchestrator import mcp_client
+
+        mcp = mcp_client.clients()
+        if mcp is not None and mcp.handles(tool_name):
+            # tools of external MCP servers run here (see orchestrator/mcp_client.py)
+            return await mcp.call(tool_name, args)
 
         from acai.orchestrator.dispatcher import dispatch_tool
 
@@ -1141,7 +1196,10 @@ class TaskGraph:
         payload = cp["payload"]
         pending = cp.get("pending_interaction")
 
-        if pending and self.input_queue:
+        from acai.orchestrator.approvals import can_park
+
+        answered = isinstance(pending, dict) and "answer" in pending
+        if pending and (self.input_queue or answered or can_park(self.conversation)):
             tool_name = pending["tool_name"]
             tool_args = pending["tool_args"]
             call_id = pending.get("call_id", "")
@@ -1167,14 +1225,22 @@ class TaskGraph:
                 if tool_args.get("question_id"):
                     ui_element["id"] = tool_args["question_id"]
 
-            # Re-emit the widget and block until the user answers
-            box: dict = {}
-            async for ev in self.ask_user(ui_element, out=box, request_id=tool_name):
-                yield ev
-            result_text = box.get("answer", "")
+            if answered:
+                # Answered while parked (Approvals page, input route, chat).
+                result_text = str(pending.get("answer") or "")
+            else:
+                # Re-emit the widget and block until the user answers
+                box: dict = {}
+                async for ev in self.ask_user(ui_element, out=box, request_id=tool_name,
+                                              park=True):
+                    yield ev
+                result_text = box.get("answer", "")
 
             if pending.get("kind") == "approval":
-                if is_affirmative(result_text):
+                kind = answer_kind(result_text)
+                if kind:
+                    self._remember_answer(tool_name, tool_args, kind)
+                if is_affirmative(result_text) or kind == "always":
                     try:
                         result_text = await self.dispatch_tool(tool_name, tool_args)
                     except Exception as exc:  # noqa: BLE001 — reported to the model
@@ -1210,6 +1276,16 @@ class TaskGraph:
             if self.tracker and self.stream_id:
                 self.tracker.push(self.stream_id, end_ev)
             yield end_ev
+
+            # Calls of the same round after the one that waited never ran:
+            # give each a result so the round is complete for the model.
+            for missing_id, missing_name in _unanswered_calls(payload["messages"]):
+                note = ("[Not run] The run paused for approval before this call; "
+                        "call it again if it is still needed.")
+                self.chat.append(self.conversation, {
+                    "role": "tool_result", "content": note, "name": missing_name})
+                payload["messages"].append(
+                    {"role": "tool", "tool_call_id": missing_id, "content": note})
 
         # Continue the tool loop with the (now-complete) payload
         async for event in self._run_with_tools(payload):
@@ -1516,6 +1592,7 @@ class TaskGraph:
         token_event_type: str = "",
         silent_followups: bool = False,
         hooks: LoopHooks | None = None,
+        parallel_tools: bool | None = True,
     ) -> AsyncIterator[dict]:
         """The tool-call loop: dispatch → run tools → re-dispatch, until done.
 
@@ -1558,6 +1635,7 @@ class TaskGraph:
             hooks = getattr(self, "_agent_hooks", None)
         if not isinstance(hooks, LoopHooks):
             hooks = None
+        hooks = with_loop_guard(hooks)
         hctx = HookContext(graph=self, agent=str(payload.get("agent", "")),
                            conversation=self.conversation)
         if hooks:
@@ -1572,6 +1650,7 @@ class TaskGraph:
             initial_acc=initial_acc, persist=persist, follow_up=follow_up,
             event_prefix=event_prefix, token_event_type=token_event_type,
             silent_followups=silent_followups, hooks=hooks, hctx=hctx,
+            parallel_tools=parallel_tools,
         ):
             yield event
 
@@ -1613,6 +1692,7 @@ class TaskGraph:
         silent_followups: bool,
         hooks: LoopHooks | None,
         hctx: HookContext,
+        parallel_tools: bool | None = True,
     ) -> AsyncIterator[dict]:
         if max_iterations is None:
             max_iterations = getattr(self, "_agent_max_iterations", _MAX_TOOL_ROUNDS)
@@ -1687,26 +1767,30 @@ class TaskGraph:
                 })
 
             hctx.tool_round = _tool_round
-            for call in acc.tool_calls:
-                outcome = ToolCallOutcome()
-                round_now, base_payload = _tool_round, payload
+            round_now, base_payload = _tool_round, payload
 
-                def _checkpoint(_r=round_now, _p=base_payload, _f=followup) -> dict:
-                    return {"tool_round": _r, "payload": {**_p, "messages": _f}}
+            def _checkpoint(_r=round_now, _p=base_payload, _f=followup) -> dict:
+                return {"tool_round": _r, "payload": {**_p, "messages": _f}}
 
-                async for ev in self.execute_tool_call(
-                    call, out=outcome, tool_round=_tool_round, persist=persist,
-                    event_prefix=event_prefix, hooks=hooks, hook_ctx=hctx,
-                    checkpoint=_checkpoint,
-                ):
-                    yield ev
-                followup.append(outcome.tool_msg)
-                result.added.append(outcome.tool_msg)
+            outcomes: list[ToolCallOutcome] = []
+            async for ev in self.run_tool_round(
+                acc.tool_calls, outcomes, tool_round=_tool_round, persist=persist,
+                event_prefix=event_prefix, hooks=hooks, hook_ctx=hctx,
+                checkpoint=_checkpoint, parallel=parallel_tools,
+                on_done=lambda o, _f=followup, _a=result.added: (
+                    _f.append(o.tool_msg), _a.append(o.tool_msg)),
+            ):
+                yield ev
 
             if not follow_up:
                 result.messages = followup
                 result.rounds = _tool_round + 1
                 break
+
+            # Messages the user sent while the tools ran (steering).
+            for ev in self.take_steering(followup, persist=persist,
+                                         added=result.added):
+                yield ev
 
             followup_payload = dict(payload)
             # Enforce context limit on the growing followup messages
@@ -1791,6 +1875,135 @@ class TaskGraph:
         result.acc = acc
 
     # ------------------------------------------------------------------
+    # Steering: messages sent while the turn runs
+    # ------------------------------------------------------------------
+
+    def take_steering(self, messages: list[dict], *, persist: bool = True,
+                      added: list[dict] | None = None) -> list[dict]:
+        """Append the messages queued for this conversation (see
+        :mod:`acai.orchestrator.inbox`) to *messages* as user turns; return
+        their ``steered`` events.  Only the conversation's own loop
+        (*persist*) takes them."""
+        if not (persist and self.conversation):
+            return []
+        from acai.orchestrator import inbox
+
+        events = []
+        for item in inbox.drain(self.conversation):
+            text = str(item.get("text", ""))
+            msg = {"role": "user", "content": text}
+            messages.append(msg)
+            if added is not None:
+                added.append(msg)
+            if self.chat:
+                self.chat.append(self.conversation, {**msg, "steered": True})
+            self.audit.record("turn.steered", phase="tool", chars=len(text))
+            ev = {"event_type": "steered", "data": {"conversation": self.conversation,
+                                                    "message": text}}
+            if self.tracker and self.stream_id:
+                self.tracker.push(self.stream_id, ev)
+            events.append(ev)
+        return events
+
+    # ------------------------------------------------------------------
+    # One round of tool calls (read-only calls run in parallel)
+    # ------------------------------------------------------------------
+
+    def parallel_safe(self, call: dict) -> bool:
+        """True for a call that may run next to others: a registered tool
+        explicitly marked read-only (``@tool(permissions=("read",))``), not an
+        interaction or sub-agent tool."""
+        name, _ = tool_call_parts(call)
+        if not name or self._is_interaction_tool(name) or self._is_subagent_tool(name):
+            return False
+        reg = getattr(self, "tool_registry", None)
+        td = reg.get(name) if reg is not None and hasattr(reg, "get") else None
+        if td is None or not getattr(td.fn, "_tool_meta", None):
+            return False
+        return tuple(td.permissions) == ("read",)
+
+    async def run_tool_round(
+        self,
+        calls: list[dict],
+        outcomes: list[ToolCallOutcome],
+        *,
+        parallel: bool | None = True,
+        on_done: Any = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[dict]:
+        """Run a round of tool calls, filling *outcomes* in call order.
+
+        Consecutive parallel-safe calls (:meth:`parallel_safe`) run at the
+        same time (at most :data:`PARALLEL_TOOL_LIMIT`); their events are
+        interleaved as they happen and carry ``call_id``.  Anything else runs
+        alone, in order.  *on_done(outcome)* is called in call order once a
+        call (or its batch) finished.  *kwargs* go to :meth:`execute_tool_call`.
+        """
+        i = 0
+        while i < len(calls):
+            batch = [calls[i]]
+            if parallel is not False and self.parallel_safe(calls[i]):
+                while (i + len(batch) < len(calls)
+                       and self.parallel_safe(calls[i + len(batch)])):
+                    batch.append(calls[i + len(batch)])
+            i += len(batch)
+            outs = [ToolCallOutcome() for _ in batch]
+            if len(batch) == 1:
+                async for ev in self.execute_tool_call(batch[0], out=outs[0], **kwargs):
+                    yield ev
+            else:
+                async for ev in self._parallel_calls(batch, outs, kwargs):
+                    yield ev
+            for o in outs:
+                outcomes.append(o)
+                if on_done is not None:
+                    on_done(o)
+
+    async def _parallel_calls(self, batch: list[dict], outs: list[ToolCallOutcome],
+                              kwargs: dict) -> AsyncIterator[dict]:
+        queue: asyncio.Queue = asyncio.Queue()
+        done = object()
+        stopped: list[BaseException] = []
+        sem = asyncio.Semaphore(PARALLEL_TOOL_LIMIT)
+        self.audit.record("tool.parallel", phase="tool", calls=len(batch))
+
+        async def one(call: dict, out: ToolCallOutcome) -> None:
+            try:
+                async with sem:
+                    async for ev in self.execute_tool_call(call, out=out, **kwargs):
+                        await queue.put(ev)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # execute_tool_call reports tool errors itself
+                log.exception("parallel tool call failed")
+                name, args = tool_call_parts(call)
+                out.tool_name, out.args = name, args
+                out.call_id = call.get("id", "") if isinstance(call, dict) else ""
+                out.result = f"[Tool error] {type(exc).__name__}: {exc}"
+                out.tool_msg = {"role": "tool", "tool_call_id": out.call_id,
+                                "content": out.result}
+            except BaseException as exc:  # RunParked: re-raised after the batch
+                stopped.append(exc)
+            finally:
+                await queue.put(done)
+
+        tasks = [asyncio.create_task(one(c, o)) for c, o in zip(batch, outs)]
+        remaining = len(tasks)
+        try:
+            while remaining:
+                ev = await queue.get()
+                if ev is done:
+                    remaining -= 1
+                    continue
+                yield ev
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+        if stopped:
+            raise stopped[0]
+
+    # ------------------------------------------------------------------
     # One tool call (shared by tool_loop and the Run Tool Call(s) nodes)
     # ------------------------------------------------------------------
 
@@ -1829,7 +2042,7 @@ class TaskGraph:
             if persist and self.tracker and self.stream_id:
                 self.tracker.push(self.stream_id, ev)
 
-        tool_name, tool_args = tool_call_parts(call)
+        tool_name, tool_args, args_status = tool_call_args(call)
         call_id = call.get("id", "") if isinstance(call, dict) else ""
         out.tool_name, out.args, out.call_id = tool_name, tool_args, call_id
 
@@ -1839,15 +2052,23 @@ class TaskGraph:
                 "conversation": self.conversation,
                 "tool_name": tool_name,
                 "args": tool_args,
+                "call_id": call_id,
             },
         }
+        if args_status != "ok":
+            start_ev["data"]["args_status"] = args_status
+            self.audit.record("tool.args_" + args_status, phase="tool", tool=tool_name)
         _push(start_ev)
         yield start_ev
 
         result_text: str | None = None
+        if args_status == "invalid":
+            raw = str((call.get("function") or {}).get("arguments", ""))[:300]
+            result_text = ("[Tool error] The arguments are not valid JSON, so the tool was not run. "
+                           f"Received: {raw!r}. Send the call again with a JSON object.")
         call_row_written = False
         hctx = hook_ctx
-        if hooks and tool_name:
+        if hooks and tool_name and result_text is None:
             if hctx is None:
                 hctx = HookContext(graph=self, conversation=self.conversation)
             hctx.tool_round = tool_round
@@ -1861,13 +2082,18 @@ class TaskGraph:
                     result_text = decision.result or f"[Skipped] {tool_name} was not run"
                     out.decision = "skipped" if decision.action == "skip" else "denied"
                 elif decision.action == "ask":
-                    if not (self.input_queue and self.conversation):
+                    from acai.orchestrator.approvals import can_park
+
+                    # Without a user the run parks (resumed once someone
+                    # answers on the Approvals page) when it can be resumed.
+                    parkable = checkpoint is not None and can_park(conversation)
+                    if not (self.input_queue and self.conversation) and not parkable:
                         result_text = ("[Denied] This tool needs approval and no user "
                                        "is connected to approve it.")
                         out.decision = "denied"
                     else:
                         ui_element = approval_element(tool_name, tool_args, call_id,
-                                                      decision.question)
+                                                      decision.question, decision.options)
                         if conversation:
                             self.chat.append(conversation, {
                                 "role": "tool_call",
@@ -1887,10 +2113,15 @@ class TaskGraph:
                                 }
                                 self.chat.save_checkpoint(conversation, cp)
                         box: dict = {}
-                        async for ev in self.ask_user(ui_element, out=box):
+                        async for ev in self.ask_user(ui_element, out=box, park=parkable):
                             yield ev
                         answer = box.get("answer", "")
-                        if is_affirmative(answer):
+                        if callable(decision.remember):
+                            try:
+                                decision.remember(answer)
+                            except Exception:  # noqa: BLE001 - saving a rule must not fail the call
+                                log.exception("could not save the permission rule")
+                        if is_affirmative(answer) or answer_kind(answer) == "always":
                             out.decision = "approved"
                             self.audit.record("tool.approved", phase="tool", tool=tool_name)
                         else:
@@ -1971,8 +2202,12 @@ class TaskGraph:
                     }
                     self.chat.save_checkpoint(conversation, cp)
 
+                from acai.orchestrator.approvals import can_park
+
                 box = {}
-                async for ev in self.ask_user(ui_element, out=box, request_id=tool_name):
+                async for ev in self.ask_user(
+                        ui_element, out=box, request_id=tool_name,
+                        park=checkpoint is not None and can_park(conversation)):
                     yield ev
                 result_text = box.get("answer", "")
 
@@ -2012,6 +2247,7 @@ class TaskGraph:
                 "conversation": self.conversation,
                 "tool_name": tool_name,
                 "result_preview": result_text[:2000],
+                "call_id": call_id,
             },
         }
         _push(end_ev)
@@ -2021,16 +2257,76 @@ class TaskGraph:
     # Human in the loop
     # ------------------------------------------------------------------
 
+    def _remember_answer(self, tool_name: str, tool_args: dict, kind: str) -> None:
+        """Save the rule an "always" / "never" answer given while parked means."""
+        from acai.orchestrator.permissions import PermissionStore, remembered_rules
+
+        ws = getattr(self.config, "workspace", "") if self.config else ""
+        if not ws:
+            return
+        work = getattr(self, "_last_work", None) or {}
+        store = PermissionStore(ws)
+        for rule in remembered_rules(tool_name, tool_args,
+                                     "allow" if kind == "always" else "deny",
+                                     project=str(work.get("project", "") or "")):
+            store.add(rule)
+
+    def take_preset_answer(self, request_id: str) -> str | None:
+        """Pop the answer given to *request_id* while the run was parked."""
+        from acai.orchestrator.approvals import ANY_QUESTION
+
+        for key in (request_id, ANY_QUESTION):
+            if key in self.preset_answers:
+                return self.preset_answers.pop(key)
+        return None
+
+    def _park(self, ui_element: dict, request_id: str, reason: str):
+        """Stop the run until someone answers (see :mod:`acai.orchestrator.approvals`).
+
+        The caller saved the run's state in the checkpoint before asking.
+        """
+        from acai.orchestrator.approvals import RunParked, mark_parked
+
+        mark_parked(self.chat, self.conversation, request_id)
+        if self.tracker and self.stream_id:
+            self.tracker.push(self.stream_id, {
+                "event_type": "waiting_for_input",
+                "data": {"conversation": self.conversation, "parked": True},
+            })
+        raise RunParked(self.conversation, request_id, ui_element, reason)
+
     async def ask_user(self, ui_element: dict, *, out: dict,
-                       request_id: str = "") -> AsyncIterator[dict]:
+                       request_id: str = "", park: bool = False) -> AsyncIterator[dict]:
         """Show *ui_element* to the user and wait for the answer.
 
         Yields the ``interaction`` (widget) and ``waiting_for_input``
-        events; ``out["answer"]`` holds the answer text afterwards
-        (``"[No response — timed out]"`` on timeout).  Without an input
-        queue (headless run) the answer is ``""`` and nothing is shown.
+        events; ``out["answer"]`` holds the answer text afterwards.
+
+        An answer given while the run was parked (``preset_answers``) is
+        used without asking.  With *park* (the caller saved the run's state
+        in the conversation checkpoint) a run with nobody connected, or
+        whose user doesn't answer in time, raises
+        :class:`~acai.orchestrator.approvals.RunParked`.  Otherwise a
+        headless run gets ``""`` and a timeout ``"[No response — timed out]"``.
         """
+        from acai.orchestrator.approvals import can_park, request_id_of
+
+        rid = request_id_of(ui_element, request_id)
+        preset = self.take_preset_answer(rid)
+        if preset is not None:
+            out["answer"] = preset
+            out["timed_out"] = False
+            ev = {"event_type": "interaction_answered",
+                  "data": {"conversation": self.conversation, "request_id": rid,
+                           "answer": preset[:500]}}
+            if self.tracker and self.stream_id:
+                self.tracker.push(self.stream_id, ev)
+            yield ev
+            return
+        parkable = park and self.chat is not None and can_park(self.conversation)
         if not self.input_queue or not self.conversation:
+            if parkable:
+                self._park(ui_element, rid, "no user connected")
             out["answer"] = ""
             out["timed_out"] = False
             return
@@ -2058,15 +2354,21 @@ class TaskGraph:
         from acai.orchestrator.input_queue import InputRequest
         request = InputRequest(
             conversation_id=self.conversation,
-            request_id=ui_element.get("id", request_id or ui_element.get("type", "ask")),
+            request_id=rid,
             question=ui_element.get("question", ui_element.get("message", "")),
             options=ui_element.get("options", []),
         )
+        if parkable:
+            self.waiting_on = (rid, ui_element)
         try:
             response = await self.input_queue.wait_for_input(self.conversation, request)
+            self.waiting_on = None
             out["answer"] = response.get("text", "")
             out["timed_out"] = False
         except TimeoutError:
+            self.waiting_on = None
+            if parkable:
+                self._park(ui_element, rid, "no answer within the input timeout")
             out["answer"] = "[No response — timed out]"
             out["timed_out"] = True
 

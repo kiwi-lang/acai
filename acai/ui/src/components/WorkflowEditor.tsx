@@ -52,6 +52,8 @@ import {
   listToolNamespaces,
   validateWorkflow,
   validateWorkflowSpec,
+  workflowToPython,
+  workflowFromPython,
   type WorkflowSummary,
   type WorkflowSpec,
   type NodeTypeDef,
@@ -1169,6 +1171,43 @@ interface PropPanelProps {
   onDelete: (id: string) => void;
 }
 
+/* Loop variable names, edited as "a, b" and stored as a list (committed on blur / Enter). */
+const VarsInput: FC<{ value: unknown; onChange: (v: string[]) => void }> = ({ value, onChange }) => {
+  const toText = (v: unknown) => (Array.isArray(v) ? v.join(', ') : String(v || ''));
+  const [text, setText] = useState(toText(value));
+  useEffect(() => { setText(toText(value)); }, [value]);
+  const commit = () => onChange(loopVarList(text));
+  return (
+    <Input size="sm" value={text} placeholder="history, count"
+      onChange={e => setText(e.target.value)} onBlur={commit}
+      onKeyDown={e => { if (e.key === 'Enter') commit(); }}
+      bg="#222" borderColor={C.border} fontSize="xs" fontFamily="monospace" />
+  );
+};
+
+const PY_KEYWORDS = new Set(['and', 'or', 'not', 'in', 'is', 'if', 'else', 'for', 'True', 'False', 'None', 'lambda']);
+const EXPR_FUNCTIONS = new Set(['len', 'str', 'int', 'float', 'bool', 'abs', 'min', 'max', 'round', 'sum', 'any',
+  'all', 'sorted', 'list', 'dict', 'range', 'enumerate', 'zip', 'isinstance', 'json_dumps', 'json_loads']);
+
+/* Free names of a Python expression (its input pins); the server has the exact rule. */
+function expressionNames(expr: string): string[] {
+  const code = expr.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g, '""');
+  const bound = new Set(Array.from(code.matchAll(/\bfor\s+([A-Za-z_]\w*)\s+in\b/g)).map(m => m[1]));
+  const out: string[] = [];
+  for (const m of code.matchAll(/(\.\s*)?\b([A-Za-z_]\w*)\b/g)) {
+    const name = m[2];
+    if (m[1] || PY_KEYWORDS.has(name) || EXPR_FUNCTIONS.has(name) || bound.has(name)) continue;
+    if (name === 'value' || out.includes(name)) continue;
+    out.push(name);
+  }
+  return out;
+}
+
+function loopVarList(v: unknown): string[] {
+  return (Array.isArray(v) ? v.map(String) : String(v || '').split(/[\s,]+/))
+    .map(x => x.trim()).filter(x => /^[A-Za-z_]\w*$/.test(x) && !['index', 'iterations', 'continue'].includes(x));
+}
+
 const PropPanel: FC<PropPanelProps> = ({ node, onUpdate, onDelete }) => {
   const data = node.data || {};
   const ntype = node.type || '';
@@ -1256,9 +1295,90 @@ const PropPanel: FC<PropPanelProps> = ({ node, onUpdate, onDelete }) => {
           <Text fontSize="13px" color={C.muted}>Variables: input, len</Text>
         </>
       )}
+      {ntype === 'expression' && (
+        <>
+          {field('Expression', 'expression', { placeholder: "n + 1   ·   'DONE' in text[:40]", mono: true, rows: 2 })}
+          <Text fontSize="13px" color={C.muted}>
+            Every name becomes an input pin; the result is on value. Computed when read (no exec wires).
+          </Text>
+        </>
+      )}
+      {ntype === 'loop_start' && (
+        <>
+          <div style={{ marginBottom: 8 }}>
+            <div style={{ fontSize: 14, color: C.muted, marginBottom: 2 }}>Loop variables</div>
+            <VarsInput value={(data as any).vars} onChange={v => onUpdate(node.id, { ...data, vars: v })} />
+          </div>
+          {field('Max iterations', 'max_iterations', { placeholder: '10' })}
+          <Text fontSize="13px" color={C.muted}>
+            Each variable has a start value (left) and its current value (right). Its Loop End sets the next
+            values; while continue is true the body runs again.
+          </Text>
+        </>
+      )}
+      {ntype === 'loop_end' && (
+        <>
+          {field('Loop Start node', 'loop', { placeholder: 'id of its Loop Start' })}
+          <Text fontSize="13px" color={C.muted}>
+            Next values in, final values out. break ends the loop now; done runs after the last round.
+          </Text>
+        </>
+      )}
+      {!NO_RUN_SETTINGS.has(ntype) && (
+        <Box borderTop={`1px solid ${C.border}`} pt={2} mt={1}>
+          <Text fontWeight="bold" fontSize="xs" color={C.text} mb={1}>Run settings</Text>
+          <div style={{ marginBottom: 8 }}>
+            <div style={{ fontSize: 14, color: C.muted, marginBottom: 2 }}>On error</div>
+            <HStack gap={1}>
+              {['stop', 'continue', 'branch'].map(mode => {
+                const cur = String((data as any).on_error || 'stop');
+                return (
+                  <Button key={mode} size="xs" variant="outline" flex={1}
+                    bg={cur === mode ? C.red + '22' : 'transparent'}
+                    borderColor={cur === mode ? C.red : C.border}
+                    color={cur === mode ? C.text : C.muted}
+                    onClick={() => {
+                      const next: Record<string, unknown> = { ...data, on_error: mode };
+                      if (mode === 'stop') delete next.on_error;
+                      onUpdate(node.id, next);
+                    }}
+                    _hover={{ bg: '#333' }} fontSize="13px">{mode}</Button>
+                );
+              })}
+            </HStack>
+            <Text fontSize="12px" color={C.muted} mt={1}>
+              continue: go on with an error output; branch: adds an error exec pin
+            </Text>
+          </div>
+          {field('Retries', 'retries', { placeholder: '0' })}
+          {field('Retry delay (s, doubles)', 'retry_delay', { placeholder: '1' })}
+          {field('Fallback providers', 'fallback_providers', { placeholder: 'provider-a, provider-b' })}
+          {field('Provider (side task)', 'provider', { placeholder: 'the run\'s provider' })}
+          {field('Provider model', 'provider_model', { placeholder: 'optional' })}
+        </Box>
+      )}
     </VStack>
   );
 };
+
+/** Pins the run settings add (mirrors ``nodes.settings_pins``). */
+function settingsPins(data: Record<string, unknown>): PinDef[] {
+  const mode = String(data.on_error || '');
+  const pins: PinDef[] = [];
+  if (mode === 'branch') {
+    pins.push({ id: 'exec_error', label: 'error', color: '#c45555', side: 'right',
+      kind: 'exec', pin_type: 'exec', optional: true } as PinDef);
+  }
+  if (mode === 'branch' || mode === 'continue') {
+    pins.push({ id: 'data_error', label: 'error', color: '#c45555', side: 'right',
+      kind: 'data', pin_type: 'string', optional: true } as PinDef);
+  }
+  return pins;
+}
+
+/** Nodes the run settings do not apply to (run by the executor itself). */
+const NO_RUN_SETTINGS = new Set(['start', 'output', 'for_each', 'parallel', 'parallel_for_each',
+  'loop_start', 'loop_end', 'expression']);
 
 /* ================================================================== */
 /*  Connection validation                                              */
@@ -1361,6 +1481,10 @@ const WorkflowEditor: FC = () => {
   /* Validation */
   const [validationErrors, setValidationErrors] = useState<Diagnostic[]>([]);
   const [showValidation, setShowValidation] = useState(false);
+  const [showCode, setShowCode] = useState(false);
+  const [codeText, setCodeText] = useState('');
+  const [codeError, setCodeError] = useState('');
+  const [codeDirty, setCodeDirty] = useState(false);
 
   const handleRfInit = useCallback((instance: ReactFlowInstance) => {
     setRfInstance(instance);
@@ -1551,9 +1675,45 @@ const WorkflowEditor: FC = () => {
     return m;
   }, [validationErrors]);
 
-  const computeDynamicPins = useCallback((n: Node): PinDef[] => {
+  const computeDynamicPins = useCallback((n: Node): PinDef[] =>
+    [...computeTypePins(n), ...settingsPins((n.data || {}) as Record<string, unknown>)],
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [toolDefs, replyTypeFieldsMap, edges, nodes]);
+
+  const computeTypePins = (n: Node): PinDef[] => {
     const type = n.type || '';
     const data = (n.data || {}) as Record<string, unknown>;
+    const dataPin = (id: string, label: string, side: 'left' | 'right'): PinDef => ({
+      id, label, color: C.amber, side, kind: 'data' as const, pin_type: 'any', optional: true,
+    });
+    if (type === 'loop_start') {
+      return loopVarList(data.vars).flatMap(v => [
+        dataPin(`data_init_${v}`, `${v} (start)`, 'left'), dataPin(`data_${v}`, v, 'right')]);
+    }
+    if (type === 'loop_end') {
+      const want = String(data.loop || '');
+      const starts = nodes.filter(x => x.type === 'loop_start');
+      const start = want ? starts.find(x => x.id === want) : (starts.length === 1 ? starts[0] : undefined);
+      return loopVarList((start?.data as any)?.vars).flatMap(v => [
+        dataPin(`data_next_${v}`, `${v} (next)`, 'left'), dataPin(`data_${v}`, v, 'right')]);
+    }
+    if (type === 'expression') {
+      return expressionNames(String(data.expression || '')).map(v => dataPin(`data_${v}`, v, 'left'));
+    }
+    if (type === 'parallel') {
+      let count = Number(data.branches) || 2;
+      for (const e of edges) {
+        const h = String(e.sourceHandle || '');
+        if (e.source === n.id && h.startsWith('exec_branch_')) {
+          count = Math.max(count, (parseInt(h.slice(12), 10) || 0) + 1);
+        }
+      }
+      count = Math.max(1, Math.min(count, 16));
+      return Array.from({ length: count }, (_, i) => ({
+        id: `exec_branch_${i}`, label: `branch ${i + 1}`, color: C.white,
+        side: 'right' as const, kind: 'exec' as const, pin_type: 'exec', optional: true,
+      }));
+    }
     if (type === 'skill_call' || type === 'tool_call') {
       const tds = (toolDefs || []) as ToolDefinition[];
       const toolName = String(data.tool || '');
@@ -1589,7 +1749,7 @@ const WorkflowEditor: FC = () => {
       }));
     }
     return [];
-  }, [toolDefs, replyTypeFieldsMap]);
+  };
 
   const enrichedNodes = useMemo(() =>
     nodes.map(n => ({
@@ -1739,6 +1899,16 @@ const WorkflowEditor: FC = () => {
     const defaultData: Record<string, unknown> = { label: _nodeDefMap[type]?.label || type };
     if (type === 'agent' || type === 'agent_call' || type === 'simple_agent' || type === 'background_agent') defaultData.agent = 'default';
     if (type === 'condition') defaultData.expression = 'True';
+    if (type === 'expression') defaultData.expression = '';
+    if (type === 'loop_start') {
+      // a Loop Start comes with its Loop End
+      const startId = nid();
+      defaultData.vars = []; defaultData.max_iterations = 10;
+      setNodes(nds => [...nds, { id: startId, type, position, data: defaultData },
+        { id: nid(), type: 'loop_end', position: { x: position.x + 600, y: position.y },
+          data: { label: 'Loop End', loop: startId } }]);
+      return;
+    }
     if (type === 'start') { defaultData.preview_message = 'Hello!'; }
     if (type === 'fetch_conversation') { defaultData.conversation_id = ''; defaultData.debug = true; }
     if (type === 'reply_type') { defaultData.fields = '[]'; }
@@ -1816,6 +1986,24 @@ const WorkflowEditor: FC = () => {
     setShowValidation(true);
   }, [workflowId, buildSpec, handleSave]);
 
+  /* Python view of the graph */
+  const refreshCode = useCallback(async () => {
+    setCodeError('');
+    try {
+      const { code } = await workflowToPython(buildSpec());
+      setCodeText(code);
+      setCodeDirty(false);
+    } catch (err) {
+      setCodeError(String((err as Error).message || err));
+    }
+  }, [buildSpec]);
+
+  const toggleCode = useCallback(() => {
+    const next = !showCode;
+    setShowCode(next);
+    if (next) refreshCode();
+  }, [showCode, refreshCode]);
+
   /* Load */
   const loadSpec = useCallback((spec: any) => {
     setWorkflowId(spec.id || '');
@@ -1857,6 +2045,20 @@ const WorkflowEditor: FC = () => {
   const reloadWorkflow = useCallback(() => {
     if (workflowId) handleLoad(workflowId);
   }, [workflowId, handleLoad]);
+
+
+  const applyCode = useCallback(async () => {
+    setCodeError('');
+    try {
+      const result = await workflowFromPython(codeText);
+      loadSpec(result.spec);
+      setValidationErrors(result.diagnostics || []);
+      setShowValidation((result.diagnostics || []).length > 0);
+      setCodeDirty(false);
+    } catch (err) {
+      setCodeError(String((err as Error).message || err));
+    }
+  }, [codeText, loadSpec]);
 
   /* Auto-load workflow from URL param */
   const initialLoadDone = useRef(false);
@@ -2259,8 +2461,61 @@ const WorkflowEditor: FC = () => {
                 color={showBuildChat ? C.amber : C.muted} _hover={{ bg: '#333' }} fontSize="14px">
                 <HStack gap={1}><BuildIcon /><Text>{showBuildChat ? 'Hide Build' : 'Build'}</Text></HStack>
               </Button>
+              <Button size="xs" variant="ghost" onClick={toggleCode}
+                color={showCode ? C.cyan : C.muted} _hover={{ bg: '#333' }} fontSize="14px"
+                title="The graph as Python (acai.tasks.dsl); edit and apply to rebuild the graph">
+                {showCode ? 'Hide Python' : '{ } Python'}
+              </Button>
             </HStack>
           </Panel>
+          {showCode && (
+            <Panel position="top-right" style={{ width: 'min(46vw, 640px)', height: 'calc(100% - 70px)' }}>
+              <Box h="100%" display="flex" flexDirection="column" bg="#1b1b1bf2"
+                border={`1px solid ${C.border}`} borderRadius="4px" p={2}>
+                <HStack justify="space-between" mb={1}>
+                  <Text fontSize="13px" color={C.muted}>
+                    Python {codeDirty ? '(edited)' : ''} · interpreted on the server, never run
+                  </Text>
+                  <HStack gap={1}>
+                    <Button size="xs" variant="outline" onClick={refreshCode}
+                      title="Regenerate from the graph (drops edits)">From graph</Button>
+                    <Button size="xs" onClick={applyCode} disabled={!codeDirty}
+                      title="Rebuild the graph from this code">Apply to graph</Button>
+                    <Button size="xs" variant="ghost" onClick={() => setShowCode(false)}
+                      color={C.muted}>Close</Button>
+                  </HStack>
+                </HStack>
+                {codeError && (
+                  <Text fontSize="12px" color={C.red} mb={1} whiteSpace="pre-wrap">{codeError}</Text>
+                )}
+                <textarea
+                  value={codeText}
+                  spellCheck={false}
+                  onChange={e => { setCodeText(e.target.value); setCodeDirty(true); }}
+                  onKeyDown={e => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); applyCode(); }
+                    if (e.key === 'Tab') {
+                      e.preventDefault();
+                      const t = e.currentTarget;
+                      const { selectionStart: a, selectionEnd: b } = t;
+                      const v = t.value.slice(0, a) + '    ' + t.value.slice(b);
+                      setCodeText(v); setCodeDirty(true);
+                      requestAnimationFrame(() => { t.selectionStart = t.selectionEnd = a + 4; });
+                    }
+                  }}
+                  style={{
+                    flex: 1, width: '100%', resize: 'none', background: '#141414', color: C.text,
+                    border: `1px solid ${C.border}`, borderRadius: 3, padding: 8,
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12,
+                    lineHeight: 1.45, whiteSpace: 'pre', overflow: 'auto', outline: 'none',
+                  }}
+                />
+                <Text fontSize="11px" color={C.muted} mt={1}>
+                  Ctrl+Enter applies. Export / import files: acai workflow export|import.
+                </Text>
+              </Box>
+            </Panel>
+          )}
           {isBuiltin && !devMode && (
             <Panel position="top-center">
               <div style={{

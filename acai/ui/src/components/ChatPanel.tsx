@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, KeyboardEvent, useLayoutEffect, type ReactNode } from 'react';
 import { Box, VStack, HStack, Text, Textarea, IconButton, Spinner, NativeSelect, Button } from '@chakra-ui/react';
-import { converse, uberConverse, getHistory, listProviders, listAgents, listGraphs, checkInflight, getContextStats, fetchAllModels, getConfig, submitInteractionInput, sendFeedback, type SSEStream, type GraphDef } from '../services/api';
+import { converse, uberConverse, getHistory, listProviders, listAgents, listGraphs, checkInflight, getContextStats, fetchAllModels, getConfig, submitInteractionInput, sendFeedback, steerConversation, cancelConversationRun, type SSEStream, type GraphDef } from '../services/api';
 import { useAgentSocket } from '../contexts/WebSocketContext';
 import type { AgentDef, AgentMessage, ModelEntry, Provider, UIElement } from '../services/types';
 import { AudioPlayer, type AudioChunk, type PlayerState, type AudioProgress } from '../services/audioPlayer';
@@ -299,6 +299,8 @@ const ChatPanel = ({
     const audioPlayerRef = useRef<AudioPlayer | null>(null);
     const [audioVolume, setAudioVolume] = useState(1.0);
     const convIdRef = useRef<string | null>(conversationId);
+    // While a turn runs, a message steers it (or answers its question).
+    const canSteer = isLoading && !!convIdRef.current && mode !== 'uber' && !ephemeral;
     const justCreatedRef = useRef(false);
 
     const initialProviderRef = useRef(initialProvider);
@@ -988,7 +990,26 @@ const ChatPanel = ({
 
     const handleSend = async (overrideText?: string) => {
         const text = (overrideText ?? input).trim();
-        if (!text || isLoading || externalDisabled) return;
+        if (!text || externalDisabled) return;
+        if (isLoading) {
+            // A turn is running: answer its question, or steer it.
+            if (!canSteer) return;
+            if (!overrideText) {
+                setInput('');
+                if (textareaRef.current) textareaRef.current.style.height = 'auto';
+            }
+            if (isWaitingForInput) {
+                await handleInteractionReply(text);
+                return;
+            }
+            setMessages(prev => [...prev, { role: 'user', content: text }]);
+            try {
+                await steerConversation(convIdRef.current || '', text);
+            } catch (err) {
+                setMessages(prev => [...prev, { role: 'system' as const, content: `Could not steer: ${(err as Error).message}` }]);
+            }
+            return;
+        }
 
         if (!overrideText) {
             if (document.activeElement === textareaRef.current) {
@@ -1252,10 +1273,12 @@ const ChatPanel = ({
                                     } else if (msg.name === 'interaction_confirm') {
                                         elType = 'confirm';
                                         question = args.message || '';
-                                        options = [
-                                            { id: 'yes', label: args.confirm_label || 'Yes' },
-                                            { id: 'no', label: args.deny_label || 'No' },
-                                        ];
+                                        options = Array.isArray(args.options) && args.options.length
+                                            ? args.options
+                                            : [
+                                                { id: 'yes', label: args.confirm_label || 'Yes' },
+                                                { id: 'no', label: args.deny_label || 'No' },
+                                            ];
                                     } else if (msg.name === 'interaction_notify') {
                                         elType = 'notify';
                                         question = args.message || '';
@@ -1741,8 +1764,8 @@ const ChatPanel = ({
                                 value={input}
                                 onChange={handleChange}
                                 onKeyDown={handleKeyDown}
-                                placeholder={customPlaceholder || "Ask or instruct..."}
-                                disabled={isLoading || externalDisabled}
+                                placeholder={canSteer ? 'Steer the running turn…' : (customPlaceholder || "Ask or instruct...")}
+                                disabled={(isLoading && !canSteer) || externalDisabled}
                                 rows={1} resize="none"
                                 bg="var(--bg-card)" border="1px solid" borderColor="var(--border-secondary)"
                                 _focus={{ borderColor: 'var(--accent)', boxShadow: 'none' }}
@@ -1754,7 +1777,7 @@ const ChatPanel = ({
                             <IconButton
                                 aria-label="Send"
                                 onMouseDown={(e) => { e.preventDefault(); handleSend(); }}
-                                disabled={isLoading || externalDisabled || !input.trim()}
+                                disabled={(isLoading && !canSteer) || externalDisabled || !input.trim()}
                                 colorScheme="green" size="sm" borderRadius="lg"
                                 type="button" tabIndex={-1}>
                                 <SendIcon size={18} />
@@ -1772,8 +1795,8 @@ const ChatPanel = ({
                                     value={input}
                                     onChange={handleChange}
                                     onKeyDown={handleKeyDown}
-                                    placeholder={customPlaceholder || "Describe what you want to build..."}
-                                    disabled={isLoading || externalDisabled}
+                                    placeholder={canSteer ? 'Steer the running turn… (taken at its next tool round)' : (customPlaceholder || "Describe what you want to build...")}
+                                    disabled={(isLoading && !canSteer) || externalDisabled}
                                     rows={1} resize="none"
                                     border="none"
                                     _focus={{ outline: 'none', boxShadow: 'none' }}
@@ -1785,12 +1808,23 @@ const ChatPanel = ({
                             <IconButton
                                 aria-label="Send message"
                                 onMouseDown={(e) => { e.preventDefault(); handleSend(); }}
-                                disabled={isLoading || externalDisabled || !input.trim()}
+                                disabled={(isLoading && !canSteer) || externalDisabled || !input.trim()}
                                 colorScheme="green" size="lg" borderRadius="xl"
                                 h="50px" w="50px" flexShrink={0}
                                 type="button" tabIndex={-1}>
                                 <SendIcon />
                             </IconButton>
+                            {isLoading && convIdRef.current && mode !== 'uber' && (
+                                <IconButton
+                                    aria-label="Stop"
+                                    title="Stop the running turn"
+                                    onMouseDown={(e) => { e.preventDefault(); cancelConversationRun(convIdRef.current || '').catch(() => {}); }}
+                                    variant="outline" size="lg" borderRadius="xl"
+                                    h="50px" w="50px" flexShrink={0}
+                                    type="button" tabIndex={-1}>
+                                    <Box w="14px" h="14px" bg="var(--text-secondary)" borderRadius="2px" />
+                                </IconButton>
+                            )}
                         </>
                     )}
                 </HStack>

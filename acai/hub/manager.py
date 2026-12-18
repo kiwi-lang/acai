@@ -161,6 +161,14 @@ def records(workspace: str) -> list[dict]:
             if _same_process(rec):
                 out.append(rec)
             else:
+                if rec.get("container"):
+                    # its ``podman run`` client is gone, the container (under conmon) may not be:
+                    # nothing else knows about it, and it still holds the server's memory
+                    from acai.provider.server import stop_container
+
+                    log.warning("hub: %s's process is gone, removing its container %s",
+                                rec.get("name"), rec["container"])
+                    stop_container(rec["container"], rec.get("container_runtime", "podman"), kill=True)
                 _remove_files(workspace, rec.get("name", name[:-5]))
     return out
 

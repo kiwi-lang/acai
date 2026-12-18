@@ -227,3 +227,62 @@ class TestWorkerInfo:
         assert d["capabilities"] == {"model": "qwen3"}
         assert d["status"] == "idle"
         assert d["current_task"] == ""
+
+
+class TestConcurrency:
+    def test_slots_default_and_capability(self):
+        lb = LoadBalancer(concurrency=4)
+        a = lb.get(lb.register("http://a/worker"))
+        b = lb.get(lb.register("http://b/worker", {"concurrency": 2}))
+        assert (a.slots, b.slots) == (4, 2)
+        assert a.to_dict()["slots"] == 4 and a.to_dict()["active"] == 0
+
+    @pytest.mark.asyncio
+    async def test_runs_share_a_worker_up_to_its_slots(self):
+        lb = LoadBalancer(concurrency=3)
+        wid = lb.register("http://a/worker")
+        inside, peak = 0, 0
+        release = asyncio.Event()
+
+        async def run():
+            nonlocal inside, peak
+            async with lb.acquire(timeout=5):
+                inside += 1
+                peak = max(peak, inside)
+                await release.wait()
+                inside -= 1
+
+        tasks = [asyncio.create_task(run()) for _ in range(5)]
+        await asyncio.sleep(0.05)
+        w = lb.get(wid)
+        assert inside == 3 and w.active == 3 and w.status == WorkerStatus.BUSY
+        release.set()
+        await asyncio.gather(*tasks)
+        assert peak == 3 and w.active == 0 and w.status == WorkerStatus.IDLE
+
+    @pytest.mark.asyncio
+    async def test_set_concurrency_lets_waiters_in(self):
+        lb = LoadBalancer(concurrency=1)
+        wid = lb.register("http://a/worker")
+        own = lb.register("http://b/worker", {"concurrency": 1})
+        async with lb.acquire(), lb.acquire():   # both workers full
+            waiter = asyncio.create_task(lb.acquire(timeout=5).__aenter__())
+            await asyncio.sleep(0.05)
+            assert not waiter.done()
+            assert lb.set_concurrency(2) == 2
+            await asyncio.wait_for(waiter, 3)
+            assert lb.get(wid).slots == 2 and lb.get(own).slots == 1
+            assert lb.get(wid).active == 2
+            lb.release(wid)
+
+    def test_least_loaded_worker_first(self):
+        lb = LoadBalancer(concurrency=4)
+        a = lb.register("http://a/worker")
+        b = lb.register("http://b/worker")
+        picks = [lb._try_select().worker_id for _ in range(4)]
+        assert sorted(picks) == sorted([a, a, b, b])
+
+    def test_bad_values_mean_one(self):
+        lb = LoadBalancer(concurrency=0)
+        assert lb.concurrency == 1
+        assert lb.set_concurrency("x") == 1

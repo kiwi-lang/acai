@@ -1,9 +1,10 @@
-import { FC, ReactNode, useState } from 'react';
+import { FC, ReactNode, useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { IconButton, Box, VStack, HStack, Text, Button, Image } from '@chakra-ui/react';
 import { ColorModeButton } from '../components/ui/color-mode';
 import { useAgentSocket } from '../contexts/WebSocketContext';
 import TelemetryDisplay from '../components/TelemetryDisplay';
+import { approvalsSummary } from '../services/api';
 import './Layout.css';
 
 const HamburgerIcon = () => (
@@ -108,6 +109,20 @@ const ImproveIcon = () => (
   </svg>
 );
 
+const ApprovalsIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+    <polyline points="9 12 11 14 15 10" />
+  </svg>
+);
+
+const AutomationIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <circle cx="12" cy="12" r="9" />
+    <polyline points="12 7 12 12 15 14" />
+  </svg>
+);
+
 const MemoryIcon = () => (
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
     <ellipse cx="12" cy="5" rx="8" ry="3" />
@@ -134,6 +149,8 @@ const SettingsIcon = () => (
 const navItems = [
   { id: 'home', name: 'Home', path: '/', icon: HomeIcon, color: 'green' },
   { id: 'conversations', name: 'Conversations', path: '/conversations', icon: ChatIcon, color: 'blue' },
+  { id: 'approvals', name: 'Approvals', path: '/approvals', icon: ApprovalsIcon, color: 'yellow' },
+  { id: 'automation', name: 'Automation', path: '/automation', icon: AutomationIcon, color: 'purple' },
   { id: 'projects', name: 'Projects', path: '/projects', icon: ProjectsIcon, color: 'orange' },
   { id: 'agents', name: 'Agents', path: '/agents', icon: AgentsIcon, color: 'teal' },
   { id: 'knowledge', name: 'Knowledge', path: '/knowledge', icon: KnowledgeIcon, color: 'cyan' },
@@ -160,6 +177,17 @@ const Layout: FC<LayoutProps> = ({ children }) => {
   const navigate = useNavigate();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const { capabilities } = useAgentSocket();
+  const [pendingApprovals, setPendingApprovals] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    const poll = () => approvalsSummary()
+      .then(s => { if (alive) setPendingApprovals(s.pending); })
+      .catch(() => {});
+    poll();
+    const t = setInterval(poll, 10000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
 
   const handleNewChat = () => {
     navigate('/');
@@ -279,6 +307,13 @@ const Layout: FC<LayoutProps> = ({ children }) => {
                     >
                       {item.name}
                     </Text>
+                    {item.id === 'approvals' && pendingApprovals > 0 && (
+                      <Box ml="auto" px={1.5} minW="18px" textAlign="center" borderRadius="full"
+                        bg="yellow.500" color="black" fontSize="10px" fontWeight="bold"
+                        title={`${pendingApprovals} run(s) waiting for an answer`}>
+                        {pendingApprovals}
+                      </Box>
+                    )}
                   </HStack>
                 </Link>
               );

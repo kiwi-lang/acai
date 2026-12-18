@@ -52,6 +52,16 @@ def _is_rootless(runtime: str) -> bool:
         return os.getuid() != 0
 
 
+def _host_package_dir() -> str:
+    """The directory of the acai package this server runs from.
+
+    Derived from this file: ``acai.__file__`` is None when a stray
+    ``site-packages/acai`` directory makes ``acai`` a namespace package.
+    """
+    here = os.path.abspath(__file__)  # <pkg>/worker/sandbox/container.py
+    return os.path.dirname(os.path.dirname(os.path.dirname(here)))
+
+
 def _find_repo_root() -> str | None:
     """Walk up from this file to find the directory containing ``Containerfile``."""
     d = os.path.dirname(os.path.abspath(__file__))
@@ -242,6 +252,10 @@ class ContainerSandbox(Sandbox):
             "-v", f"{abs_path}:{abs_path}",
             "-w", abs_path,
         ]
+        # The image bakes in a copy of acai (editable install at /opt/acai)
+        # that is only built once: mount the host's package over it read-only
+        # so the sandbox serves the same tools as the server calling it.
+        cmd += ["-v", f"{_host_package_dir()}:/opt/acai/acai:ro"]
 
         if self.rootless:
             cmd += ["--userns=keep-id"]

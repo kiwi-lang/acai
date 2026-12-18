@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from acai.orchestrator.approvals import RunParked, apply_answer
 from acai.orchestrator.input_queue import InputQueue
 from acai.tasks.nodes_hitl import (
     ApproveNode,
@@ -52,8 +53,32 @@ class TestAskUser:
                 raise TimeoutError
 
         g = make_graph(graph_deps, conversation=conv.id, input_queue=SlowQueue())
+        # A stored conversation parks: the question waits on the Approvals page.
+        with pytest.raises(RunParked) as info:
+            await run_node(AskUserNode(), g, data={"question": "?"})
+        assert info.value.request_id == "ask-n1"
+        assert "timeout" in info.value.reason
+
+    async def test_timeout_without_a_stored_conversation(self, graph_deps):
+        class SlowQueue:
+            async def wait_for_input(self, conv_id, request):
+                raise TimeoutError
+
+        g = make_graph(graph_deps, conversation="ephemeral-x", input_queue=SlowQueue())
         r = await run_node(AskUserNode(), g, data={"question": "?"})
         assert r["out"]["timed_out"] is True and "timed out" in r["out"]["answer"]
+
+    async def test_headless_without_default_parks(self, graph_deps, chat_store):
+        conv = chat_store.create(title="ask parked")
+        g = make_graph(graph_deps, conversation=conv.id)
+        with pytest.raises(RunParked):
+            await run_node(AskUserNode(), g, data={"question": "Colour?"})
+
+    async def test_preset_answer_is_used(self, graph_deps):
+        g = make_graph(graph_deps)
+        g.preset_answers["ask-n1"] = "green"
+        r = await run_node(AskUserNode(), g, data={"question": "Colour?", "default": "x"})
+        assert r["out"] == {"answer": "green", "timed_out": False} and not g.preset_answers
 
 
 @pytest.mark.asyncio
@@ -152,22 +177,55 @@ class TestPauseResume:
         assert work["_variables"]["seen"] == "restored"
         assert chat_store.load_checkpoint(conv.id) is None
 
+    async def _collect_until_parked(self, g, work):
+        events = []
+        with pytest.raises(RunParked):
+            async for ev in g.run(work):
+                events.append(ev)
+        return events
+
     async def test_paused_state_of_other_workflow_dropped(self, graph_deps, chat_store):
         conv = chat_store.create(title="other")
         chat_store.save_checkpoint(conv.id, {"workflow_resume": {"workflow_id": "else",
                                                                  "node_id": "a"}})
         g = make_graph(graph_deps, conversation=conv.id)
-        events = await collect(g, {"workflow_spec": self._spec(), "message": "go"})
+        events = await self._collect_until_parked(
+            g, {"workflow_spec": self._spec(), "message": "go"})
         assert "workflow_resume" not in types(events)
-        assert chat_store.load_checkpoint(conv.id) is None
+        # the stale state is gone; the run parked at its own Approve node
+        state = chat_store.load_checkpoint(conv.id)["workflow_resume"]
+        assert (state["workflow_id"], state["node_id"]) == ("pause-wf", "a")
 
     async def test_paused_at_missing_node_dropped(self, graph_deps, chat_store):
         conv = chat_store.create(title="gone")
         chat_store.save_checkpoint(conv.id, {"workflow_resume": {"workflow_id": "pause-wf",
                                                                  "node_id": "deleted"}})
         g = make_graph(graph_deps, conversation=conv.id)
-        events = await collect(g, {"workflow_spec": self._spec(), "message": "go"})
+        events = await self._collect_until_parked(
+            g, {"workflow_spec": self._spec(), "message": "go"})
         assert "workflow_resume" not in types(events)
+
+    async def test_parks_headless_then_resumes_with_the_answer(self, graph_deps, chat_store):
+        conv = chat_store.create(title="park")
+        g = make_graph(graph_deps, conversation=conv.id)
+        await self._collect_until_parked(g, {"workflow_spec": self._spec(), "message": "go"})
+        state = chat_store.load_checkpoint(conv.id)["workflow_resume"]
+        assert state["request_id"] == "approve-a"
+
+        assert apply_answer(chat_store, conv.id, "yes")
+        g2 = make_graph(graph_deps, conversation=conv.id)   # still nobody connected
+        events = await collect(g2, {"workflow_spec": self._spec(), "message": ""})
+        assert types(events)[:2] == ["workflow_start", "workflow_resume"]
+        assert any(e["event_type"] == "print" and e["data"]["label"] == "Approved" for e in events)
+        assert chat_store.load_checkpoint(conv.id) is None
+
+    async def test_headless_deny_still_denies(self, graph_deps, chat_store):
+        conv = chat_store.create(title="deny")
+        spec = self._spec()
+        spec["nodes"][2]["data"]["headless"] = "deny"
+        g = make_graph(graph_deps, conversation=conv.id)
+        events = await collect(g, {"workflow_spec": spec, "message": "go"})
+        assert any(e["event_type"] == "print" and e["data"]["label"] == "Denied" for e in events)
 
     async def test_live_objects_not_saved(self, graph_deps, chat_store):
         from acai.tasks.dynamic import WorkflowSpec

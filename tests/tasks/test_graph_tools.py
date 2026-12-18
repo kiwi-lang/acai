@@ -281,3 +281,71 @@ class TestPrepareOptions:
         assert p["sampling"]["grammar"]
         names = [c.args[0] for c in g.audit.record.call_args_list]
         assert "options.grammar_with_tools" in names
+
+
+@pytest.mark.asyncio
+class TestParkedApproval:
+    """Nobody connected: the approval parks; the stored answer resumes it."""
+
+    def _checkpoint(self, chat_store, title, extra_calls=()):
+        conv = chat_store.create(title=title)
+        calls = [{"id": "c1", "type": "function",
+                  "function": {"name": "shell_run", "arguments": '{"cmd": "ls"}'}}]
+        calls += [{"id": cid, "type": "function", "function": {"name": "t", "arguments": "{}"}}
+                  for cid in extra_calls]
+        chat_store.save_checkpoint(conv.id, {
+            "payload": {"messages": [{"role": "user", "content": "go"},
+                                     {"role": "assistant", "content": "", "tool_calls": calls}]},
+            "tool_round": 0,
+            "pending_interaction": {
+                "kind": "approval", "tool_name": "shell_run", "tool_args": {"cmd": "ls"},
+                "call_id": "c1",
+                "ui_element": approval_element("shell_run", {"cmd": "ls"}, "c1")}})
+        return conv
+
+    def _graph(self, graph_deps, conv, sent):
+        g = make_graph(graph_deps, conversation=conv.id)   # no input queue
+        tools = FakeTools({"shell_run": lambda a: "file.txt"}).install(g)
+
+        async def run_with_tools(payload, **kw):
+            sent["payload"] = payload
+            yield {"event_type": "done", "data": {}}
+
+        g._run_with_tools = run_with_tools
+        return g, tools
+
+    async def test_parks_again_without_an_answer(self, graph_deps, chat_store):
+        from acai.orchestrator.approvals import RunParked
+
+        conv = self._checkpoint(chat_store, "parked")
+        g, tools = self._graph(graph_deps, conv, {})
+        with pytest.raises(RunParked) as info:
+            [e async for e in g._resume_from_checkpoint()]
+        assert info.value.request_id == "approve-c1" and tools.calls == []
+        assert chat_store.load_checkpoint(conv.id)["pending_interaction"]["call_id"] == "c1"
+
+    async def test_stored_answer_runs_the_tool(self, graph_deps, chat_store):
+        from acai.orchestrator.approvals import apply_answer, pending_question
+
+        conv = self._checkpoint(chat_store, "answered", extra_calls=("c2",))
+        assert pending_question(chat_store, conv.id)["kind"] == "approval"
+        assert apply_answer(chat_store, conv.id, "yes")
+        sent = {}
+        g, tools = self._graph(graph_deps, conv, sent)
+        [e async for e in g._resume_from_checkpoint()]
+        assert tools.calls[0][:2] == ("shell_run", {"cmd": "ls"})
+        msgs = sent["payload"]["messages"]
+        assert msgs[-2] == {"role": "tool", "tool_call_id": "c1", "content": "file.txt"}
+        # the call after the parked one gets a "not run" result
+        assert msgs[-1]["tool_call_id"] == "c2" and msgs[-1]["content"].startswith("[Not run]")
+
+    async def test_stored_denial_skips_the_tool(self, graph_deps, chat_store):
+        from acai.orchestrator.approvals import apply_answer
+
+        conv = self._checkpoint(chat_store, "denied")
+        apply_answer(chat_store, conv.id, "no")
+        sent = {}
+        g, tools = self._graph(graph_deps, conv, sent)
+        [e async for e in g._resume_from_checkpoint()]
+        assert tools.calls == []
+        assert sent["payload"]["messages"][-1]["content"] == "[Denied by user] no"

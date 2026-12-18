@@ -48,6 +48,13 @@ class StreamTracker:
     # back-compat alias used by stream/push resolution
     conv_for = stream_for
 
+    def finish(self, task_id: str) -> None:
+        """Forget *task_id*; drop its partial text when its stream has no other run."""
+        with self._lock:
+            sid = self._task_to_stream.pop(task_id, None)
+            if sid and sid not in self._task_to_stream.values():
+                self._buffers.pop(sid, None)
+
     # -- pub-sub -----------------------------------------------------------
 
     def push(self, stream_id: str, event: dict) -> None:

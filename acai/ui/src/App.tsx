@@ -20,6 +20,8 @@ import SkillsPage from './components/SkillsPage';
 import ImprovePage from './components/ImprovePage';
 import CatalogPage from './components/CatalogPage';
 import MemoryPage from './components/MemoryPage';
+import ApprovalsPage from './components/ApprovalsPage';
+import AutomationPage from './components/AutomationPage';
 import { ColorModeProvider } from './components/ui/color-mode';
 import { Toaster } from './components/ui/toaster';
 import { AgentSocketProvider } from './contexts/WebSocketContext';
@@ -47,6 +49,8 @@ function App() {
               <Route path="/improve" element={<ImprovePage />} />
               <Route path="/models" element={<CatalogPage />} />
               <Route path="/memory" element={<MemoryPage />} />
+              <Route path="/approvals" element={<ApprovalsPage />} />
+              <Route path="/automation" element={<AutomationPage />} />
               <Route path="/models/:entryName" element={<CatalogPage />} />
               <Route path="/tasks" element={<TasksPage />} />
               <Route path="/workflows" element={<WorkflowEditor />} />

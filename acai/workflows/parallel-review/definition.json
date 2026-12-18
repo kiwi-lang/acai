@@ -1,0 +1,319 @@
+{
+  "id": "parallel-review",
+  "name": "Parallel Review",
+  "description": "Fork / join example: correctness, security and clarity reviewers run side by side (Parallel), then one agent merges their findings into the reply.",
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "label": "Start",
+        "preview_message": "Review: def add(a, b): return a - b"
+      }
+    },
+    {
+      "id": "turn",
+      "type": "append",
+      "position": {
+        "x": 260,
+        "y": 0
+      },
+      "data": {
+        "label": "Turn"
+      }
+    },
+    {
+      "id": "fork",
+      "type": "parallel",
+      "position": {
+        "x": 520,
+        "y": 0
+      },
+      "data": {
+        "label": "Parallel",
+        "branches": 3
+      }
+    },
+    {
+      "id": "correctness",
+      "type": "simple_agent",
+      "position": {
+        "x": 780,
+        "y": -200
+      },
+      "data": {
+        "label": "Correctness",
+        "agent": "default",
+        "stream_mode": "silent",
+        "prompt_template": "Find correctness bugs in: {{context}}. List them tersely; say 'none' if none."
+      }
+    },
+    {
+      "id": "security",
+      "type": "simple_agent",
+      "position": {
+        "x": 780,
+        "y": 0
+      },
+      "data": {
+        "label": "Security",
+        "agent": "default",
+        "stream_mode": "silent",
+        "prompt_template": "Find security problems in: {{context}}. List them tersely; say 'none' if none."
+      }
+    },
+    {
+      "id": "clarity",
+      "type": "simple_agent",
+      "position": {
+        "x": 780,
+        "y": 200
+      },
+      "data": {
+        "label": "Clarity",
+        "agent": "default",
+        "stream_mode": "silent",
+        "prompt_template": "Point out unclear naming or structure in: {{context}}. Tersely; 'none' if none."
+      }
+    },
+    {
+      "id": "notes1",
+      "type": "append",
+      "position": {
+        "x": 1040,
+        "y": -100
+      },
+      "data": {
+        "label": "+ correctness"
+      }
+    },
+    {
+      "id": "notes2",
+      "type": "append",
+      "position": {
+        "x": 1300,
+        "y": -100
+      },
+      "data": {
+        "label": "+ security"
+      }
+    },
+    {
+      "id": "notes3",
+      "type": "append",
+      "position": {
+        "x": 1560,
+        "y": -100
+      },
+      "data": {
+        "label": "+ clarity"
+      }
+    },
+    {
+      "id": "merge",
+      "type": "simple_agent",
+      "position": {
+        "x": 1820,
+        "y": 0
+      },
+      "data": {
+        "label": "Merge",
+        "agent": "default",
+        "prompt_template": "Three reviewers answered (correctness, security, clarity, in that order). Merge their findings into one short review:\n\n{{context}}"
+      }
+    },
+    {
+      "id": "end",
+      "type": "output",
+      "position": {
+        "x": 2080,
+        "y": 0
+      },
+      "data": {
+        "label": "Output"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-start.data_history-turn.data_a",
+      "source": "start",
+      "target": "turn",
+      "sourceHandle": "data_history",
+      "targetHandle": "data_a",
+      "type": "data"
+    },
+    {
+      "id": "e-start.data_message-turn.data_b",
+      "source": "start",
+      "target": "turn",
+      "sourceHandle": "data_message",
+      "targetHandle": "data_b",
+      "type": "data"
+    },
+    {
+      "id": "e-turn.data_result-correctness.data_context",
+      "source": "turn",
+      "target": "correctness",
+      "sourceHandle": "data_result",
+      "targetHandle": "data_context",
+      "type": "data"
+    },
+    {
+      "id": "e-turn.data_result-security.data_context",
+      "source": "turn",
+      "target": "security",
+      "sourceHandle": "data_result",
+      "targetHandle": "data_context",
+      "type": "data"
+    },
+    {
+      "id": "e-turn.data_result-clarity.data_context",
+      "source": "turn",
+      "target": "clarity",
+      "sourceHandle": "data_result",
+      "targetHandle": "data_context",
+      "type": "data"
+    },
+    {
+      "id": "e-turn.data_result-notes1.data_a",
+      "source": "turn",
+      "target": "notes1",
+      "sourceHandle": "data_result",
+      "targetHandle": "data_a",
+      "type": "data"
+    },
+    {
+      "id": "e-correctness.data_response-notes1.data_b",
+      "source": "correctness",
+      "target": "notes1",
+      "sourceHandle": "data_response",
+      "targetHandle": "data_b",
+      "type": "data"
+    },
+    {
+      "id": "e-notes1.data_result-notes2.data_a",
+      "source": "notes1",
+      "target": "notes2",
+      "sourceHandle": "data_result",
+      "targetHandle": "data_a",
+      "type": "data"
+    },
+    {
+      "id": "e-security.data_response-notes2.data_b",
+      "source": "security",
+      "target": "notes2",
+      "sourceHandle": "data_response",
+      "targetHandle": "data_b",
+      "type": "data"
+    },
+    {
+      "id": "e-notes2.data_result-notes3.data_a",
+      "source": "notes2",
+      "target": "notes3",
+      "sourceHandle": "data_result",
+      "targetHandle": "data_a",
+      "type": "data"
+    },
+    {
+      "id": "e-clarity.data_response-notes3.data_b",
+      "source": "clarity",
+      "target": "notes3",
+      "sourceHandle": "data_response",
+      "targetHandle": "data_b",
+      "type": "data"
+    },
+    {
+      "id": "e-notes3.data_result-merge.data_context",
+      "source": "notes3",
+      "target": "merge",
+      "sourceHandle": "data_result",
+      "targetHandle": "data_context",
+      "type": "data"
+    },
+    {
+      "id": "e-start.exec_out-turn.exec_in",
+      "source": "start",
+      "target": "turn",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-turn.exec_out-fork.exec_in",
+      "source": "turn",
+      "target": "fork",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-fork.exec_branch_0-correctness.exec_in",
+      "source": "fork",
+      "target": "correctness",
+      "sourceHandle": "exec_branch_0",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-fork.exec_branch_1-security.exec_in",
+      "source": "fork",
+      "target": "security",
+      "sourceHandle": "exec_branch_1",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-fork.exec_branch_2-clarity.exec_in",
+      "source": "fork",
+      "target": "clarity",
+      "sourceHandle": "exec_branch_2",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-fork.exec_then-notes1.exec_in",
+      "source": "fork",
+      "target": "notes1",
+      "sourceHandle": "exec_then",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-notes1.exec_out-notes2.exec_in",
+      "source": "notes1",
+      "target": "notes2",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-notes2.exec_out-notes3.exec_in",
+      "source": "notes2",
+      "target": "notes3",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-notes3.exec_out-merge.exec_in",
+      "source": "notes3",
+      "target": "merge",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-merge.exec_out-end.exec_in",
+      "source": "merge",
+      "target": "end",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    }
+  ]
+}

@@ -265,6 +265,8 @@ export interface SandboxConfig {
 
 export interface WorkerConfig {
     max_retries: number;
+    /** graph runs a worker runs at once */
+    concurrency: number;
     timeout: number;
     tasks_dir: string;
     host: string;

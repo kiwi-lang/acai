@@ -52,7 +52,26 @@ class TestTrimMessages:
                 {"role": "tool", "tool_call_id": "c1", "content": "r"},
                 {"role": "assistant", "content": "a"}]
         out, _ = trim_messages(msgs, keep_last=2)
-        assert [m["role"] for m in out] == ["system", "assistant"]
+        assert [m["role"] for m in out] == ["system", "user", "assistant"]
+
+    def test_keeps_the_request_in_a_long_tool_loop(self):
+        request = {"role": "user", "content": "do the task"}
+        loop = []
+        for i in range(10):
+            loop += [{"role": "assistant", "content": None, "tool_calls": [tool_call("t")]},
+                     {"role": "tool", "tool_call_id": "c1", "content": f"r{i}"}]
+        out, dropped = trim_messages([SYS, {"role": "user", "content": "old"},
+                                      {"role": "assistant", "content": "a"}, request] + loop,
+                                     keep_last=3)
+        assert out[1] is request
+        assert [m["role"] for m in out] == ["system", "user", "assistant", "tool"]
+        assert dropped == 23 - 3
+
+    def test_token_budget_keeps_the_request(self):
+        request = {"role": "user", "content": "task " * 50}
+        msgs = [SYS, request] + [{"role": "assistant", "content": "x" * 400} for _ in range(10)]
+        out, dropped = trim_messages(msgs, max_tokens=150)
+        assert out[1] is request and dropped >= 9
 
     def test_noop(self):
         out, dropped = trim_messages(_conv(2))

@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
-from acai.orchestrator import transport
+from acai.orchestrator import inbox, transport
+from acai.orchestrator.approvals import (
+    ANSWERED, DISMISSED, FAILED, PENDING, RESUMED, ApprovalStore, apply_answer, pending_question,
+)
 from acai.queue.work import TaskStatus
 from acai.tasks import get_graph, list_graphs
 
@@ -52,6 +56,9 @@ def create_conversations_router(
     lb = deps.load_balancer
     workflows_dir = deps.workflows_dir
     _builtin_wf_dir = deps.builtin_wf_dir
+    approvals = ApprovalStore(config.workspace)
+    #: background resumes (kept so they aren't garbage collected)
+    _resumes: set = set()
 
     def _default_agent_for_project(proj_name: str) -> str:
         pn = (proj_name or "").strip()
@@ -144,13 +151,18 @@ def create_conversations_router(
                     pass
         return graphs
 
-    def _start_converse(data: dict):
+    def _start_converse(data: dict, *, resume: bool = False):
         """Validate a converse request and build its event stream.
 
         Returns ``(events, conversation)`` or an error ``JSONResponse``.
         Shared by the HTTP (SSE / NDJSON) and WebSocket endpoints.
+
+        With *resume* the conversation continues from its checkpoint (an
+        answered parked run): no message, nothing appended, and nobody
+        connected (a new question parks again).
         """
         message = data.get("message", "")
+        requested_graph = data.get("graph", "converse")
         conversation = data.get("conversation", "")
         project = data.get("project", "")
         task_id = data.get("task_id", "")
@@ -194,15 +206,22 @@ def create_conversations_router(
 
         ephemeral = data.get("ephemeral", False)
 
-        if not message:
+        if not message and not resume:
             return JSONResponse({"error": "message is required"}, status_code=400)
+
+        # A turn of this conversation is still running and waits for the
+        # user (they left and came back): the message is the answer.
+        if (not resume and conversation and deps.input_queue is not None
+                and deps.input_queue.has_pending(conversation) is True):
+            deps.input_queue.submit_input(conversation, {"text": message})
+            return None, conversation
 
         if ephemeral:
             import uuid as _uuid
             conversation = conversation or f"ephemeral-{_uuid.uuid4().hex[:12]}"
         elif not conversation:
             meta = chat.create(
-                title=message[:80], project=project,
+                title=(data.get("title") or message)[:80], project=project,
                 task_id=task_id,
                 provider=provider_name, agent=agent_name,
             )
@@ -212,8 +231,26 @@ def create_conversations_router(
         # If so, the user's message is the answer to the pending question —
         # feed it into the checkpoint so the graph resumes correctly.
         _resolved_interaction = None
-        _cp = chat.load_checkpoint(conversation)
-        if isinstance(_cp, dict) and _cp.get("pending_interaction"):
+        _cp = chat.load_checkpoint(conversation) if not resume else None
+        _parked = approvals.pending_for(conversation) if not resume else None
+        _waiting = pending_question(chat, conversation) if not resume else None
+        if resume:
+            pass
+        elif _waiting and _waiting.get("kind") in ("approval", "workflow"):
+            # The message answers the question the run waits on (a tool
+            # approval or an Ask User / Approve node): the graph runs the
+            # approved tool, or continues the workflow, with this answer.
+            apply_answer(chat, conversation, message, _waiting.get("request_id", ""))
+            if _waiting.get("kind") == "workflow":
+                # (an approved tool call's result row follows its call row:
+                # no user row in between)
+                chat.append(conversation, {"role": "user", "content": message})
+            if _parked:
+                approvals.update(_parked["id"], status=ANSWERED, answer=message,
+                                 answered_at=time.time(),
+                                 note="answered in the conversation")
+                _parked = None
+        elif isinstance(_cp, dict) and _cp.get("pending_interaction"):
             _pending = _cp["pending_interaction"]
             # Append tool result to the checkpoint payload
             _cp["payload"]["messages"].append({
@@ -234,6 +271,12 @@ def create_conversations_router(
             # No pending interaction — clear any stale checkpoint and start fresh.
             chat.clear_checkpoint(conversation)
             chat.append(conversation, {"role": "user", "content": message})
+        if _parked:
+            # The conversation moved on: its parked question no longer applies.
+            approvals.update(_parked["id"], status=(ANSWERED if _resolved_interaction else DISMISSED),
+                             answer=message if _resolved_interaction else None,
+                             note="answered in the conversation" if _resolved_interaction
+                             else "the conversation continued without an answer")
 
         model_slug = data.get("model", "")
 
@@ -255,6 +298,7 @@ def create_conversations_router(
         work = {
             "message": message,
             "conversation": conversation,
+            "graph": requested_graph,
             "agent": agent_name,
             "project": project,
             "spec_path": chat._msg_path(conversation),
@@ -316,25 +360,92 @@ def create_conversations_router(
                 tool_registry=tool_registry,
                 audit=audit,
                 task_runner=deps.task_runner,
-                input_queue=deps.input_queue,
+                input_queue=None if resume else deps.input_queue,
             )
 
         events = transport.graph_events(
             lb=lb, make_graph=_make_graph, work=work, audit=audit,
             preamble=preamble, label="converse",
+            on_parked=lambda parked, w: approvals.add(parked, w, route="converse"),
         )
         return events, conversation
 
+    def _steer(conversation: str, message: str):
+        """Queue *message* for the running turn of *conversation* (or None
+        when no turn runs)."""
+        if not (conversation and message and transport.run_active(conversation)):
+            return None
+        waiting = inbox.push(conversation, message)
+        return {"conversation": conversation, "delivery": "steer", "pending": waiting}
+
+    async def _then_queued(events, data: dict, conversation: str):
+        """The turn's events, then a turn for messages steered too late."""
+        ended_ok = False
+        async for ev in events:
+            et = ev.get("event_type")
+            if et == "done":
+                ended_ok = not (ev.get("data") or {}).get("parked")
+            elif et in ("error", "parked"):
+                ended_ok = False
+            yield ev
+        left = inbox.drain(conversation)
+        if not (left and ended_ok):
+            if left:  # the turn failed or parked: keep them for later
+                for item in left:
+                    inbox.push(conversation, item["text"], source=item.get("source", "user"))
+            return
+        text = "\n\n".join(str(i.get("text", "")) for i in left)
+        started = _start_converse({**data, "message": text, "conversation": conversation,
+                                   "delivery": "queue"})
+        if isinstance(started, JSONResponse) or started[0] is None:
+            return
+        async for ev in _then_queued(started[0], data, conversation):
+            yield ev
+
+    @router.post("/conversations/{conv_id}/steer")
+    async def steer_conversation(conv_id: str, request: Request):
+        """Send a message into the running turn (taken at its next tool round)."""
+        message = str((await _json_body(request)).get("message", "")).strip()
+        if not message:
+            return JSONResponse({"error": "message is required"}, status_code=400)
+        steered = _steer(conv_id, message)
+        if steered is None:
+            return JSONResponse({"error": "no turn is running", "conversation": conv_id},
+                                status_code=409)
+        return steered
+
     @router.post("/converse")
     async def agent_converse(request: Request):
-        started = _start_converse(await _json_body(request))
+        data = await _json_body(request)
+        if data.get("delivery") == "steer":
+            steered = _steer(data.get("conversation", ""), str(data.get("message", "")))
+            if steered is not None:
+                return steered
+        started = _start_converse(data)
         if isinstance(started, JSONResponse):
             return started
         events, conversation = started
+        if events is None:
+            # The message answered the question a running turn waits on:
+            # follow that turn.
+            events = transport.follow(tracker, conversation)
+        else:
+            # The run outlives this response: leaving the conversation (or a
+            # reload) only stops the streaming; /stream/{conversation} re-attaches.
+            events = transport.detached(_then_queued(events, data, conversation),
+                                        tracker=tracker, stream_id=conversation)
         return transport.stream_response(
             events, transport.negotiate(request),
             headers={"X-Conversation": conversation},
         )
+
+    @router.post("/conversations/{conv_id}/cancel")
+    def cancel_conversation_run(conv_id: str):
+        """Stop the conversation's running turn."""
+        stopped = transport.cancel_run(conv_id)
+        if deps.input_queue is not None:
+            deps.input_queue.cancel(conv_id, reason="stopped")
+        return {"ok": stopped}
 
     @router.websocket("/converse/ws")
     async def agent_converse_ws(websocket: WebSocket):
@@ -386,6 +497,8 @@ def create_conversations_router(
                     await _send("error", json.loads(started.body))
                     continue
                 events, _conv = started
+                if events is None:   # answered a waiting turn: follow it
+                    events = transport.follow(tracker, _conv)
                 turn = asyncio.create_task(
                     transport.send_ws(websocket, events, seq_start=seq))
                 while not turn.done():
@@ -437,11 +550,120 @@ def create_conversations_router(
             return {"ok": False, "error": "empty response"}
 
         input_queue = deps.input_queue
-        if not input_queue or not input_queue.has_pending(conv_id):
+        if input_queue and input_queue.has_pending(conv_id):
+            input_queue.submit_input(conv_id, {"text": text})
+            return {"ok": True}
+        # The run gave up waiting and parked: answer it and resume.
+        parked = approvals.pending_for(conv_id)
+        if parked is None:
             return {"ok": False, "error": "no pending interaction"}
+        result = _answer_parked(parked, text, note="answered in the conversation")
+        if isinstance(result, JSONResponse):
+            return {"ok": False, "error": json.loads(result.body).get("error", "")}
+        return {"ok": True, "resumed": True, "approval": result["id"]}
 
-        input_queue.submit_input(conv_id, {"text": text})
-        return {"ok": True}
+    # ------------------------------------------------------------------
+    # Approvals: runs parked on a question nobody could answer
+    # ------------------------------------------------------------------
+
+    def _answer_parked(rec: dict, answer: str, note: str = ""):
+        """Store *answer* in the parked run and resume it in the background."""
+        import asyncio
+
+        conv = rec.get("conversation", "")
+        if rec.get("status") != PENDING:
+            return JSONResponse({"error": f"approval is {rec.get('status')}"}, status_code=409)
+        if transport.conversation_busy(conv):
+            return JSONResponse({"error": "the conversation is running; try again when it stops"},
+                                status_code=409)
+        if not apply_answer(chat, conv, answer, rec.get("request_id", "")):
+            approvals.update(rec["id"], status=FAILED,
+                             note="the conversation is no longer waiting on this question")
+            return JSONResponse({"error": "the conversation is no longer waiting on this question"},
+                                status_code=409)
+        origin = rec.get("origin") or {}
+        started = _start_converse({
+            "conversation": conv,
+            "graph": origin.get("graph") or "converse",
+            "agent": origin.get("agent", ""),
+            "project": origin.get("project", ""),
+            "provider": origin.get("provider") or "auto",
+        }, resume=True)
+        if isinstance(started, JSONResponse):
+            approvals.update(rec["id"], status=FAILED, note="could not resume: "
+                             + json.loads(started.body).get("error", ""))
+            return started
+        events, _ = started
+        rec = approvals.update(rec["id"], status=ANSWERED, answer=answer,
+                               answered_at=time.time(), note=note or "answered")
+
+        async def _drain(aid: str):
+            parked_again, error, audit_id = "", "", ""
+            try:
+                async for ev in events:
+                    et, d = ev.get("event_type"), ev.get("data") or {}
+                    if et == "parked":
+                        parked_again = d.get("approval", "")
+                    elif et == "error":
+                        error = str(d.get("message", ""))[:500]
+                    elif et == "audit_complete":
+                        audit_id = d.get("request_id", "")
+            except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {exc}"
+                log.exception("resume of %s failed", aid)
+            if error:
+                approvals.update(aid, status=FAILED, note=f"resume failed: {error}",
+                                 resume_audit=audit_id)
+            else:
+                approvals.update(aid, status=RESUMED, resume_audit=audit_id,
+                                 note=(f"resumed; waiting again ({parked_again})"
+                                       if parked_again else "resumed"))
+
+        task = asyncio.get_running_loop().create_task(_drain(rec["id"]))
+        _resumes.add(task)
+        task.add_done_callback(_resumes.discard)
+        return rec
+
+    @router.get("/approvals")
+    def list_approvals(request: Request):
+        q = request.query_params
+        return approvals.list(q.get("status") or None, conversation=q.get("conversation", ""))
+
+    @router.get("/approvals/summary")
+    def approvals_summary():
+        return {"pending": len(approvals.list(PENDING))}
+
+    @router.get("/approvals/{aid}")
+    def get_approval(aid: str):
+        rec = approvals.get(aid)
+        return rec if rec is not None else JSONResponse({"error": "not found"}, status_code=404)
+
+    @router.post("/approvals/{aid}/answer")
+    async def answer_approval(aid: str, request: Request):
+        """Answer a parked question: ``{"answer": "yes"}`` (or ``{"approve": true}``)."""
+        data = await _json_body(request)
+        rec = approvals.get(aid)
+        if rec is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        answer = data.get("answer")
+        if answer is None and "approve" in data:
+            answer = "yes" if data.get("approve") else "no"
+        answer = str(answer or "").strip()
+        if not answer:
+            return JSONResponse({"error": "answer is required"}, status_code=400)
+        return _answer_parked(rec, answer[:4000], note=str(data.get("note") or "")[:300])
+
+    @router.post("/approvals/{aid}/dismiss")
+    async def dismiss_approval(aid: str, request: Request):
+        """Drop a parked question without resuming its run."""
+        data = await _json_body(request)
+        rec = approvals.get(aid)
+        if rec is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if rec.get("status") != PENDING:
+            return JSONResponse({"error": f"approval is {rec.get('status')}"}, status_code=409)
+        return approvals.update(aid, status=DISMISSED,
+                                note=str(data.get("note") or "dismissed")[:300])
 
     @router.get("/conversations/{conv_id}/inflight")
     def conversation_inflight(conv_id: str):
@@ -455,4 +677,7 @@ def create_conversations_router(
                         return {"inflight": True, "task_id": t.id, "status": t.status}
         return {"inflight": False}
 
+    # for the automation routes (triggers start turns the same way)
+    router.start_converse = _start_converse  # type: ignore[attr-defined]
+    router.then_queued = _then_queued  # type: ignore[attr-defined]
     return router

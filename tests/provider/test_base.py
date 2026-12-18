@@ -103,6 +103,38 @@ class TestParseOpenaiSSE:
         events = list(_parse_openai_sse(resp, split_reasoning=False))
         assert events[0] == ContentToken(text="thinking")
 
+    def test_reasoning_auto_splits_when_there_is_content(self):
+        """Thinking left to the model (Qwen4 thinks by default): the chain of thought is not the reply."""
+        lines = [
+            'data: {"choices": [{"delta": {"reasoning": "The user asks"}}]}',
+            'data: {"choices": [{"delta": {"reasoning": " a yes/no question."}}]}',
+            'data: {"choices": [{"delta": {"content": "no"}}]}',
+            "data: [DONE]",
+        ]
+        events = list(_parse_openai_sse(self._make_response(lines), split_reasoning=None))
+        assert events[:3] == [ReasoningToken(text="The user asks"), ReasoningToken(text=" a yes/no question."),
+                              ContentToken(text="no")]
+        assert isinstance(events[3], StreamDone) and len(events) == 4
+
+    def test_reasoning_auto_falls_back_to_content(self):
+        """auto, reasoning only: the parser filed the answer under reasoning; it is the reply."""
+        lines = [
+            'data: {"choices": [{"delta": {"reasoning": "Hello"}}]}',
+            'data: {"choices": [{"delta": {"reasoning": " there"}}]}',
+            "data: [DONE]",
+        ]
+        events = list(_parse_openai_sse(self._make_response(lines), split_reasoning=None))
+        assert events[-2] == ContentToken(text="Hello there") and isinstance(events[-1], StreamDone)
+
+    def test_reasoning_auto_no_fallback_with_tool_calls(self):
+        lines = [
+            'data: {"choices": [{"delta": {"reasoning": "I should read it"}}]}',
+            'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "read", "arguments": "{}"}}]}}]}',
+            "data: [DONE]",
+        ]
+        events = list(_parse_openai_sse(self._make_response(lines), split_reasoning=None))
+        assert not any(isinstance(e, ContentToken) for e in events)
+
     def test_tool_call_deltas(self):
         lines = [
             'data: {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": ""}}]}}]}',

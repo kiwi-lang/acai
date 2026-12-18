@@ -16,6 +16,7 @@ import type { VersionInfo, GitBackupStatus, TTSVoiceEntry, TTSDownloadProgress }
 import { toaster } from './ui/toaster';
 import type { SystemConfig, SandboxConfig, CIConfig, TTSConfig } from '../services/types';
 
+const WORKER_CONCURRENCY = [1, 2, 4, 8, 16, 32];
 const SANDBOX_TYPES = ['none', 'docker', 'podman', 'firecracker', 'bubblewrap', 'nsjail'];
 
 const SaveButton = ({ busy, onClick }: { busy: boolean; onClick: () => void }) => (
@@ -379,6 +380,22 @@ const SettingsPage = () => {
                         status={sectionStatus.worker || ''}
                     >
                         <HStack gap={3}>
+                            <Box flex={1}>
+                                <Field label="Concurrent runs">
+                                    <NativeSelect.Root size="sm">
+                                        <NativeSelect.Field
+                                            value={String(config.worker.concurrency ?? 8)}
+                                            onChange={e => updateWorker('concurrency', parseInt(e.target.value) || 1)}
+                                            title="Conversation turns, workflow runs and tasks a worker runs at once; the rest wait for a slot. Applies on save."
+                                            {...inputProps}
+                                        >
+                                            {[...new Set([...WORKER_CONCURRENCY, config.worker.concurrency ?? 8])].sort((x, y) => x - y).map(n => (
+                                                <option key={n} value={String(n)} style={{ background: 'var(--option-bg)' }}>{n}</option>
+                                            ))}
+                                        </NativeSelect.Field>
+                                    </NativeSelect.Root>
+                                </Field>
+                            </Box>
                             <Box flex={1}>
                                 <Field label="Max Retries">
                                     <Input type="number" value={config.worker.max_retries} onChange={e => updateWorker('max_retries', parseInt(e.target.value) || 3)} {...inputProps} />

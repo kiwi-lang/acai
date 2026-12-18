@@ -65,18 +65,32 @@ def trim_messages(messages: list[dict], *, max_tokens: int = 0, keep_last: int =
 
     ``keep_last`` keeps at most that many non-system messages;
     ``max_tokens`` then drops more until the estimate fits.  A cut never
-    leaves a ``tool`` message without the assistant call before it.
+    leaves a ``tool`` message without the assistant call before it, and
+    never drops the latest user message: in a long tool loop it is the
+    task being worked on, and a model that loses it starts over (it may
+    then come on top of ``keep_last``).
     """
     system = [m for m in messages if m.get("role") == "system"]
     rest = [m for m in messages if m.get("role") != "system"]
     before = len(rest)
+    request = next((m for m in reversed(rest) if m.get("role") == "user"), None)
+
+    def kept(tail: list[dict]) -> list[dict]:
+        while tail and tail[0].get("role") == "tool":
+            tail = tail[1:]
+        if request is not None and not any(m is request for m in tail):
+            tail = [request] + tail
+        return tail
+
     if keep_last > 0 and len(rest) > keep_last:
         rest = rest[-keep_last:]
+    rest = kept(rest)
     if max_tokens > 0:
-        while rest and estimate_tokens(system + rest) > max_tokens:
-            rest = rest[1:]
-    while rest and rest[0].get("role") == "tool":
-        rest = rest[1:]
+        while estimate_tokens(system + rest) > max_tokens:
+            body = rest[1:] if rest and rest[0] is request else rest
+            if not body or (len(body) == 1 and body[0] is request):
+                break
+            rest = kept(body[1:])
     dropped = before - len(rest)
     if dropped and marker:
         system = system + [{"role": "system", "content": marker}]

@@ -231,11 +231,13 @@ def _mem_total_gib() -> float:
 
 
 def container_memory_gib() -> int:
-    """The container's hard memory limit: ``hub.gpu_memory_max`` of the machine's RAM (0: none).
+    """The server's hard limit on *host* memory: ``hub.gpu_memory_max`` of the machine's RAM (0: none).
 
-    On the GB10 the container's cgroup is charged for the GPU allocations too (weights, KV cache
-    and CUDA graphs show up as its shmem), so ``--memory`` really caps the server: past it, the
-    server fails inside its container instead of pushing the machine into a freeze."""
+    Measured on the GB10 (2026-12-18): CUDA allocations (weights, KV cache) are NOT charged to the
+    cgroup (4 GiB allocated under a 2 GiB MemoryMax). What is charged: the process's host memory
+    (Qwen4's pinned n-gram table, ~31 GiB anon) and the page cache of what it reads (peak ~49 GiB
+    while loading). The GPU side is bounded by the server's own sizing (weights + KV bytes), and
+    memwatch watches the whole machine."""
     return int(memory_cap() * _mem_total_gib())
 
 

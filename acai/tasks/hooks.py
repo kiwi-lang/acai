@@ -64,6 +64,10 @@ class ToolDecision:
     result: str = ""               # tool result to use for skip / deny
     question: str = ""             # prompt shown to the user for ask
     args: dict | None = None       # replacement arguments for allow
+    #: answer buttons for ask (default Approve / Deny)
+    options: list | None = None
+    #: called with the user's answer to an ask (e.g. to save an "always" rule)
+    remember: Any = None
 
     @classmethod
     def allow(cls, args: dict | None = None) -> "ToolDecision":
@@ -83,17 +87,112 @@ class ToolDecision:
 
 
 def tool_call_parts(call: dict) -> tuple[str, dict]:
-    """Return ``(name, args)`` of an OpenAI-style tool call (bad JSON → ``{}``)."""
+    """Return ``(name, args)`` of an OpenAI-style tool call.
+
+    Broken JSON is repaired when it can be (:func:`parse_tool_args`); what
+    cannot be read gives ``{}`` (see :func:`tool_call_args` for the status).
+    """
+    name, args, _ = tool_call_args(call)
+    return name, args
+
+
+def tool_call_args(call: dict) -> tuple[str, dict, str]:
+    """``(name, args, status)``; status is ``ok`` | ``repaired`` | ``invalid``."""
     fn = call.get("function", {}) if isinstance(call, dict) else {}
     name = fn.get("name", "") or ""
-    raw = fn.get("arguments", "{}")
+    args, status = parse_tool_args(fn.get("arguments", "{}"))
+    return name, args, status
+
+
+def parse_tool_args(raw: Any) -> tuple[dict, str]:
+    """Parse tool-call arguments, repairing the usual model mistakes.
+
+    Handles code fences, text around the object, trailing commas, Python
+    literals (single quotes, ``True`` / ``None``), unclosed brackets or
+    strings at the end (a cut-off reply), and an object encoded twice.
+    Returns ``(args, status)`` with status ``ok`` | ``repaired`` | ``invalid``.
+    """
     if isinstance(raw, dict):
-        return name, raw
+        return raw, "ok"
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}, "ok"
+    if not isinstance(raw, str):
+        return {}, "invalid"
     try:
-        args = json.loads(raw or "{}")
+        val = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
-        args = {}
-    return name, args if isinstance(args, dict) else {}
+        val = _repair_json(raw)
+        if isinstance(val, dict):
+            return val, "repaired"
+        return {}, "invalid"
+    if isinstance(val, dict):
+        return val, "ok"
+    if isinstance(val, str):  # '"{\"a\": 1}"': encoded twice
+        inner, status = parse_tool_args(val)
+        return (inner, "repaired") if status != "invalid" else ({}, "invalid")
+    return {}, "invalid"
+
+
+def _repair_json(raw: str) -> Any:
+    import ast
+    import re
+
+    text = raw.strip()
+    fence = re.match(r"^```[a-zA-Z]*\s*(.*?)\s*```$", text, re.S)
+    if fence:
+        text = fence.group(1).strip()
+    start = text.find("{")
+    if start < 0:
+        return None
+    text = text[start:]
+    candidates = [text]
+    end = text.rfind("}")
+    if end >= 0:
+        candidates.append(text[:end + 1])
+    for cand in candidates:
+        for attempt in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+            try:
+                return json.loads(attempt)
+            except (json.JSONDecodeError, TypeError):
+                pass
+            try:
+                val = ast.literal_eval(attempt)
+                if isinstance(val, dict):
+                    return json.loads(json.dumps(val, default=str))
+            except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+                pass
+    return _close_truncated(text)
+
+
+def _close_truncated(text: str) -> Any:
+    """Close the strings and brackets a cut-off reply left open."""
+    stack: list[str] = []
+    in_str = escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack:
+            stack.pop()
+    if not stack and not in_str:
+        return None
+    fixed = text + ('"' if in_str else "")
+    fixed = fixed.rstrip().rstrip(",")
+    if fixed.endswith(":"):
+        fixed += " null"
+    fixed += "".join(reversed(stack))
+    try:
+        return json.loads(fixed)
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -294,21 +393,75 @@ class ApprovalHook(LoopHooks):
         wanted = _RISKY_PERMISSIONS if mode == "risky" else {mode}
         return bool(perms & wanted)
 
+    def _project(self, ctx: HookContext) -> str:
+        work = getattr(ctx.graph, "_last_work", None) or {}
+        return str(work.get("project", "") or "") if isinstance(work, dict) else ""
+
+    def _store(self, ctx: HookContext):
+        from acai.orchestrator.permissions import PermissionStore
+        ws = getattr(getattr(ctx.graph, "config", None), "workspace", "") or ""
+        return PermissionStore(ws) if ws and self.config.get("saved_rules", True) else None
+
+    def _rules(self, ctx: HookContext) -> list:
+        from acai.orchestrator.permissions import Rule
+        rules = [r for r in (Rule.of(x, "config") for x in self.config.get("rules") or [])
+                 if r is not None]
+        store = self._store(ctx)
+        if store is not None:
+            rules.extend(store.rules())
+        return rules
+
+    def _remember(self, ctx: HookContext, tool: str, args: dict, answer: Any) -> None:
+        from acai.orchestrator.permissions import answer_kind, remembered_rules
+        kind = answer_kind(answer)
+        store = self._store(ctx)
+        if not kind or store is None:
+            return
+        action = "allow" if kind == "always" else "deny"
+        for rule in remembered_rules(tool, args, action, project=self._project(ctx)):
+            store.add(rule)
+            log.info("permission rule saved: %s %s %r", action, rule.tool, rule.match)
+
     async def before_tool_execution(self, ctx, call):
+        from acai.orchestrator.permissions import decide
         tool, args = tool_call_parts(call)
-        if not tool or not self.needs_approval(ctx, tool):
+        if not tool:
+            return None
+        d = decide(self._rules(ctx), tool, args, project=self._project(ctx))
+        if d.action == "allow":
+            return None
+        if d.action == "deny":
+            why = d.rule.reason if d.rule and d.rule.reason else (
+                f"blocked by the permission rule {d.rule.tool} {d.rule.match!r}" if d.rule else "")
+            return ToolDecision.deny(why)
+        if d.action != "ask" and not self.needs_approval(ctx, tool):
             return None
         preview = json.dumps(args, ensure_ascii=False)
         if len(preview) > 600:
             preview = preview[:600] + "…"
-        return ToolDecision.ask(f"Allow `{tool}` to run?\n\n{preview}")
+        decision = ToolDecision.ask(f"Allow `{tool}` to run?\n\n{preview}")
+        if self._store(ctx) is not None:
+            decision.options = list(APPROVAL_OPTIONS_ALWAYS)
+            decision.remember = lambda answer, _t=tool, _a=dict(args): self._remember(
+                ctx, _t, _a, answer)
+        return decision
+
+
+#: Approval buttons when answers can be saved as rules.
+APPROVAL_OPTIONS_ALWAYS = (
+    {"id": "yes", "label": "Approve"},
+    {"id": "always", "label": "Always allow"},
+    {"id": "no", "label": "Deny"},
+)
 
 
 class ContextWindowHook(LoopHooks):
     """Context engineering example: shorten old tool results before each call.
 
-    Config: ``keep_recent`` (tool messages left untouched, default 4) and
-    ``max_chars`` (older tool results are cut to this, default 400).
+    Config: ``keep_recent`` (tool messages left untouched, default 4),
+    ``max_chars`` (older tool results are cut to this, default 400) and
+    ``dedupe`` (an older result equal to a later one is replaced by a note,
+    default on).  No model call: this is pruning, not summarizing.
     """
 
     name = "context_window"
@@ -320,6 +473,17 @@ class ContextWindowHook(LoopHooks):
         tool_idx = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "tool"]
         old = tool_idx[:-keep] if keep > 0 else tool_idx
         changed = False
+        if self.config.get("dedupe", True):
+            # an older result identical to a later one says nothing new
+            later: set[str] = set()
+            for i in reversed(tool_idx):
+                content = msgs[i].get("content")
+                if not isinstance(content, str) or len(content) < 200:
+                    continue
+                if content in later and i in old:
+                    msgs[i] = {**msgs[i], "content": "[same output as a later call of this tool]"}
+                    changed = True
+                later.add(content)
         for i in old:
             content = msgs[i].get("content")
             if isinstance(content, str) and len(content) > limit:
@@ -389,6 +553,100 @@ class WorkflowHook(LoopHooks):
         return out.get("result") if isinstance(out.get("result"), str) else None
 
 
+class LoopGuardHook(LoopHooks):
+    """Stop an agent from repeating the same tool call (doom loops).
+
+    A call is the same when its tool and arguments are equal.  After
+    ``warn_after`` identical calls in a row that gave the same result
+    (default 3), the result carries a note asking the model to change
+    approach; after ``block_after`` (default 5) the call is not run and the
+    model gets the note instead (event ``loop_detected``).  Calls whose
+    result changes (polling a job, waiting on a file) are never blocked.
+
+    The tool loop adds this hook by default; ``{"name": "loop_guard",
+    "enabled": false}`` in an agent's hooks turns it off.
+    """
+
+    name = "loop_guard"
+
+    @staticmethod
+    def signature(call: dict) -> str:
+        name, args = tool_call_parts(call)
+        return name + "\x00" + json.dumps(args, sort_keys=True, default=str)
+
+    def _state(self, ctx: HookContext) -> dict:
+        return ctx.state.setdefault("loop_guard", {"sig": "", "result": None, "count": 0})
+
+    async def before_tool_execution(self, ctx, call):
+        st = self._state(ctx)
+        block = int(self.config.get("block_after", 5))
+        if block > 0 and st["sig"] == self.signature(call) and st["count"] >= block - 1:
+            st["count"] += 1
+            name, _ = tool_call_parts(call)
+            ctx.emit("warning", {"kind": "loop_detected", "tool": name, "count": st["count"],
+                                 "message": f"{name} called {st['count']} times with the same "
+                                            "arguments and result; not run"})
+            return ToolDecision.skip(
+                f"[Loop guard] Not run: you called {name} with these exact arguments "
+                f"{st['count'] - 1} times in a row and got the same result each time. "
+                "Use that result, or try a different approach.")
+        return None
+
+    async def after_tool_execution(self, ctx, call, result):
+        st = self._state(ctx)
+        sig = self.signature(call)
+        if result.startswith("[Loop guard]"):
+            return None
+        if sig == st["sig"] and result == st["result"]:
+            st["count"] += 1
+        else:
+            st.update(sig=sig, result=result, count=1)
+        warn = int(self.config.get("warn_after", 3))
+        if warn > 0 and st["count"] >= warn:
+            name, _ = tool_call_parts(call)
+            return (f"{result}\n\n[Loop guard] This is the same result as your last "
+                    f"{st['count'] - 1} identical {name} calls. Do not repeat it: use the "
+                    "result or change approach.")
+        return None
+
+
+class ToolOutputHook(LoopHooks):
+    """Keep long tool results out of the context: spill them to a file.
+
+    A result longer than ``max_chars`` (default 12000) is saved under
+    ``<workspace>/tool-output/`` and replaced by its head and tail with a
+    note; the agent gets a ``tool_output_read(id, offset, limit)`` tool to
+    page through the saved text.  No model call.
+    """
+
+    name = "tool_output"
+
+    async def before_agent_loop(self, ctx, payload):
+        from acai.tasks import tool_output
+
+        tools = list(payload.get("tools") or [])
+        if any((t.get("function") or {}).get("name") == tool_output.TOOL_NAME for t in tools):
+            return None
+        return {**payload, "tools": tools + [tool_output.tool_def()]}
+
+    async def after_tool_execution(self, ctx, call, result):
+        from acai.tasks import tool_output
+
+        name, _ = tool_call_parts(call)
+        limit = int(self.config.get("max_chars", 12000))
+        if name == tool_output.TOOL_NAME or not isinstance(result, str) or len(result) <= limit:
+            return None
+        graph = ctx.graph
+        workspace = getattr(getattr(graph, "config", None), "workspace", "") or ""
+        if not workspace:
+            return None
+        ref = tool_output.spill(workspace, ctx.conversation, result)
+        return tool_output.excerpt(result, ref, limit)
+
+
 register_hook("approval", ApprovalHook)
+register_hook("loop_guard", LoopGuardHook)
+register_hook("tool_output", ToolOutputHook)
+register_hook("permissions", ApprovalHook)  # same hook; reads like a rule set in configs
 register_hook("context_window", ContextWindowHook)
 register_hook("workflow", WorkflowHook)

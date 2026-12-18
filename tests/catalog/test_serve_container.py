@@ -200,3 +200,25 @@ def test_memory_scope_argv(monkeypatch):
     assert srv.memory_scope_argv(0) == [] and srv.memory_scope_argv(None) == []
     monkeypatch.setattr("shutil.which", lambda name: None)
     assert srv.memory_scope_argv(65) == []
+
+
+def test_hub_removes_the_container_of_a_dead_record(tmp_path, monkeypatch):
+    """A ``podman run`` client that died leaves its container running: the hub stops it when it
+    drops the record."""
+    import subprocess as sp
+
+    from acai.hub import manager as hub
+    from acai.provider import server as srv
+    from acai.provider.config import ProviderConfig
+
+    stopped = []
+    monkeypatch.setattr(srv, "stop_container", lambda name, rt="podman", **kw: stopped.append((name, rt, kw)))
+    proc = sp.Popen(["sleep", "30"])
+    prov = ProviderConfig(name="p", backend="vllm", launch_template="podman run img",
+                          extra={"container": "acai-p", "container_runtime": "podman"})
+    hub.record(str(tmp_path), "p", prov, proc.pid, 0.4)
+    assert [r["name"] for r in hub.records(str(tmp_path))] == ["p"] and stopped == []
+    proc.kill()
+    proc.wait()
+    assert hub.records(str(tmp_path)) == []
+    assert stopped == [("acai-p", "podman", {"kill": True})]

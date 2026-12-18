@@ -225,6 +225,7 @@ def create_router(config: AcaiConfig | None = None,
 
     tracker = stream_tracker or StreamTracker()
     lb = load_balancer or LoadBalancer()
+    lb.set_concurrency(config.worker.concurrency)
     lb.start()
 
     router = APIRouter(prefix=prefix, tags=["agent"])
@@ -929,7 +930,7 @@ def create_router(config: AcaiConfig | None = None,
             })
             try:
                 try:
-                    async with lb.acquire() as worker:
+                    async with transport.conversation_turn(conv_id), lb.acquire() as worker:
                         audit.record("worker.acquired", phase="server", worker=worker.url)
                         graph = get_graph(
                             "converse", worker, work,
@@ -1075,6 +1076,8 @@ def create_router(config: AcaiConfig | None = None,
             for k, v in patch.items():
                 if k in known:
                     setattr(obj, k, v)
+        if isinstance(data.get("worker"), dict) and "concurrency" in data["worker"]:
+            config.worker.concurrency = lb.set_concurrency(config.worker.concurrency)
 
         save_config(config.workspace, config)
         return config_to_dict(config)
@@ -1341,6 +1344,11 @@ def create_router(config: AcaiConfig | None = None,
     router.include_router(_git_rt)
     router.include_router(_workflows_rt)
     router.include_router(_conversations_rt)
+    from acai.orchestrator.routes.automation import create_automation_router
+    _automation_rt, _trigger_scheduler = create_automation_router(_deps, _conversations_rt)
+    router.include_router(_automation_rt)
+    router.trigger_scheduler = _trigger_scheduler  # started with the app (see _start_background_services)
+    router.tool_registry_ref = tool_registry  # MCP client tools are added at startup
     router.include_router(create_memory_router(_deps))
     router.include_router(create_improve_router(_deps))
 
@@ -1504,6 +1512,20 @@ def routes(app, config: AcaiConfig | None = None, prefix: str = "/agent",
     @app.on_event("startup")
     async def _start_background_services():
         from acai.orchestrator import gitsync, updater
+
+        _sched = getattr(router, "trigger_scheduler", None)
+        if _sched is not None:
+            _sched.ensure_started()
+
+        async def _start_mcp():
+            from acai.orchestrator import mcp_client
+            try:
+                await mcp_client.start_for(resolved_config.workspace,
+                                           getattr(router, "tool_registry_ref", None))
+            except Exception:  # noqa: BLE001 - MCP servers are optional
+                log.exception("MCP clients failed to start")
+
+        asyncio.get_running_loop().create_task(_start_mcp())
 
         workspace_path = Path(resolved_config.workspace)
         gitsync.start_sync(workspace_path)

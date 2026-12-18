@@ -126,8 +126,10 @@ embeddings.
   full name, without `homelab-`, or provider name; `--milabench_config` for another folder). `--server_args "--flag v"`
   replaces the entry's flags (`--flag=!` removes one), `--dry_run 1` prints the command. A `server.command` entry
   (podman image, e.g. Qwen4) keeps its container, renamed `acai-<provider>` (never milabench's name: `--replace`
-  would kill a bench), `--rm`, and `--memory` = `hub.gpu_memory_max` × RAM: the GB10 charges the container's cgroup
-  for weights/KV (not for driver-pinned host memory such as Qwen4's n-gram table). `LLMServer.stop`/`kill_now` and
+  would kill a bench), `--rm`, and `--memory` = `hub.gpu_memory_max` × RAM. That caps **host** memory only: CUDA
+  allocations are not charged to the cgroup (tested 2026-12-18: 4 GiB on the GPU under a 2 GiB MemoryMax). Charged:
+  anon (Qwen4's pinned n-gram table, ~31 GiB) and page cache (peak ~49 GiB while loading). GPU memory is bounded by
+  the sizing flags (weights + `--kv-cache-memory-bytes`) and memwatch. `LLMServer.stop`/`kill_now` and
   `hub.kill` also `podman stop|kill` + `rm -f` the container (a SIGKILLed `podman run` client leaves it running).
   `provider/memwatch.py` (memguard's triggers, ACAI-side) runs next to the server: SIGKILL below
   `--min_available_gb` (8, above memguard's 6), memory pressure full > `--psi_full` (20 %), NVIDIA Xid (or driver
@@ -139,10 +141,14 @@ embeddings.
   `--load-format fastsafetensors` loads the weights in 10 s instead of 95 s but stages them on the GPU: driver
   `NV_ERR_NO_MEMORY`, machine at 96 GiB used, memwatch killed it. Don't use it on the Spark.
   `--vllm_bin PATH` runs the entry without its container (its `-e` variables kept in `extra.env`) under
-  `systemd-run --user --scope -p MemoryMax=` (same cap). `/opt/acai/.venv-vllm035` = vLLM nightly
+  `systemd-run --user --scope -p MemoryMax=` (same host-memory cap). `/opt/acai/.venv-vllm035` = vLLM nightly
   0.36.0rc1.dev384 (torch 2.14.0+cu130 from PyPI: the driver is CUDA 13.0, no cu132; flashinfer 0.7.7). 0.35.0
   only registers `Qwen4Exp*`; the nightly knows `Qwen4MoeForConditionalGeneration`. Qwen4 NVFP4 from it: 167 s start
   (MTP head no longer re-reads the checkpoint), 51 GB MemAvailable left (container: 35), tool calls OK, 38 tok/s.
+  A hub record whose process is gone but which names a container gets that container killed when `records()` drops
+  it (a dead `podman run` client leaves the container running under conmon). `acai` exits with the command's int
+  return code (`acai serve`: 247 = SIGKILLed by memwatch). In `--extern_llm` mode the worker follows
+  `config.active_provider()` per request (`POST /agent/providers/{name}/activate` takes effect without a restart).
 - **Provider kinds:** `ProviderConfig.kind` = `chat` (default) | `embedding` | `image` | `tts`. Only `chat` providers
   are picked by `active_provider()` / `local_provider()` / `GET /models`.
 - **Service manager (`acai/hub/manager.py`):** every managed server is recorded in `workspace/services/<name>.json`
@@ -323,7 +329,7 @@ event-sequence parity tests.
      audio/video, the Memory page.
    - Next: first real start once the queue is done (bge-m3 embedding, then the real-embedder memory bench; FLUX
      schnell through vLLM-Omni and ComfyUI); LoRA jobs; a KV budget like milabench's `kv_cache_budget`.
-6. **Build-your-own agent loop** (done 2026-12-07; mock-tested only, live GPU checks pending)
+6. **Build-your-own agent loop** (done 2026-12-07; live-tested on Qwen4 vLLM 2026-12-18, see below)
    - Every agent-loop capability is a node, so a loop can be wired by hand in the editor. The packaged
      `agent_loop` still works and gets hooks.
    - Executor (`tasks/dynamic.py`):
@@ -378,3 +384,149 @@ event-sequence parity tests.
      - `grammar-demo` on vLLM and on llama.cpp.
      - `shell-hitl` from the UI.
      - Freehand vs `converse` on Terminal-Bench, with local models.
+   - Live checks on Qwen4 NVFP4 (vLLM nightly, 2026-12-18):
+     - `shell-hitl` approve and deny, `hook-approve-risky-tools` (asks, then `shell_bash` runs in the sandbox),
+       `custom-agent-loop` (back-edge loop), `freehand` smoke, `grammar-demo` on vLLM, `think`, `converse-scribe`,
+       `self-improve` (feedback → report → reflector → lessons + proposals → eval gate): all work.
+     - HITL needs a connected user, i.e. the converse route: `POST /agent/converse` with
+       `graph: "workflow:<id>"`, answers via `POST /agent/conversations/{id}/input`. The workflow-run route
+       builds the graph without `input_queue`, so approvals there are always denied ("no user is connected"), and
+       it always uses the `default` agent (Start `data_agent` wins over the node's agent).
+     - Fixed: the sandbox image bakes in acai and is only built when missing, so it served June's tools
+       (`shell_bash` → 404). `ContainerSandbox` now mounts the host package read-only over `/opt/acai/acai`.
+     - Fixed: `trim_messages` could drop the latest user message, so one turn with more than `keep_last/2` tool
+       calls left the model without its task (it looped). The latest user message is now always kept.
+     - Open: sandbox containers (`acai-sandbox-<conversation>`) are never reaped, not even on service restart.
+     - Open: the eval gate accepted both proposals at mean 1.00 → 1.00: the offline suite doesn't separate them.
+     - Not run: `multi-agent-lora` (needs llama-server + LoRAs), `grammar-demo` on llama.cpp.
+7. **Concurrency, parked approvals, detached runs** (2026-12-18, live-tested on Qwen4)
+   - Concurrency: a worker used to run one graph at a time (idle/busy flag in `LoadBalancer`), so every
+     conversation, workflow run and task queued behind the others (the "worker timeout" runs). Workers now have
+     slots: `worker.concurrency` (default 8, Settings → Worker → Concurrent runs, 1–32; `PATCH /config` applies it
+     live), or a worker's own `concurrency` capability. 6 parallel conversations: 6.7 s at 8 vs 17.5 s at 1.
+     `transport.conversation_turn` keeps one run per conversation (a second waits, without holding a slot).
+   - Parked runs (`orchestrator/approvals.py`): an approval or question with nobody connected, a user who doesn't
+     answer within the input timeout (300 s), or one who disconnects while asked, *parks* the run instead of
+     denying: state stays in the checkpoint, `RunParked` (a `BaseException`) unwinds to `transport.graph_events`,
+     the route records `<workspace>/approvals/<id>.json`, the run ends `waiting` and frees its slot. Answer on the
+     Approvals page (`GET /approvals`, `POST /approvals/{id}/answer|dismiss`), with
+     `POST /conversations/{id}/input`, or by typing the answer in the conversation; the run then resumes in the
+     background (`_start_converse(resume=True)`, headless) and picks the answer up from
+     `TaskGraph.preset_answers` / `pending_interaction["answer"]`.
+     - Approve's `headless` is now `park` (default) | `deny` | `approve`; Ask User parks unless it has a `default`.
+       `shell-hitl` uses `park`.
+     - Can't park (keep the old answers): conversations without a stored transcript (`ephemeral-*`, which
+       includes task runs), hook graphs, eval replays. Task runs would need their own resume (clone setup).
+     - Fixed on the way: answering a pending tool approval with a chat message used to make "yes" the tool's
+       *output* (the tool never ran); calls after the parked one in the same round now get a "[Not run]" result.
+   - Detached runs: a converse run used to live in its HTTP response, so switching conversation in the UI (which
+     closes the stream) cancelled it and the reply was lost. `POST /converse` now runs the turn in the background
+     (`transport.detached`), registered with the tracker: leaving only stops the streaming, `/history` reports it
+     as `streaming` and `/stream/{conv}` re-attaches; the reply is saved. Stop a run with
+     `POST /conversations/{id}/cancel` (the chat's Stop button). A message sent while the turn waits for
+     input answers it (`transport.follow`). The WebSocket route keeps its own cancel semantics.
+   - UI: `npm run build` stops on the pre-existing `tsc` errors (ChatPanel, Home, DepthEstimation, …); build the
+     bundle with `npx vite build` in `acai/ui` (the live `dist/` was from 2026-11-26 until this rebuild).
+8. **Harness parity: flow, steering, permissions, triggers, MCP, DSL** (2026-12-18, live-tested on Qwen4)
+   From the gap analysis of the hermes-agent and opencode harnesses (`/opt/acai/dependencies`).
+   - Parallel flow (`tasks/nodes_flow.py`, run by `DynamicGraph._walk` / `_fork` / `_run_branches`):
+     - `parallel` (`branch_count` up to 16, dynamic `exec_branch_N` pins) runs its branches as asyncio tasks;
+       each branch writes to its own `_Scope` and reply `_Sink`, merged in branch order at the join.
+     - `parallel_for_each` maps a body over a list (`concurrency`, default 4); each item's `result` pin is
+       collected. `for_each` collects `result` into `results` too.
+     - An Output node inside a branch only ends that branch. A pause node in a branch parks the whole run
+       (the resume point is the fork).
+   - Parallel tool calls: `TaskGraph.run_tool_round` runs read-only tools (`@tool(permissions=("read",))`)
+     concurrently, at most `PARALLEL_TOOL_LIMIT` (8); others stay sequential. Events carry `call_id`.
+     Live: 3 `filesystem_read_file` calls started together.
+   - Run settings on every node (Properties → Run settings; `RUN_SETTINGS` in `tasks/nodes.py`):
+     - `on_error` stop | continue | branch (`settings_pins` adds `exec_error` / `data_error`);
+     - `retries`, `retry_delay` (doubles each retry), `fallback_providers`;
+     - `provider` / `provider_model`: a side-task model for that node only.
+   - `call_workflow` runs another workflow as a child graph (no conversation, depth up to 8). The child reads
+     its inputs with `workflow_inputs` and answers with `workflow_return`; `stream` forwards its tokens.
+   - Steering (`orchestrator/inbox.py`):
+     - `POST /conversations/{id}/steer`, or `POST /converse` with `delivery: "steer"`; in the UI, typing
+       while a turn runs steers it.
+     - `tool_loop` takes the inbox after each tool round (a `steered` event, user message saved with
+       `steered: true`), as does the `inbox` node. What is left when the turn ends becomes a queued
+       follow-up turn.
+   - Permissions (`orchestrator/permissions.py`, applied by `ApprovalHook`):
+     - Rules `{tool, match, action: allow|ask|deny, project}` come from hook config `rules` plus
+       `<workspace>/permissions.json`. The last matching rule wins.
+     - A shell command is split into sub-commands (`;` `&&` `||` `|`, `$()`, backticks), and the
+       strictest answer counts.
+     - "Always allow" / "Never" answers save a rule (e.g. `shell_bash` `uname*`).
+     - REST: `/permissions`, `/permissions/check`.
+   - Triggers (`orchestrator/triggers.py`, `<workspace>/triggers/`):
+     - Schedules: `cron` (own parser, checked equal to croniter on 390 cases), `every`, `at`, or none
+       (webhook only: `POST /triggers/{id}/fire`).
+     - The message template takes `{{date}}`, `{{time}}`, `{{trigger}}`, `{{payload}}`.
+     - The scheduler ticks every 15 s. Runs are headless: approvals park.
+   - MCP client (`orchestrator/mcp_client.py`):
+     - Servers are read from `<workspace>/mcp.json` at startup (stdio or http).
+     - Tools are registered as `mcp_<server>_<tool>` in namespace `mcp.<server>`; `dispatch_tool` routes
+       the calls.
+     - Works with mcp 1.x (test venv) and 2.x (prod).
+   - UI page `/automation` lists and edits triggers and permission rules, and shows MCP server status.
+   - Loops with state: **Loop Start / Loop End** (`nodes_flow.py`, run by `_walk`).
+     - Loop Start names the loop variables (`vars`). It takes their start values on `init_<v>` and gives
+       the current values on `<v>` and `index`.
+     - Its Loop End (`loop` = the start's id) takes `next_<v>` (the t+1 values; unwired keeps the value)
+       and `continue`. It runs the body again while `continue` is true (and under `max_iterations`).
+       Otherwise, or when entered through `exec_break`, it outputs the final `<v>` and goes on to `done`.
+     - No exec edge goes back up. The old back-edge loops still run.
+   - **Expression** node: a Python expression whose free names are its input pins (restricted eval: no
+     builtins beyond a safe list, no `_` attributes). It is *pure*: `_resolve_inputs` computes it when a pin
+     it feeds is read (`_source_outputs`), so it needs no exec wiring.
+   - Python DSL, two forms (`dsl.to_python(spec, style=auto|code|builder)`, `dsl.parse_python` detects which
+     form it got):
+     - **Code form** (`tasks/flow_dsl.py`, names from `acai.tasks.flow`):
+       - a `@workflow("id")` function whose statements run in order;
+       - `x = node_type(...)` adds a node, `x.pin` is one of its outputs;
+       - other expressions become Expression nodes;
+       - `if` becomes a Condition, or any two-way node via `if (g := loop_guard(...)):`;
+       - `for r in loop(a, b, max_iterations=N):` becomes Loop Start/End: reassign `a` / `b` in the body;
+         `break` / `continue` work;
+       - `for item in each(xs):` + `collect(v)` becomes For Each; `return` ends the run;
+       - `LAYOUT = {...}` gives editor positions.
+       - `compile_code` interprets the AST and never runs the code. `decompile` writes structured code and
+         keeps it only if it compiles back to the same graph; otherwise it returns None and the builder
+         form is used (Parallel, back-edge loops: `freehand`, `parallel-review`).
+       - 15 of the 19 builtins have a code form.
+     - **Builder form** (`dsl.py`): `wf.<type>(id, ...)`, `a >> b`, `.wire()`. Lossless for any graph.
+     - REST: `POST /workflows/dsl/to-python {spec, style}`, `POST /workflows/dsl/to-graph`,
+       `GET /workflows/{id}/python?style=`.
+     - CLI: `acai workflow export --id X [--style code|builder]` and `acai workflow import --file f.py`.
+       Run the CLI from `/opt/acai`: the workspace is relative to the working directory. The editor's
+       "{ } Python" panel converts both ways.
+     - `goal-loop` and `custom-agent-loop` are written in the code form (Loop Start/End, `workflow.py` next to
+       `definition.json`). `parallel-review` stays in the builder form.
+   - Loop safety (tool loop):
+     - `parse_tool_args` repairs broken JSON arguments (fences, trailing commas, Python literals, cut-off
+       text). Unreadable arguments are not run: the model gets an error (`args_status` on `tool_start`).
+     - Tool names get case, dot and dash normalization. No fuzzy spelling match: it mapped a forbidden
+       tool to an allowed one in a test.
+     - `LoopGuardHook` (on by default; `{"name": "loop_guard", "enabled": false}` turns it off): the same
+       call with the same result gets a note on the 3rd time and is not run from the 5th.
+     - `ToolOutputHook` (`tool_output`): results over 12k chars are saved to `<workspace>/tool-output/`,
+       and the model sees the head and tail plus `tool_output_read`, which works in a sandbox too.
+     - `ContextWindowHook` also replaces older duplicate results.
+   - Behaviour change: agent nodes used to drop `prompt_template` when a context list was wired. Now
+     (`_templated_turn`):
+     - a template with `{{context}}` becomes one user turn;
+     - any other template is appended after the context as a user turn.
+   - Live checks (Qwen4):
+     - `parallel-review`: 32 s against about 88 s sequential.
+     - Steering during `sleep 6`: the agent ran the new instruction in the same turn.
+     - `goal-loop`: the judge said DONE after round 1, the run ended in 11.6 s.
+     - `goal-loop` on Loop Start/End: 33.5 s. A variant forced to two rounds took the continue path, then
+       `break`.
+     - "Always allow": the second call was not asked.
+     - Triggers: the webhook fire and the 60 s schedule both ran.
+   - Not built yet:
+     - compaction updated in place (LLM summary), fuzzy edit;
+     - code form for Parallel (`with parallel():` blocks) and `try:` for error routes;
+     - background shells, snapshots and revert;
+     - subagent child conversations, programmatic tool calling;
+     - curator / periodic learning, idle triggers.

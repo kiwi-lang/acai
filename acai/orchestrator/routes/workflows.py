@@ -100,12 +100,61 @@ def create_workflows_router(
         if nt is None:
             return {"pins": []}
         td = tool_registry.mcp_definitions() if tool_registry else []
-        dyn = nt.dynamic_pins(data, spec, tool_defs=td)
+        from acai.tasks.nodes import settings_pins
+        dyn = list(nt.dynamic_pins(data, spec, tool_defs=td)) + settings_pins(data)
         return {"pins": [p.to_dict() for p in dyn]}
 
     @router.get("/workflows/tool-definitions")
     def get_tool_definitions():
         return tool_registry.mcp_definitions()
+
+    # -- workflows as Python (acai.tasks.dsl) ----------------------------
+    @router.post("/workflows/dsl/to-python")
+    async def workflow_to_python(request: Request):
+        """``{spec, style?}`` (or a bare spec) → ``{code, style}``.
+
+        *style*: ``auto`` (default: code form when the graph has one, else the
+        builder form), ``code`` or ``builder``."""
+        from acai.tasks.dsl import to_python
+        from acai.tasks.flow_dsl import is_code_form
+        body = await _json_body(request)
+        spec = body.get("spec", body) if isinstance(body.get("spec"), dict) else body
+        style = str(body.get("style") or "auto") if "spec" in body else "auto"
+        spec = {k: v for k, v in spec.items() if k not in ("builtin", "style")}
+        migrate_spec(spec)
+        try:
+            code = to_python(spec, style=style)
+            return {"code": code, "style": "code" if is_code_form(code) else "builder"}
+        except Exception as exc:  # a malformed spec
+            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=400)
+
+    @router.post("/workflows/dsl/to-graph")
+    async def workflow_from_python(request: Request):
+        """``{code}`` → ``{spec, diagnostics}``.  The code is interpreted, never
+        run: only DSL statements are accepted (see ``acai.tasks.dsl``)."""
+        from acai.tasks.dsl import DSLError, parse_python
+        from acai.tasks.typecheck import typecheck
+        body = await _json_body(request)
+        try:
+            spec = parse_python(str(body.get("code", "")))
+        except DSLError as exc:
+            return JSONResponse({"error": str(exc), "line": exc.lineno}, status_code=400)
+        td = tool_registry.mcp_definitions() if tool_registry else []
+        diags = typecheck(spec, tool_defs=td, agent_store=agent_store)
+        return {"spec": spec, "diagnostics": diags,
+                "valid": not any(d.get("severity") == "error" for d in diags)}
+
+    @router.get("/workflows/{workflow_id}/python")
+    def get_workflow_python(workflow_id: str, style: str = "auto"):
+        from acai.tasks.dsl import DSLError, to_python
+        spec = get_workflow(workflow_id)
+        if not isinstance(spec, dict):
+            return spec
+        spec = {k: v for k, v in spec.items() if k != "builtin"}
+        try:
+            return {"id": workflow_id, "code": to_python(spec, style=style)}
+        except DSLError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
 
     @router.get("/workflows")
     def list_workflows():
@@ -491,6 +540,7 @@ def create_workflows_router(
         work = {
             "message": message,
             "conversation": conversation_id,
+            "graph": f"workflow:{workflow_id}",
             "conversation_preview": conversation_preview,
             "workflow_spec": spec,
             "workflow_dir": wf_dir,
@@ -518,10 +568,14 @@ def create_workflows_router(
                 audit=audit,
             )
 
+        from acai.orchestrator.approvals import ApprovalStore
+
+        approvals = ApprovalStore(config.workspace)
         events = transport.graph_events(
             lb=lb, make_graph=_make_graph, work=work, audit=audit,
             preamble=[transport.event("meta", {"conversation": conversation_id})],
             label="workflow run", timeout_message="No worker available (timeout).",
+            on_parked=lambda parked, w: approvals.add(parked, w, route="workflow-run"),
         )
         return transport.stream_response(
             events, transport.negotiate(request),

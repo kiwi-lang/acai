@@ -35,7 +35,7 @@
    "data": {
     "label": "Approve",
     "message": "Run this command in the sandbox?",
-    "headless": "deny"
+    "headless": "park"
    }
   },
   {

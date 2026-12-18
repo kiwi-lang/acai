@@ -11,26 +11,21 @@ custom node types.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 import traceback as _tb
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
 from acai.tasks.graph import TaskGraph
 from acai.tasks import nodes as node_registry
 from acai.tasks.nodes import NodeContext
+from acai.tasks.nodes_flow import loop_start_of, loop_vars
 
 log = logging.getLogger(__name__)
-
-
-@dataclass
-class _ForEachFrame:
-    """Call-stack frame for a ForEach node iteration."""
-    node_id: str
-    items: list
-    index: int = 0
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -55,6 +50,192 @@ def _jsonable(value: Any) -> bool:
         return True
     except (TypeError, ValueError):
         return False
+
+
+@dataclass
+class _ForEachFrame:
+    """Call-stack frame for a ForEach node iteration."""
+    node_id: str
+    items: list
+    index: int = 0
+    #: values of the ``result`` pin collected after each item
+    results: list = field(default_factory=list)
+
+
+class _Scope:
+    """Node outputs visible to a walk.  A parallel branch gets its own scope
+    on top of its parent's: it reads both, writes only its own."""
+
+    __slots__ = ("outputs", "produced_at", "parent")
+
+    def __init__(self, parent: "_Scope | None" = None):
+        self.parent = parent
+        self.outputs: dict[str, dict[str, Any]] = {}
+        #: step at which each node last produced its outputs (data edges in a
+        #: loop take the most recent value when several feed one pin)
+        self.produced_at: dict[str, int] = {}
+
+    def lookup(self, node_id: str) -> tuple[dict | None, int]:
+        s: _Scope | None = self
+        while s is not None:
+            if node_id in s.outputs:
+                return s.outputs[node_id], s.produced_at.get(node_id, -1)
+            s = s.parent
+        return None, -1
+
+    def set(self, node_id: str, out: dict, step: int) -> None:
+        self.outputs[node_id] = out
+        self.produced_at[node_id] = step
+
+    def flat(self) -> tuple[dict, dict]:
+        chain: list[_Scope] = []
+        s: _Scope | None = self
+        while s is not None:
+            chain.append(s)
+            s = s.parent
+        outs: dict = {}
+        seqs: dict = {}
+        for s in reversed(chain):
+            outs.update(s.outputs)
+            seqs.update(s.produced_at)
+        return outs, seqs
+
+    def merge_up(self) -> None:
+        if self.parent is None:
+            return
+        for k, v in self.outputs.items():
+            self.parent.set(k, v, self.produced_at.get(k, -1))
+
+
+class _Sink:
+    """Reply text streamed by a walk (each parallel branch has its own; they
+    are appended in branch order at the join)."""
+
+    __slots__ = ("text", "reasoning")
+
+    def __init__(self) -> None:
+        self.text = ""
+        self.reasoning = ""
+
+
+@dataclass
+class _Run:
+    """State shared by every walk of one workflow run."""
+    spec: "WorkflowSpec"
+    work: dict
+    max_steps: int
+    unbounded: bool
+    budget_seconds: float
+    budget_tokens: int
+    t0: float
+    has_pauses: bool = False
+    step: int = 0
+    #: why the run stopped: "" (still going / dead end), output, error,
+    #: abort, steps, budget
+    stop: str = ""
+    final_override: tuple[str, str] | None = None
+    final_saved: bool = False
+
+
+#: Node settings any node accepts; the executor applies them, nodes never
+#: see them.  See :class:`_RunSettings`.
+RUN_SETTINGS = node_registry.RUN_SETTINGS
+
+
+@dataclass
+class _RunSettings:
+    on_error: str = "stop"          # stop | continue | branch
+    retries: int = 0
+    retry_delay: float = 1.0
+    fallback_providers: tuple[str, ...] = ()
+    provider: str = ""              # side-task provider for this node
+    provider_model: str = ""
+
+    @classmethod
+    def of(cls, values: dict) -> "_RunSettings":
+        fb = values.get("fallback_providers") or ()
+        if isinstance(fb, str):
+            fb = [p.strip() for p in fb.split(",")]
+        on_error = str(values.get("on_error") or "stop")
+        delay = values.get("retry_delay")
+        return cls(
+            on_error=on_error if on_error in ("stop", "continue", "branch") else "stop",
+            retries=min(10, _int_or_none(values.get("retries")) or 0),
+            retry_delay=1.0 if delay in (None, "") else _float_or_zero(delay),
+            fallback_providers=tuple(str(p) for p in fb if str(p).strip()),
+            provider=str(values.get("provider") or ""),
+            provider_model=str(values.get("provider_model") or ""),
+        )
+
+    def attempts(self) -> list[str]:
+        """The provider of each attempt ("" = the run's own)."""
+        return [self.provider] * (1 + self.retries) + list(self.fallback_providers)
+
+
+def _work_for(work: dict, provider: str, model: str) -> dict:
+    """The work dict a node sees: the run's, or a copy routed to *provider*."""
+    if not provider:
+        return work
+    override = {"name": provider}
+    if model:
+        override["model"] = model
+    return {**work, "provider_override": override}
+
+
+def _merge_back(work: dict, node_work: dict) -> None:
+    """Keys a node set on its routed copy of the work dict go back to the run."""
+    if node_work is work:
+        return
+    for k, v in node_work.items():
+        if k == "provider_override":
+            continue
+        if k not in work or work[k] is not v:
+            work[k] = v
+
+
+def _pin_name(handle: str) -> str:
+    return handle.removeprefix("data_") if handle.startswith("data_") else handle
+
+
+def _has_input(spec: "WorkflowSpec", node_id: str, pin: str) -> bool:
+    return any(_pin_name(e.get("targetHandle", "")) == pin for e in spec.data_inputs(node_id))
+
+
+def _branch_index(handle: str) -> int:
+    try:
+        return int(str(handle).rsplit("_", 1)[-1])
+    except ValueError:
+        return 0
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "false", "0", "no", "off", "none", "null")
+    return bool(value) if value is not None else True
+
+
+def _as_list(value: Any) -> list:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return [value] if value else []
+        return parsed if isinstance(parsed, list) else [parsed]
+    return list(value) if value else []
+
+
+def _preview(node_out: dict) -> str:
+    for v in node_out.values():
+        if isinstance(v, str):
+            return v[:200]
+        if isinstance(v, (dict, list, int, float, bool)):
+            try:
+                return json.dumps(v, ensure_ascii=False)[:200]
+            except (TypeError, ValueError):
+                continue
+    return ""
 
 
 #: Hard ceiling for "unbounded" workflows (max_steps 0) without a budget.
@@ -189,17 +370,6 @@ class DynamicGraph(TaskGraph):
                      "node_count": len(spec.nodes)},
         }
 
-        outputs: dict[str, dict[str, Any]] = {}
-        #: step at which each node last produced its outputs (data edges in a
-        #: loop take the most recent value when several feed one pin)
-        produced_at: dict[str, int] = {}
-        final_text = ""
-        final_reasoning = ""
-        # Nodes that own persistence (e.g. ``agent_loop``) report the exact
-        # final answer, so pre-tool text streamed earlier isn't saved twice.
-        final_override: tuple[str, str] | None = None
-        final_saved = False  # the node already persisted its answer
-        current_id: str | None = start["id"]
         start_data = start.get("data") or {}
         max_steps = spec.max_steps
         if max_steps is None:
@@ -209,22 +379,152 @@ class DynamicGraph(TaskGraph):
         unbounded = max_steps == 0
         if unbounded:
             max_steps = UNBOUNDED_STEP_CEILING
-        budget_seconds = _float_or_zero(start_data.get("budget_seconds"))
-        budget_tokens = int(_float_or_zero(start_data.get("budget_tokens")))
-        import time as _time
-        t0 = _time.monotonic()
+        t0 = time.monotonic()
         work["_started_at"] = t0
+        run = _Run(
+            spec=spec, work=work, max_steps=max_steps, unbounded=unbounded,
+            budget_seconds=_float_or_zero(start_data.get("budget_seconds")),
+            budget_tokens=int(_float_or_zero(start_data.get("budget_tokens"))),
+            t0=t0,
+            has_pauses=any(getattr(node_registry.get(n.get("type", "")), "pauses", False)
+                           for n in spec.nodes),
+        )
+        scope = _Scope()
+        sink = _Sink()
         foreach_stack: list[_ForEachFrame] = []
+        current_id: str | None = start["id"]
 
         if resume is not None:
-            outputs = {k: dict(v) for k, v in (resume.get("outputs") or {}).items()}
-            produced_at = {k: int(v) for k, v in (resume.get("produced_at") or {}).items()}
+            scope.outputs = {k: dict(v) for k, v in (resume.get("outputs") or {}).items()}
+            scope.produced_at = {k: int(v) for k, v in (resume.get("produced_at") or {}).items()}
             work["_variables"] = dict(resume.get("variables") or {})
             foreach_stack = [_ForEachFrame(**f) for f in resume.get("foreach") or []]
-            final_text = str(resume.get("final_text", ""))
+            sink.text = str(resume.get("final_text", ""))
             current_id = resume.get("node_id")
+            # Answers given while the run was parked (Approvals page / chat).
+            self.preset_answers.update(
+                {str(k): str(v) for k, v in (resume.get("answers") or {}).items()})
             yield {"event_type": "workflow_resume",
                    "data": {"workflow_id": spec.id, "node_id": current_id}}
+
+        async for event in self._walk(run, scope, current_id, sink,
+                                      foreach_stack=foreach_stack):
+            yield event
+
+        if run.stop in ("error", "abort"):
+            return
+        if run.stop == "steps":
+            if unbounded:
+                yield self._error_event(
+                    f"Workflow exceeded the step ceiling ({max_steps}) without a "
+                    "budget. Set budget_seconds / budget_tokens on the Start node."
+                )
+            else:
+                yield self._error_event(
+                    f"Workflow exceeded max steps ({max_steps}). "
+                    "This may indicate an infinite loop in the workflow; raise "
+                    "max_steps (0 = unbounded) on the Start node for long loops."
+                )
+        if run.stop == "budget":
+            yield self._error_event("Workflow budget exhausted; stopping.")
+
+        # -- persist final response to conversation ----------------------
+        final_text = sink.text
+        if run.final_override is not None:
+            if not run.final_saved:
+                from acai.tasks.graph import CompletedAcc
+                self._save_response(CompletedAcc(
+                    text=run.final_override[0], reasoning=run.final_override[1],
+                ))
+            final_text = run.final_override[0]
+        elif final_text and self.conversation:
+            msg: dict = {"role": "assistant", "content": final_text}
+            if sink.reasoning:
+                msg["reasoning"] = sink.reasoning
+            if getattr(self.audit, "request_id", ""):
+                msg["audit_id"] = self.audit.request_id  # for UI feedback
+            self.chat.append(self.conversation, msg)
+
+        self.final_text = final_text
+        yield {
+            "event_type": "workflow_end",
+            "data": {"workflow_id": spec.id, "output": final_text[:500]},
+        }
+        git = await self._finalize_git(work)
+        yield self._done_event(git)
+
+    # ------------------------------------------------------------------
+    # The walk: follow exec pins from a node until a dead end
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _source_outputs(spec: WorkflowSpec, scope: _Scope, node_id: str,
+                        depth: int = 0) -> tuple[dict | None, int]:
+        """Outputs of *node_id* as seen now: what it produced, or, for a pure
+        node (Expression), its value computed from its current inputs (the
+        newest step among them is its age)."""
+        try:
+            node = spec.node(node_id)
+        except KeyError:
+            return None, -1
+        nt = node_registry.get(node.get("type", ""))
+        if nt is None or not getattr(nt, "pure", False):
+            return scope.lookup(node_id)
+        if depth > 32:
+            raise ValueError(f"pure nodes nest too deep (cycle at '{node_id}'?)")
+        data = node.get("data") or {}
+        inputs = DynamicGraph._resolve_inputs(spec, scope, node_id, data, _depth=depth + 1)
+        seq = -1
+        for edge in spec.data_inputs(node_id):
+            _, s = DynamicGraph._source_outputs(spec, scope, edge["source"], depth + 1)
+            seq = max(seq, s)
+        try:
+            return nt.evaluate(data, inputs), seq
+        except Exception as exc:
+            raise ValueError(f"{node.get('type')} '{node_id}': {type(exc).__name__}: {exc}") from None
+
+    @staticmethod
+    def _resolve_inputs(spec: WorkflowSpec, scope: _Scope, node_id: str,
+                        data: dict, _depth: int = 0) -> dict[str, Any]:
+        """Data-pin values for *node_id*: wired pins (newest value wins when
+        several edges feed one pin), then the node's inline data."""
+        resolved: dict[str, Any] = {}
+        resolved_seq: dict[str, int] = {}
+        connected: set[str] = set()
+        for edge in spec.data_inputs(node_id):
+            pin_name = _pin_name(edge.get("targetHandle", ""))
+            connected.add(pin_name)
+            out, seq = DynamicGraph._source_outputs(spec, scope, edge["source"], _depth)
+            src_pin = _pin_name(edge.get("sourceHandle", ""))
+            if out is None or src_pin not in out:
+                continue
+            if pin_name in resolved and seq < resolved_seq.get(pin_name, -1):
+                continue  # an older value from the other side of a loop
+            resolved[pin_name] = out[src_pin]
+            resolved_seq[pin_name] = seq
+        for key, value in data.items():
+            if key == "label" or key in resolved or key in connected:
+                continue
+            resolved[key] = value
+        return resolved
+
+    async def _walk(  # noqa: C901
+        self,
+        run: _Run,
+        scope: _Scope,
+        current_id: str | None,
+        sink: _Sink,
+        *,
+        foreach_stack: list[_ForEachFrame],
+        branch: str = "",
+    ) -> AsyncIterator[dict]:
+        """Execute nodes from *current_id*, following exec edges, until a dead
+        end (with For Each frames popped), an Output node, an error, the step
+        cap or a budget.  Why it stopped is left in ``run.stop`` (empty for a
+        dead end).  *branch* is set inside a Parallel branch: an Output node
+        then only ends the branch, and pausing nodes save no resume point
+        (the fork saved one at itself)."""
+        spec, work = run.spec, run.work
 
         def _edge_event(edge: dict) -> dict:
             return {
@@ -237,134 +537,186 @@ class DynamicGraph(TaskGraph):
                 },
             }
 
-        budget_hit = False
-        for _step in range(max_steps):
-            if budget_seconds and _time.monotonic() - t0 > budget_seconds:
-                budget_hit = True
+        #: target handle of the exec edge that led to the current node
+        #: (Loop End's ``exec_break``)
+        entry = [""]
+
+        def _follow(node_id: str, handle: str) -> tuple[str | None, dict | None]:
+            nexts = spec.exec_edges(node_id, handle)
+            if not nexts:
+                entry[0] = ""
+                return None, None
+            entry[0] = str(nexts[0].get("targetHandle") or "")
+            return nexts[0]["target"], _edge_event(nexts[0])
+
+        while True:
+            if run.stop:
+                return
+            if run.step >= run.max_steps:
+                run.stop = "steps"
+                return
+            if run.budget_seconds and time.monotonic() - run.t0 > run.budget_seconds:
+                run.stop = "budget"
                 yield {"event_type": "budget_limit", "data": {
-                    "kind": "time", "limit": budget_seconds,
-                    "elapsed": round(_time.monotonic() - t0, 2),
+                    "kind": "time", "limit": run.budget_seconds,
+                    "elapsed": round(time.monotonic() - run.t0, 2),
                 }}
-                break
-            used_tokens = int(self.usage.get("input_tokens", 0)) + int(self.usage.get("output_tokens", 0))
-            if budget_tokens and used_tokens > budget_tokens:
-                budget_hit = True
+                return
+            used_tokens = (int(self.usage.get("input_tokens", 0))
+                           + int(self.usage.get("output_tokens", 0)))
+            if run.budget_tokens and used_tokens > run.budget_tokens:
+                run.stop = "budget"
                 yield {"event_type": "budget_limit", "data": {
-                    "kind": "tokens", "limit": budget_tokens, "used": used_tokens,
+                    "kind": "tokens", "limit": run.budget_tokens, "used": used_tokens,
                 }}
-                break
+                return
+            step = run.step
+            run.step += 1
+
             if current_id is None:
-                # Dead end — check ForEach call stack
-                if foreach_stack:
-                    frame = foreach_stack[-1]
-                    frame.index += 1
-                    if frame.index < len(frame.items):
-                        outputs[frame.node_id] = {
-                            "item": frame.items[frame.index],
-                            "index": frame.index,
-                        }
-                        produced_at[frame.node_id] = _step
-                        nexts = spec.exec_edges(frame.node_id, "exec_body")
-                        if nexts:
-                            yield _edge_event(nexts[0])
-                        current_id = nexts[0]["target"] if nexts else None
-                        if current_id is None:
-                            foreach_stack.pop()
-                        continue
-                    else:
+                # Dead end: next item of the innermost For Each, or done.
+                if not foreach_stack:
+                    return
+                frame = foreach_stack[-1]
+                if _has_input(spec, frame.node_id, "result"):
+                    frame.results.append(
+                        self._resolve_inputs(spec, scope, frame.node_id, {}).get("result"))
+                frame.index += 1
+                if frame.index < len(frame.items):
+                    scope.set(frame.node_id, {
+                        "item": frame.items[frame.index], "index": frame.index,
+                        "results": list(frame.results),
+                    }, step)
+                    current_id, ev = _follow(frame.node_id, "exec_body")
+                    if ev:
+                        yield ev
+                    if current_id is None:
                         foreach_stack.pop()
-                        nexts = spec.exec_edges(frame.node_id, "exec_then")
-                        if nexts:
-                            yield _edge_event(nexts[0])
-                        current_id = nexts[0]["target"] if nexts else None
-                        continue
-                break
+                else:
+                    foreach_stack.pop()
+                    prev, _ = scope.lookup(frame.node_id)
+                    scope.set(frame.node_id, {**(prev or {}), "results": list(frame.results)},
+                              step)
+                    current_id, ev = _follow(frame.node_id, "exec_then")
+                    if ev:
+                        yield ev
+                continue
 
             node = spec.node(current_id)
             ntype = node.get("type", "")
             data = node.get("data") or {}
+            node_label = data.get("label", current_id)
+            try:
+                resolved = self._resolve_inputs(spec, scope, current_id, data)
+            except ValueError as exc:  # a pure node (Expression) feeding it failed
+                yield self._error_event(f"Inputs of node '{current_id}': {exc}")
+                run.stop = "error"
+                return
+            settings = _RunSettings.of(resolved)
 
-            # -- resolve data-pin inputs from upstream outputs -----------
-            resolved: dict[str, Any] = {}
-            resolved_seq: dict[str, int] = {}
-            for edge in spec.data_inputs(current_id):
-                src_id = edge["source"]
-                src_handle = edge.get("sourceHandle", "")
-                tgt_handle = edge.get("targetHandle", "")
-                pin_name = (tgt_handle.removeprefix("data_")
-                            if tgt_handle.startswith("data_") else tgt_handle)
-                src_pin = (src_handle.removeprefix("data_")
-                           if src_handle.startswith("data_") else src_handle)
-                if src_id in outputs and src_pin in outputs[src_id]:
-                    seq = produced_at.get(src_id, -1)
-                    if pin_name in resolved and seq < resolved_seq.get(pin_name, -1):
-                        continue  # an older value from the other side of a loop
-                    resolved[pin_name] = outputs[src_id][src_pin]
-                    resolved_seq[pin_name] = seq
-
-            # -- fill unconnected pins from inline node data ---------------
-            connected_handles = {
-                e.get("targetHandle", "")
-                for e in spec.data_inputs(current_id)
-            }
-            connected_names = {
-                (h.removeprefix("data_") if h.startswith("data_") else h)
-                for h in connected_handles
-            }
-            for key, value in data.items():
-                if key == "label" or key in resolved or key in connected_names:
-                    continue
-                resolved[key] = value
-
-            # -- ForEach: handled by the executor, not the node ----------
+            # -- For Each: handled by the executor, not the node ----------
             if ntype == "for_each":
-                array = resolved.get("array", [])
-                if not isinstance(array, list):
-                    array = list(array) if array else []
-
-                node_label = data.get("label", current_id)
-                yield {
-                    "event_type": "node_start",
-                    "data": {"node_id": current_id, "type": ntype,
-                             "label": node_label},
-                }
-
-                produced_at[current_id] = _step
+                array = _as_list(resolved.get("array"))
+                yield {"event_type": "node_start", "data": {
+                    "node_id": current_id, "type": ntype, "label": node_label}}
+                self.audit.record("node.exec", phase="node", node_id=current_id,
+                                  node_type=ntype, label=node_label, items=len(array),
+                                  duration_ms=0)
                 if not array:
-                    outputs[current_id] = {"item": None, "index": 0}
-                    self.audit.record(
-                        "node.exec", phase="node",
-                        node_id=current_id, node_type=ntype,
-                        label=node_label, duration_ms=0,
-                    )
+                    scope.set(current_id, {"item": None, "index": 0, "results": []}, step)
                     yield {"event_type": "node_end", "data": {
                         "node_id": current_id, "type": ntype,
-                        "output_preview": "(empty array)",
-                    }}
-                    nexts = spec.exec_edges(current_id, "exec_then")
-                    if nexts:
-                        yield _edge_event(nexts[0])
-                    current_id = nexts[0]["target"] if nexts else None
+                        "output_preview": "(empty array)"}}
+                    current_id, ev = _follow(current_id, "exec_then")
                 else:
-                    outputs[current_id] = {
-                        "item": array[0], "index": 0,
-                    }
-                    foreach_stack.append(_ForEachFrame(
-                        node_id=current_id, items=array, index=0,
-                    ))
-                    self.audit.record(
-                        "node.exec", phase="node",
-                        node_id=current_id, node_type=ntype,
-                        label=node_label, items=len(array), duration_ms=0,
-                    )
+                    scope.set(current_id, {"item": array[0], "index": 0, "results": []}, step)
+                    foreach_stack.append(_ForEachFrame(node_id=current_id, items=array))
                     yield {"event_type": "node_end", "data": {
                         "node_id": current_id, "type": ntype,
-                        "output_preview": f"{len(array)} items",
-                    }}
-                    nexts = spec.exec_edges(current_id, "exec_body")
-                    if nexts:
-                        yield _edge_event(nexts[0])
-                    current_id = nexts[0]["target"] if nexts else None
+                        "output_preview": f"{len(array)} items"}}
+                    current_id, ev = _follow(current_id, "exec_body")
+                if ev:
+                    yield ev
+                continue
+
+            # -- Loop Start / Loop End: a loop with state -----------------
+            if ntype in ("loop_start", "loop_end"):
+                yield {"event_type": "node_start", "data": {
+                    "node_id": current_id, "type": ntype, "label": node_label}}
+                broke = entry[0] == "exec_break"
+                if ntype == "loop_start":
+                    state = {v: resolved.get(f"init_{v}") for v in loop_vars(data)}
+                    scope.set(current_id, {**state, "index": 0}, step)
+                    yield {"event_type": "node_end", "data": {
+                        "node_id": current_id, "type": ntype,
+                        "output_preview": _preview(state) if state else "iteration 1"}}
+                    current_id, ev = _follow(current_id, "exec_body")
+                    if ev:
+                        yield ev
+                    continue
+                start = loop_start_of(current_id, data, {"nodes": spec.nodes})
+                cur, _ = scope.lookup(start["id"]) if start else (None, 0)
+                if start is None or cur is None:
+                    yield self._error_event(
+                        f"Loop End '{current_id}' has no Loop Start" if start is None else
+                        f"Loop End '{current_id}' was reached before Loop Start '{start['id']}'")
+                    run.stop = "error"
+                    return
+                sdata = start.get("data") or {}
+                # an unwired next value, or one whose source has not run yet
+                # (a break before it), keeps the current value
+                nxt = {v: (resolved[f"next_{v}"] if f"next_{v}" in resolved
+                           else cur.get(v)) for v in loop_vars(sdata)}
+                index = int(cur.get("index") or 0) + 1
+                try:
+                    limit = max(1, int(sdata.get("max_iterations") or 10))
+                except (TypeError, ValueError):
+                    limit = 10
+                go_on = not broke and _truthy(resolved.get("continue", True))
+                if go_on and index < limit:
+                    scope.set(start["id"], {**nxt, "index": index}, step)
+                    yield {"event_type": "node_end", "data": {
+                        "node_id": current_id, "type": ntype,
+                        "output_preview": f"iteration {index + 1}"}}
+                    current_id, ev = _follow(start["id"], "exec_body")
+                else:
+                    if go_on:
+                        yield {"event_type": "warning", "data": {"node_id": current_id, "message": (
+                            f"Loop '{start['id']}' stopped after max_iterations ({limit})")}}
+                    scope.set(current_id, {**nxt, "iterations": index}, step)
+                    yield {"event_type": "node_end", "data": {
+                        "node_id": current_id, "type": ntype,
+                        "output_preview": f"done after {index} iteration(s)"}}
+                    current_id, ev = _follow(current_id, "exec_out")
+                if ev:
+                    yield ev
+                continue
+
+            # -- Parallel / Parallel For Each: branches run concurrently ---
+            if ntype in ("parallel", "parallel_for_each"):
+                yield {"event_type": "node_start", "data": {
+                    "node_id": current_id, "type": ntype, "label": node_label}}
+                save_point = run.has_pauses and not branch
+                if save_point:
+                    flat_out, flat_seq = scope.flat()
+                    self._save_workflow_resume(spec, current_id, flat_out, flat_seq, work,
+                                               foreach_stack, sink.text)
+                async with self.audit.aspan("node", phase="node", node_id=current_id,
+                                            node_type=ntype, label=node_label):
+                    async for ev in self._fork(run, scope, node, resolved, sink, step,
+                                               branch=branch):
+                        yield ev
+                if run.stop:
+                    return
+                if save_point:
+                    self._clear_workflow_resume()
+                out, _ = scope.lookup(current_id)
+                yield {"event_type": "node_end", "data": {
+                    "node_id": current_id, "type": ntype,
+                    "output_preview": _preview(out or {})}}
+                current_id, ev = _follow(current_id, "exec_then")
+                if ev:
+                    yield ev
                 continue
 
             # -- look up node type from registry -------------------------
@@ -373,127 +725,150 @@ class DynamicGraph(TaskGraph):
                 yield self._error_event(
                     f"Unknown node type '{ntype}' on node '{current_id}'",
                 )
+                run.stop = "error"
                 return
 
-            node_label = data.get("label", current_id)
             yield {
                 "event_type": "node_start",
                 "data": {"node_id": current_id, "type": ntype,
                          "label": node_label},
             }
 
-            ctx = NodeContext(
-                graph=self,
-                node_id=current_id,
-                data=data,
-                inputs=resolved,
-                work=work,
-            )
-
             # Nodes that wait for the user (Ask User, Approve) can be resumed
             # after a disconnect: save where we are first.
-            pauses = bool(getattr(node_type, "pauses", False))
+            pauses = bool(getattr(node_type, "pauses", False)) and not branch
             if pauses:
-                self._save_workflow_resume(spec, current_id, outputs, produced_at,
-                                           work, foreach_stack, final_text)
+                flat_out, flat_seq = scope.flat()
+                self._save_workflow_resume(spec, current_id, flat_out, flat_seq,
+                                           work, foreach_stack, sink.text)
 
-            # -- execute (iterate the async generator) --------------------
+            inputs = {k: v for k, v in resolved.items() if k not in RUN_SETTINGS}
+            attempts = settings.attempts()
             node_out: dict[str, Any] = {}
-            try:
-                async with self.audit.aspan(
-                    "node", phase="node",
-                    node_id=current_id, node_type=ntype, label=node_label,
-                ):
-                    async for event in node_type.execute(ctx):
-                        etype = event.get("type", "")
-                        edata = event.get("data", {})
-                        if etype == "output":
-                            node_out.update(edata)
-                        elif etype == "event":
-                            evt = edata.get("event_type", "")
-                            if evt == "token":
-                                final_text += (edata.get("data", {})
-                                               .get("token", ""))
-                            elif evt == "reasoning":
-                                final_reasoning += (edata.get("data", {})
-                                                    .get("token", ""))
-                            yield edata
-                        elif etype == "warning":
-                            yield {
-                                "event_type": "warning",
-                                "data": edata,
-                            }
-            except Exception as exc:
-                log.exception("node %s failed", current_id)
-                if foreach_stack:
-                    yield {
-                        "event_type": "warning",
-                        "data": {
-                            "message": (
-                                f"Node '{current_id}' ({ntype}) failed "
-                                f"during ForEach iteration: {exc}"
-                            ),
-                        },
-                    }
-                    current_id = None
-                    continue
-                yield self._error_event(
-                    f"Node '{current_id}' ({ntype}) failed: {exc}",
-                    _tb.format_exc(),
-                )
-                return
+            error, trace = "", ""
+            for attempt, provider in enumerate(attempts):
+                last = attempt == len(attempts) - 1
+                # Errors are caught (not shown) while another attempt or an
+                # error route is left.
+                catch = not last or settings.on_error != "stop"
+                if attempt:
+                    yield {"event_type": "node_retry", "data": {
+                        "node_id": current_id, "attempt": attempt,
+                        "provider": provider or "", "error": error[:500]}}
+                    if provider == attempts[0] and settings.retry_delay:
+                        await asyncio.sleep(settings.retry_delay * (2 ** (attempt - 1)))
+                node_work = _work_for(work, provider, settings.provider_model)
+                ctx = NodeContext(graph=self, node_id=current_id, data=data,
+                                  inputs=dict(inputs), work=node_work)
+                mark = (len(sink.text), len(sink.reasoning))
+                node_out, error, trace = {}, "", ""
+                try:
+                    async with self.audit.aspan(
+                        "node", phase="node",
+                        node_id=current_id, node_type=ntype, label=node_label,
+                    ):
+                        async for event in node_type.execute(ctx):
+                            etype = event.get("type", "")
+                            edata = event.get("data", {})
+                            if etype == "output":
+                                node_out.update(edata)
+                            elif etype == "event":
+                                evt = edata.get("event_type", "")
+                                if evt == "error" and catch:
+                                    error = str((edata.get("data") or {}).get("message")
+                                                or "node reported an error")
+                                    continue
+                                if evt == "token":
+                                    sink.text += (edata.get("data", {}).get("token", ""))
+                                elif evt == "reasoning":
+                                    sink.reasoning += (edata.get("data", {}).get("token", ""))
+                                yield edata
+                            elif etype == "warning":
+                                yield {"event_type": "warning", "data": edata}
+                except Exception as exc:
+                    log.exception("node %s failed", current_id)
+                    error = f"{type(exc).__name__}: {exc}"
+                    trace = _tb.format_exc()
+                finally:
+                    _merge_back(work, node_work)
+                if node_out.get("_abort") and catch and not error:
+                    error = "the node stopped the workflow"
+                if not error:
+                    break
+                sink.text, sink.reasoning = sink.text[:mark[0]], sink.reasoning[:mark[1]]
 
-            outputs[current_id] = node_out
-            produced_at[current_id] = _step
+            if error:
+                route = settings.on_error
+                if route == "branch" and not spec.exec_edges(current_id, "exec_error"):
+                    route = "stop"
+                if route in ("branch", "continue"):
+                    yield {"event_type": "warning", "data": {
+                        "message": f"Node '{current_id}' ({ntype}) failed: {error}",
+                        "node_id": current_id}}
+                    scope.set(current_id, {"error": error}, step)
+                    if pauses:
+                        self._clear_workflow_resume()
+                    yield {"event_type": "node_end", "data": {
+                        "node_id": current_id, "type": ntype,
+                        "output_preview": f"error: {error[:180]}", "error": error}}
+                    current_id, ev = _follow(
+                        current_id, "exec_error" if route == "branch" else "exec_out")
+                    if ev:
+                        yield ev
+                    continue
+                if trace or catch:
+                    # An exception, or an error the retries swallowed.
+                    if foreach_stack:
+                        yield {"event_type": "warning", "data": {"message": (
+                            f"Node '{current_id}' ({ntype}) failed "
+                            f"during ForEach iteration: {error}")}}
+                        current_id = None
+                        continue
+                    yield self._error_event(
+                        f"Node '{current_id}' ({ntype}) failed: {error}", trace or None)
+                    run.stop = "error"
+                    return
+
+            scope.set(current_id, node_out, step)
             if pauses:
                 self._clear_workflow_resume()
 
             if "_final_text" in node_out:
-                final_override = (
+                run.final_override = (
                     str(node_out.get("_final_text") or ""),
                     str(node_out.get("_final_reasoning") or ""),
                 )
-                final_saved = bool(node_out.get("_final_saved"))
+                run.final_saved = bool(node_out.get("_final_saved"))
             if node_out.get("_final_reset"):
                 # Text streamed so far was saved by the node (e.g. the text
                 # before a tool round); only what follows is the final reply.
-                final_text, final_reasoning, final_override = "", "", None
-                final_saved = False
+                sink.text, sink.reasoning = "", ""
+                run.final_override = None
+                run.final_saved = False
             if node_out.get("_final_append"):
                 # Add to the reply built so far (e.g. a summary after a report).
-                prev_text, prev_reasoning = final_override or ("", "")
-                final_override = (prev_text + str(node_out["_final_append"]), prev_reasoning)
-                final_saved = False
+                prev_text, prev_reasoning = run.final_override or ("", "")
+                run.final_override = (prev_text + str(node_out["_final_append"]),
+                                      prev_reasoning)
+                run.final_saved = False
             if node_out.get("_abort"):
                 # The node already reported the error; stop without ``done``.
+                run.stop = "abort"
                 return
-
-            # -- build preview for node_end event ------------------------
-            preview = ""
-            for v in node_out.values():
-                if isinstance(v, str):
-                    preview = v[:200]
-                    break
-                if isinstance(v, (dict, list, int, float, bool)):
-                    try:
-                        preview = json.dumps(v, ensure_ascii=False)[:200]
-                    except (TypeError, ValueError):
-                        continue
-                    break
 
             node_end_data: dict[str, Any] = {
                 "node_id": current_id, "type": ntype,
-                "output_preview": preview,
+                "output_preview": _preview(node_out),
             }
-
             if ntype == "output":
-                node_end_data["final_output"] = final_text
-
+                node_end_data["final_output"] = sink.text
             yield {"event_type": "node_end", "data": node_end_data}
 
-            # -- output node → stop execution --------------------------------
+            # -- output node → stop execution (a branch: end the branch) ---
             if ntype == "output":
-                break
+                if not branch:
+                    run.stop = "output"
+                return
 
             # -- follow exec edge to the next node -----------------------
             # A node picks its exec output with ``_exec`` (branch nodes);
@@ -504,48 +879,102 @@ class DynamicGraph(TaskGraph):
                 handle = "exec_true" if node_out.get("_condition", True) else "exec_false"
             else:
                 handle = "exec_out"
-            nexts = spec.exec_edges(current_id, handle)
+            current_id, ev = _follow(current_id, handle)
+            if ev:
+                yield ev
 
-            if nexts:
-                yield _edge_event(nexts[0])
-            current_id = nexts[0]["target"] if nexts else None
+    # ------------------------------------------------------------------
+    # Fork / join
+    # ------------------------------------------------------------------
+
+    async def _fork(self, run: _Run, scope: _Scope, node: dict, resolved: dict,
+                    sink: _Sink, step: int, *, branch: str) -> AsyncIterator[dict]:
+        """Run a Parallel node's branches (or a Parallel For Each body per item)
+        at the same time, then join: branch outputs are merged into *scope*
+        (Parallel) or collected from the ``result`` pin (Parallel For Each)."""
+        spec = run.spec
+        nid = node["id"]
+        jobs: list[tuple[str, str, _Scope, _Sink]] = []
+        if node.get("type") == "parallel":
+            edges = [e for e in spec.outgoing(nid)
+                     if e.get("type") == "exec"
+                     and str(e.get("sourceHandle", "")).startswith("exec_branch_")]
+            edges.sort(key=lambda e: _branch_index(e.get("sourceHandle", "")))
+            for e in edges:
+                tag = f"{branch}/{nid}:{_branch_index(e['sourceHandle'])}".lstrip("/")
+                jobs.append((tag, e["target"], _Scope(scope), _Sink()))
+            limit = max(1, len(jobs))
         else:
-            if unbounded:
-                yield self._error_event(
-                    f"Workflow exceeded the step ceiling ({max_steps}) without a "
-                    "budget. Set budget_seconds / budget_tokens on the Start node."
-                )
-            else:
-                yield self._error_event(
-                    f"Workflow exceeded max steps ({max_steps}). "
-                    "This may indicate an infinite loop in the workflow; raise "
-                    "max_steps (0 = unbounded) on the Start node for long loops."
-                )
-        if budget_hit:
-            yield self._error_event("Workflow budget exhausted; stopping.")
+            items = _as_list(resolved.get("array"))
+            body = spec.exec_edges(nid, "exec_body")
+            limit = max(1, _int_or_none(resolved.get("concurrency")) or 4)
+            if body:
+                for i, item in enumerate(items):
+                    child = _Scope(scope)
+                    child.set(nid, {"item": item, "index": i}, step)
+                    tag = f"{branch}/{nid}:{i}".lstrip("/")
+                    jobs.append((tag, body[0]["target"], child, _Sink()))
 
-        # -- persist final response to conversation ----------------------
-        if final_override is not None:
-            if not final_saved:
-                from acai.tasks.graph import CompletedAcc
-                self._save_response(CompletedAcc(
-                    text=final_override[0], reasoning=final_override[1],
-                ))
-            final_text = final_override[0]
-        elif final_text and self.conversation:
-            msg: dict = {"role": "assistant", "content": final_text}
-            if final_reasoning:
-                msg["reasoning"] = final_reasoning
-            if getattr(self.audit, "request_id", ""):
-                msg["audit_id"] = self.audit.request_id  # for UI feedback
-            self.chat.append(self.conversation, msg)
+        async for ev in self._run_branches(run, jobs, limit):
+            yield ev
+        if run.stop:
+            return
 
-        yield {
-            "event_type": "workflow_end",
-            "data": {"workflow_id": spec.id, "output": final_text[:500]},
-        }
-        git = await self._finalize_git(work)
-        yield self._done_event(git)
+        for _tag, _target, child, csink in jobs:
+            sink.text += csink.text
+            sink.reasoning += csink.reasoning
+        if node.get("type") == "parallel":
+            for _tag, _target, child, _ in jobs:
+                child.merge_up()
+            scope.set(nid, {"branches": len(jobs)}, run.step)
+        else:
+            results = [self._resolve_inputs(spec, child, nid, {}).get("result")
+                       for _tag, _target, child, _ in jobs]
+            scope.set(nid, {"results": results, "count": len(results),
+                            "item": None, "index": len(results)}, run.step)
+
+    async def _run_branches(self, run: _Run, jobs: list, limit: int) -> AsyncIterator[dict]:
+        if not jobs:
+            return
+        queue: asyncio.Queue = asyncio.Queue()
+        done = object()
+        failures: list[BaseException] = []
+        sem = asyncio.Semaphore(limit)
+
+        async def go(tag: str, target: str, child: _Scope, csink: _Sink) -> None:
+            try:
+                async with sem:
+                    if run.stop:
+                        return
+                    async for ev in self._walk(run, child, target, csink,
+                                               foreach_stack=[], branch=tag):
+                        queue.put_nowait(ev if "branch" in ev else {**ev, "branch": tag})
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:  # an error, or RunParked: re-raised after the join
+                failures.append(exc)
+            finally:
+                queue.put_nowait(done)
+
+        tasks = [asyncio.create_task(go(*job)) for job in jobs]
+        remaining = len(tasks)
+        try:
+            while remaining:
+                ev = await queue.get()
+                if ev is done:
+                    remaining -= 1
+                    if failures or run.stop in ("error", "abort"):
+                        for t in tasks:
+                            if not t.done():
+                                t.cancel()
+                    continue
+                yield ev
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+        if failures:
+            raise failures[0]
 
 
     # ------------------------------------------------------------------
@@ -571,7 +1000,8 @@ class DynamicGraph(TaskGraph):
             "outputs": outs,
             "produced_at": produced_at,
             "variables": variables,
-            "foreach": [{"node_id": f.node_id, "items": f.items, "index": f.index}
+            "foreach": [{"node_id": f.node_id, "items": f.items, "index": f.index,
+                         "results": [r for r in f.results if _jsonable(r)]}
                         for f in foreach_stack if _jsonable(f.items)],
             "final_text": final_text,
         }})

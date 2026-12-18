@@ -82,4 +82,7 @@ def main(argv=None):
 
     with with_cache_location("acai"):
         cli = CommandLineInterface(acai.cli, prog="acai", description="Acai — AI agent swarm CLI")
-        cli.run(argv)
+        rc = cli.run(argv)
+    # the command's exit code (e.g. ``acai serve`` whose server died or memwatch killed); other
+    # return values (None, objects, booleans) exit 0 as before
+    return rc if isinstance(rc, int) and not isinstance(rc, bool) else 0
