@@ -1,5 +1,5 @@
 .PHONY: doc build-doc serve-doc update-doc virtual-env install back-dev front-dev \
-       build-ui build-wheel build clean tests test-all test-integration hello vllm
+       build-ui build-wheel build clean tests test-all test-integration hello vllm vllm-qwen4
 
 doc: build-doc
 
@@ -25,6 +25,17 @@ back-dev:
 
 vllm:
 	(. $(VENV)/bin/activate && FLASK_STATIC=$(pwd) acai serve --model "Qwen/Qwen3-Coder-Next-FP8")
+
+# Qwen4-35B-A3B NVFP4 + MTP from the milabench homelab entry, sized to leave the Spark room for other work:
+# 8 sequences, 6 GiB of KV (~456k tokens) instead of the benchmark's 32 / 10 GiB. Served by the vLLM nightly in
+# QWEN4_VLLM (167 s start, ~68 GiB in all); QWEN4_VLLM= runs the entry's podman image instead (192 s, ~78 GiB).
+# Both get a 65 GiB hard cap (systemd scope / podman --memory) and memwatch; see acai serve --help.
+QWEN4_ARGS ?= --max-num-seqs 8 --kv-cache-memory-bytes 6442450944
+QWEN4_VLLM ?= /opt/acai/.venv-vllm035/bin/vllm
+
+vllm-qwen4:
+	(. $(VENV)/bin/activate && acai serve --milabench homelab-vllm-qwen4-35b-a3b-nvfp4-mtp \
+		--server_args "$(QWEN4_ARGS)" $(if $(QWEN4_VLLM),--vllm_bin $(QWEN4_VLLM)))
 
 vllm-small:
 	(. $(VENV)/bin/activate && FLASK_STATIC=$(pwd) acai serve --model "google/gemma-4-31B-it")

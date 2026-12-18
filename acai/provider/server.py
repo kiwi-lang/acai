@@ -44,6 +44,42 @@ def _kill_tree(pid: int, sig: int = signal.SIGTERM) -> None:
         pass
 
 
+def stop_container(name: str, runtime: str = "podman", *, kill: bool = False, timeout: float = 10) -> None:
+    """Stop and remove container *name* (no error when it is gone).
+
+    A ``podman run`` client killed with SIGKILL leaves its container running under conmon: the
+    server's memory is only freed when the container itself stops. *kill*: SIGKILL it at once."""
+    if not name:
+        return
+    import shutil
+
+    exe = shutil.which(runtime) or runtime
+    steps = [[exe, "kill", name]] if kill else [[exe, "stop", "-t", str(int(timeout)), name]]
+    steps.append([exe, "rm", "-f", name])
+    for argv in steps:
+        try:
+            subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=timeout + 20, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("%s: %s", " ".join(argv), exc)
+
+
+def memory_scope_argv(gib) -> list[str]:
+    """``systemd-run --user --scope`` with ``MemoryMax`` = *gib* (no swap): a hard cap on a server
+    that runs without a container, as ``podman run --memory`` for one that does. On the GB10 the
+    cgroup is charged for the GPU allocations too. ``[]`` when *gib* is 0 or there is no systemd-run."""
+    import shutil
+
+    try:
+        gib = int(float(gib or 0))
+    except (TypeError, ValueError):
+        return []
+    exe = shutil.which("systemd-run")
+    if gib <= 0 or not exe:
+        return []
+    return [exe, "--user", "--scope", "--quiet", "-p", f"MemoryMax={gib}G", "-p", "MemorySwapMax=0", "--"]
+
+
 class LLMServerError(RuntimeError):
     """Raised when the LLM server fails to start or crashes."""
 
@@ -77,6 +113,22 @@ class LLMServer:
     @property
     def managed(self) -> bool:
         return self.config.managed
+
+    @property
+    def container(self) -> str:
+        """The container the launch command runs the server in ('' for a plain process)."""
+        return str((self.config.extra or {}).get("container") or "")
+
+    @property
+    def container_runtime(self) -> str:
+        return str((self.config.extra or {}).get("container_runtime") or "podman")
+
+    def kill_now(self) -> None:
+        """SIGKILL the server at once (memory emergency): its process group and its container."""
+        if self.process is not None:
+            _kill_tree(self.process.pid, signal.SIGKILL)
+        if self.container:
+            stop_container(self.container, self.container_runtime, kill=True)
 
     def is_running(self) -> bool:
         if self.process is not None and self.process.poll() is None:
@@ -159,6 +211,8 @@ class LLMServer:
         if other_pid is None:
             return
         alive = _pid_alive(other_pid)
+        if alive and self.container:
+            stop_container(self.container, self.container_runtime)
         if alive and not self._lock_pid_is_ours(other_pid):
             log.warning("lock file pid %d is not our server (reused pid): ignoring it", other_pid)
         elif alive:
@@ -209,6 +263,9 @@ class LLMServer:
 
         cmd = self.config.build_command()
         env = build_env()
+        env.update({str(k): str(v) for k, v in ((self.config.extra or {}).get("env") or {}).items()})
+        if cache := (self.config.extra or {}).get("container_cache"):
+            os.makedirs(cache, exist_ok=True)     # mounted on the container's /root/.cache
 
         os.makedirs(self._log_dir, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S")
@@ -216,10 +273,13 @@ class LLMServer:
         self._current_log_path = log_path
         self._log_file = open(log_path, "w", buffering=1)
 
-        log.info("starting LLM server: %s", cmd)
+        argv = shlex.split(cmd)
+        if (cap := memory_scope_argv((self.config.extra or {}).get("memory_max_gib"))):
+            argv = cap + argv
+        log.info("starting LLM server: %s", shlex.join(argv))
         log.info("LLM server logs → %s", log_path)
         self.process = subprocess.Popen(
-            shlex.split(cmd),
+            argv,
             stdout=self._log_file,
             stderr=subprocess.STDOUT,
             env=env,
@@ -248,6 +308,8 @@ class LLMServer:
                 self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        if self.container:
+            stop_container(self.container, self.container_runtime)
 
         self.process = None
         self._clear_lock()

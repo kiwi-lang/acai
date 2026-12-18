@@ -120,6 +120,9 @@ def create_worker_router(
         enable_thinking = body.get("enable_thinking")
         response_format = body.get("response_format")
         sampling = body.get("sampling") if isinstance(body.get("sampling"), dict) else None
+        # an external server follows the active provider (switched with POST /agent/providers/{name}/activate);
+        # a managed one stays the provider of the server this worker started
+        active = config.active_provider() if extern_llm else provider
 
         log.info(
             "[%s] llm/complete  messages=%d  tools=%s  provider=%s",
@@ -131,8 +134,8 @@ def create_worker_router(
         # before they hit vLLM and potentially OOM the GPU
         try:
             from acai.utils.tokens import fits_context, estimate_payload_tokens
-            ctx_window = provider.context_window or 128000
-            max_out = provider.max_tokens or 4096
+            ctx_window = active.context_window or 128000
+            max_out = active.max_tokens or 4096
             fits, est_tokens, avail = fits_context(body, ctx_window, max_out)
             if not fits:
                 log.error(
@@ -171,10 +174,10 @@ def create_worker_router(
             else:
                 log.warning("[%s] provider %r not found, using local",
                             task_id, provider_override["name"])
-                llm_cfg = provider
+                llm_cfg = active
                 use_local = True
         else:
-            llm_cfg = provider
+            llm_cfg = active
             use_local = True
 
         if use_local and not extern_llm and not llm_server.is_running() and llm_server.managed:

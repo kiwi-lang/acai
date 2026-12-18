@@ -189,6 +189,8 @@ def record(workspace: str, name: str, prov: ProviderConfig, pid: int, fraction: 
            "pid_start": proc_start_time(pid), "fraction": round(float(fraction), 3),
            "endpoint": base_url(prov.endpoint), "model": prov.model, "started": now, "last_used": now,
            "pinned": bool(prev.get("pinned", False))}
+    if (prov.extra or {}).get("container"):
+        rec.update(container=prov.extra["container"], container_runtime=prov.extra.get("container_runtime", "podman"))
     with _lock:
         _write(_meta_path(workspace, name), rec)
         if server is not None:
@@ -253,6 +255,10 @@ def kill(workspace: str, name: str, timeout: float = 30) -> bool:
         _kill_tree(pid, signal.SIGKILL)
         time.sleep(0.5)
         _reap(pid)
+    if rec.get("container"):
+        from acai.provider.server import stop_container
+
+        stop_container(rec["container"], rec.get("container_runtime", "podman"))
     forget(workspace, name)
     return True
 

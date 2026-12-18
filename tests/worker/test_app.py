@@ -439,6 +439,30 @@ class TestLLMComplete:
         events = _parse_sse(resp.text)
         assert events[0]["data"]["token"] == "from openai"
 
+    def test_extern_llm_follows_the_active_provider(self, config, mock_registry, mock_llm_server,
+                                                    mock_sandbox_proxy):
+        """extern_llm: a provider activated after the worker started is the one called."""
+        from acai.worker.app import create_worker_router
+
+        first = _make_provider(name="first", model="m1")
+        second = _make_provider(name="second", model="m2")
+        config.active_provider.return_value = first
+        llm = MagicMock()
+        llm.stream.return_value = [StreamDone()]
+        create = MagicMock(return_value=llm)
+        stack = _patch_worker_deps(mock_registry, mock_llm_server, mock_sandbox_proxy,
+                                   [patch("acai.worker.app.create_llm", create)])
+        with stack:
+            router, _, _, _ = create_worker_router(config, extern_llm=True)
+            app = FastAPI()
+            app.include_router(router)
+            cl = TestClient(app)
+            config.active_provider.return_value = second          # POST /agent/providers/second/activate
+            resp = cl.post("/worker/llm/complete", json={"messages": [{"role": "user", "content": "Hi"}],
+                                                         "task_id": "t9"})
+        assert resp.status_code == 200
+        assert create.call_args[0][0].name == "second"
+
     def test_provider_override_not_found(self, config, mock_registry, mock_llm_server, mock_sandbox_proxy):
         """Unknown provider override falls back to local provider."""
         from acai.worker.app import create_worker_router

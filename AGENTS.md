@@ -84,7 +84,8 @@ embeddings.
 
 ## Milabench as a model catalog
 
-- Configs: `/opt/work/benchdevenv/milabench/config/homelab/` (`_base.yaml` bases, plus text, toolcall, coding-agent,
+- Configs: `/opt/work/benchdevenv/projects/homelab/configs/homelab/` (the homelab repo, the catalog default since
+  2026-12-18; `milabench/config/homelab/` is an older copy) (`_base.yaml` bases, plus text, toolcall, coding-agent,
   thinking, embeddings, image, image-edit, tts, finetune, finetune-diffusion, vision, ocr, …). An entry has
   `inherits`, `definition` (bench dir), `server.backend` (vllm / vllm-omni / sglang / trtllm / raw command),
   `server.argv` (the model as a bare key, plus engine flags) and `client.argv.--model`.
@@ -121,6 +122,27 @@ embeddings.
   `vllm serve`, `llama-server` or `sglang` process exists, or when `nvidia-smi` lists compute apps (the GB10 reports
   no memory use); `ignore_pids` skips ACAI's own servers and their children. `ACAI_HUB_GPU_GUARD=off` disables it.
   Options: `hub.milabench.dir|config|runs|report`.
+- **`acai serve --milabench <entry>`** (or `--model <entry>` without a `/`): serves a catalog entry (`catalog.find`:
+  full name, without `homelab-`, or provider name; `--milabench_config` for another folder). `--server_args "--flag v"`
+  replaces the entry's flags (`--flag=!` removes one), `--dry_run 1` prints the command. A `server.command` entry
+  (podman image, e.g. Qwen4) keeps its container, renamed `acai-<provider>` (never milabench's name: `--replace`
+  would kill a bench), `--rm`, and `--memory` = `hub.gpu_memory_max` × RAM: the GB10 charges the container's cgroup
+  for weights/KV (not for driver-pinned host memory such as Qwen4's n-gram table). `LLMServer.stop`/`kill_now` and
+  `hub.kill` also `podman stop|kill` + `rm -f` the container (a SIGKILLed `podman run` client leaves it running).
+  `provider/memwatch.py` (memguard's triggers, ACAI-side) runs next to the server: SIGKILL below
+  `--min_available_gb` (8, above memguard's 6), memory pressure full > `--psi_full` (20 %), NVIDIA Xid (or driver
+  OOM below 32 GiB available); drops the model files' page cache when MemFree is low. Log:
+  `workspace/logs/memwatch_*.jsonl`. `make vllm-qwen4` = Qwen4-35B-A3B NVFP4 + MTP, 8 seqs, 6 GiB KV: ~78 GiB of the
+  Spark in all (50 GB in the container), ~35 GiB left available (2026-12-18).
+  The container's `/root/.cache` is `/opt/acai/.cache/containers/<image>` (`hub.container_cache`; made at launch):
+  FlashInfer JIT/autotune and Triton caches survive `--rm`, engine init 91 s → 26 s, start 271 s → 192 s.
+  `--load-format fastsafetensors` loads the weights in 10 s instead of 95 s but stages them on the GPU: driver
+  `NV_ERR_NO_MEMORY`, machine at 96 GiB used, memwatch killed it. Don't use it on the Spark.
+  `--vllm_bin PATH` runs the entry without its container (its `-e` variables kept in `extra.env`) under
+  `systemd-run --user --scope -p MemoryMax=` (same cap). `/opt/acai/.venv-vllm035` = vLLM nightly
+  0.36.0rc1.dev384 (torch 2.14.0+cu130 from PyPI: the driver is CUDA 13.0, no cu132; flashinfer 0.7.7). 0.35.0
+  only registers `Qwen4Exp*`; the nightly knows `Qwen4MoeForConditionalGeneration`. Qwen4 NVFP4 from it: 167 s start
+  (MTP head no longer re-reads the checkpoint), 51 GB MemAvailable left (container: 35), tool calls OK, 38 tok/s.
 - **Provider kinds:** `ProviderConfig.kind` = `chat` (default) | `embedding` | `image` | `tts`. Only `chat` providers
   are picked by `active_provider()` / `local_provider()` / `GET /models`.
 - **Service manager (`acai/hub/manager.py`):** every managed server is recorded in `workspace/services/<name>.json`

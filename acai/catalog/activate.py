@@ -219,6 +219,85 @@ def entry_kind(entry: dict) -> str:
     return ""
 
 
+CONTAINER_RUNTIMES = ("podman", "docker")
+
+
+def _mem_total_gib() -> float:
+    try:
+        with open("/proc/meminfo") as f:
+            return int(next(l for l in f if l.startswith("MemTotal")).split()[1]) / 2**20
+    except (OSError, StopIteration, ValueError):
+        return 0.0
+
+
+def container_memory_gib() -> int:
+    """The container's hard memory limit: ``hub.gpu_memory_max`` of the machine's RAM (0: none).
+
+    On the GB10 the container's cgroup is charged for the GPU allocations too (weights, KV cache
+    and CUDA graphs show up as its shmem), so ``--memory`` really caps the server: past it, the
+    server fails inside its container instead of pushing the machine into a freeze."""
+    return int(memory_cap() * _mem_total_gib())
+
+
+def container_cache_dir(image: str) -> str:
+    """Host folder kept across runs for a container image's compile caches (``hub.container_cache``,
+    default ``/opt/acai/.cache/containers``, one subfolder per image)."""
+    root = _opt("hub.container_cache", str, "") or "/opt/acai/.cache/containers"
+    slug = "".join(c if c.isalnum() or c in "-_." else "_" for c in image.rsplit("/", 1)[-1])
+    return os.path.join(root, slug)
+
+
+def container_env(command: list[str]) -> dict[str, str]:
+    """The ``-e``/``--env K=V`` variables of a container command (to run its server without it)."""
+    env, i = {}, 0
+    while i < len(command):
+        a, value = str(command[i]), None
+        if a in ("-e", "--env") and i + 1 < len(command):
+            value, i = str(command[i + 1]), i + 1
+        elif a.startswith(("--env=", "-e=")):
+            value = a.split("=", 1)[1]
+        if value and "=" in value:
+            k, v = value.split("=", 1)
+            env[k] = v
+        i += 1
+    return env
+
+
+def container_command(command: list[str], pname: str, memory_gib: int = 0,
+                      cache_dir: str = "") -> tuple[list[str], str]:
+    """A milabench ``server.command`` for ACAI: ``(command, container name)``.
+
+    ``podman|docker run``: the container is renamed ``acai-<provider>`` (milabench's own name with
+    ``--replace`` would stop a benchmark's server), always ``--rm``, and limited to *memory_gib*
+    (``--memory``, no swap) unless the command sets its own, and *cache_dir* is mounted on the
+    container's ``/root/.cache`` (FlashInfer JIT kernels and autotune results, Triton, torch.compile:
+    ~1 min of every start otherwise, lost with ``--rm``). The image is the command's last item.
+    Other commands: unchanged, no name."""
+    cmd = [str(x) for x in command]
+    if not cmd or os.path.basename(cmd[0]) not in CONTAINER_RUNTIMES or "run" not in cmd[1:2]:
+        return cmd, ""
+    name = "acai-" + pname
+    out, i = cmd[:2], 2
+    while i < len(cmd):
+        a = cmd[i]
+        if a == "--name" and i + 1 < len(cmd):
+            i += 2
+            continue
+        if a.startswith("--name="):
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    if "--rm" not in out:
+        out.insert(2, "--rm")
+    if cache_dir and len(out) > 2:          # created at launch (LLMServer), not here: plans have no side effect
+        out[-1:-1] = ["-v", f"{cache_dir}:/root/.cache", "-e", "TRITON_CACHE_DIR=/root/.cache/triton"]
+    if memory_gib > 0 and not any(a == "--memory" or a.startswith(("--memory=", "-m")) for a in out):
+        out[2:2] = [f"--memory={memory_gib}g", f"--memory-swap={memory_gib}g"]
+    out[2:2] = ["--name", name]
+    return out, name
+
+
 def _vllm(entry: dict, pname: str, kind: str) -> tuple[str, float, int, list[str]]:
     model = entry["model"]
     if kind == "embedding":
@@ -238,9 +317,15 @@ def _vllm(entry: dict, pname: str, kind: str) -> tuple[str, float, int, list[str
                 extra += ["--tool-call-parser", _guess_tool_parser(model)]
         if flag(argv, "--reasoning-parser") is None and (rp := _guess_reasoning_parser(model)):
             extra += ["--reasoning-parser", rp]
-    exe = _bin("hub.vllm_bin", DEFAULT_VLLM_BIN, "vllm")
-    tpl = _template([exe, "serve", "{model}", "--host {server_host}", "--port {server_port}",
-                     "--served-model-name {slug}"], argv + extra)
+    tail = ["{model}", "--host {server_host}", "--port {server_port}", "--served-model-name {slug}"]
+    if entry.get("server_command"):
+        # the image's entrypoint is ``vllm serve``: the command is followed by the model and the flags
+        cmd, _ = container_command(entry["server_command"], pname, container_memory_gib(),
+                                   container_cache_dir(str(entry["server_command"][-1])))
+        tpl = " ".join([_q(a) for a in cmd] + tail + [_q(a) for a in argv + extra])
+    else:
+        exe = _bin("hub.vllm_bin", DEFAULT_VLLM_BIN, "vllm")
+        tpl = _template([exe, "serve"] + tail, argv + extra)
     ctx = int(float(flag(argv, "--max-model-len", 0) or 0)) or 32768
     return tpl, argv_fraction(argv), ctx, []
 
@@ -374,6 +459,12 @@ def to_provider(entry: dict, *, port: int = 9123, name: str = "",
                    else _omni if entry.get("backend") == "vllm-omni" else _vllm)
         tpl, frac, ctx, warnings = builder(entry, pname, kind)
         backend = "llamacpp" if entry.get("group") == "llamacpp" else "vllm"
+        if builder is _vllm and entry.get("server_command"):
+            cmd, container = container_command(entry["server_command"], pname)
+            extra = {"source": entry["name"]}
+            if container:
+                extra.update(container=container, container_runtime=cmd[0],
+                             container_cache=container_cache_dir(str(entry["server_command"][-1])))
     ctx = ctx or 32768
     prov = ProviderConfig(
         name=pname, backend=backend,

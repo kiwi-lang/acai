@@ -13,6 +13,9 @@
 # StarUML documentation
 *.mdj
 
+.local/
+.vscode/
+
 ### Python ###
 
 # Byte-compiled / optimized / DLL files

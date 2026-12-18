@@ -421,6 +421,8 @@ def build_catalog(config_dir: str, report_path: str | None = None, *, arch: str 
                 "enabled": bool(cfg.get("enabled")), "tags": cfg.get("tags", []),
                 "group": cfg.get("group", ""), "backend": backend, "model": model,
                 "url": cfg.get("url", ""), "server_argv": argv,
+                # a raw launch command (e.g. ``podman run ... <image>``) replacing the backend's own
+                "server_command": [str(x) for x in (server.get("command") or [])],
                 "task": str(((cfg.get("client") or {}).get("argv") or {}).get("--task", "") or ""),
                 "variant_of": None, "variants": [], "results": None,
             }
