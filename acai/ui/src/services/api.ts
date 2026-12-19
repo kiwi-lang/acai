@@ -526,6 +526,8 @@ export interface WorkflowSpec {
     name: string;
     description: string;
     builtin?: boolean;
+    /** the code the graph was made from (kept so exporting it gives that code back) */
+    source?: string;
     nodes: Array<{
         id: string;
         type: string;
@@ -795,9 +797,11 @@ export interface PythonParseResult {
 }
 
 /** Parse DSL code into a graph (the server interprets it, never runs it). */
-export async function workflowFromPython(code: string): Promise<PythonParseResult> {
+/** Code → graph.  *base*: the graph the code replaces (unchanged edges keep their ids,
+ *  nodes the code does not place keep their position). */
+export async function workflowFromPython(code: string, base?: WorkflowSpec): Promise<PythonParseResult> {
     return request<PythonParseResult>('/workflows/dsl/to-graph', {
-        method: 'POST', body: JSON.stringify({ code }),
+        method: 'POST', body: JSON.stringify({ code, base }),
     });
 }
 

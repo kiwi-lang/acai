@@ -100,6 +100,75 @@ def loop_start_of(node_id: str, data: dict | None, spec: dict | None) -> dict | 
     return starts[0] if len(starts) == 1 else None
 
 
+#: Pin colors by type (the editor's palette), for pins whose type is deduced.
+TYPE_COLORS = {
+    "string": "#7fba55", "message": "#5b9bd5", "message_list": "#5b9bd5", "stream": "#5cc6c6",
+    "json": "#d4a44c", "bool": "#e06090", "int": "#cc7832", "float": "#cc7832",
+    "format": "#c06cdb", "options": "#9f7aea", "any": "#888888",
+}
+_MAX_DEDUCE_DEPTH = 6
+
+
+def _pin_type_of(node_id: str, handle: str, spec: dict, depth: int) -> str:
+    """Type of pin *handle* on node *node_id* (``any`` when unknown)."""
+    from acai.tasks.nodes import get as get_type, node_pins
+
+    node = next((n for n in (spec or {}).get("nodes") or [] if n.get("id") == node_id), None)
+    nt = get_type((node or {}).get("type", "")) if node else None
+    if nt is None:
+        return "any"
+    pin = next((p for p in nt.pins if p.id == handle), None)
+    if pin is None and depth < _MAX_DEDUCE_DEPTH:
+        data = {**(node.get("data") or {}), "_node_id": node_id}
+        pin = next((p for p in node_pins(nt, data, spec, _depth=depth + 1) if p.id == handle), None)
+    return pin.pin_type if pin else "any"
+
+
+def loop_var_types(start_id: str, spec: dict | None, depth: int = 0) -> dict[str, str]:
+    """Type of each variable of Loop Start *start_id*, deduced from the wiring.
+
+    In order: the pin feeding ``<var> (start)``; else the pin feeding its
+    Loop End's ``<var> (next)``; else an input reading the variable (on either
+    node).  ``any`` when nothing typed is wired.
+    """
+    spec = spec or {}
+    nodes = spec.get("nodes") or []
+    start = next((n for n in nodes if n.get("id") == start_id), None)
+    if start is None:
+        return {}
+    ends = [n["id"] for n in nodes if n.get("type") == "loop_end"
+            and (loop_start_of(n["id"], n.get("data") or {}, spec) or {}).get("id") == start_id]
+    edges = [e for e in spec.get("edges") or [] if e.get("type", "data") != "exec"]
+    out: dict[str, str] = {}
+    for v in loop_vars(start.get("data")):
+        found = "any"
+        feeds = ([(e["source"], e.get("sourceHandle", "")) for e in edges
+                  if e.get("target") == start_id and e.get("targetHandle") == f"data_init_{v}"]
+                 + [(e["source"], e.get("sourceHandle", "")) for e in edges
+                    if e.get("target") in ends and e.get("targetHandle") == f"data_next_{v}"])
+        for src, handle in feeds:
+            if src == start_id or src in ends:
+                continue
+            found = _pin_type_of(src, handle, spec, depth)
+            if found != "any":
+                break
+        if found == "any":
+            for e in edges:
+                if (e.get("source") == start_id or e.get("source") in ends) \
+                        and e.get("sourceHandle") == f"data_{v}" \
+                        and e.get("target") not in ends and e.get("target") != start_id:
+                    found = _pin_type_of(e["target"], e.get("targetHandle", ""), spec, depth)
+                    if found != "any":
+                        break
+        out[v] = found
+    return out
+
+
+def _var_pin(handle: str, label: str, side: str, pin_type: str) -> Pin:
+    return Pin.data(handle, label, TYPE_COLORS.get(pin_type, TYPE_COLORS["any"]), side,
+                    pin_type=pin_type)
+
+
 @register
 class LoopStartNode(_ExecutorNode):
     type = "loop_start"
@@ -116,10 +185,12 @@ class LoopStartNode(_ExecutorNode):
 
     @classmethod
     def dynamic_pins(cls, data: dict, spec: dict | None = None, **ctx: Any) -> list[Pin]:
+        types = loop_var_types(data.get("_node_id", ""), spec, ctx.get("_depth", 0)) if spec else {}
         pins: list[Pin] = []
         for v in loop_vars(data):
-            pins.append(Pin.data(f"data_init_{v}", f"{v} (start)", Colors.amber, "left", pin_type="any"))
-            pins.append(Pin.data(f"data_{v}", v, Colors.amber, "right", pin_type="any"))
+            t = types.get(v, "any")
+            pins.append(_var_pin(f"data_init_{v}", f"{v} (start)", "left", t))
+            pins.append(_var_pin(f"data_{v}", v, "right", t))
         return pins
 
 
@@ -142,10 +213,12 @@ class LoopEndNode(_ExecutorNode):
     @classmethod
     def dynamic_pins(cls, data: dict, spec: dict | None = None, **ctx: Any) -> list[Pin]:
         start = loop_start_of(data.get("_node_id", ""), data, spec)
+        types = loop_var_types(start["id"], spec, ctx.get("_depth", 0)) if start else {}
         pins: list[Pin] = []
         for v in loop_vars((start or {}).get("data")):
-            pins.append(Pin.data(f"data_next_{v}", f"{v} (next)", Colors.amber, "left", pin_type="any"))
-            pins.append(Pin.data(f"data_{v}", v, Colors.amber, "right", pin_type="any"))
+            t = types.get(v, "any")
+            pins.append(_var_pin(f"data_next_{v}", f"{v} (next)", "left", t))
+            pins.append(_var_pin(f"data_{v}", v, "right", t))
         return pins
 
 

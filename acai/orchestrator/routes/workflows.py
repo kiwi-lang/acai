@@ -136,7 +136,10 @@ def create_workflows_router(
         from acai.tasks.typecheck import typecheck
         body = await _json_body(request)
         try:
-            spec = parse_python(str(body.get("code", "")))
+            # base: the graph the code replaces (unchanged edges keep their ids,
+            # unplaced nodes their position)
+            base = body.get("base") if isinstance(body.get("base"), dict) else None
+            spec = parse_python(str(body.get("code", "")), base=base)
         except DSLError as exc:
             return JSONResponse({"error": str(exc), "line": exc.lineno}, status_code=400)
         td = tool_registry.mcp_definitions() if tool_registry else []

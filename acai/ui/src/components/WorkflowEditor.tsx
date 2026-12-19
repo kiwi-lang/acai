@@ -449,8 +449,13 @@ function NodeShell({ def, selected, connectedHandles, data, onUpdate, pinWidgets
   const diagErrors = (data._diagErrors as number) || 0;
   const diagWarnings = (data._diagWarnings as number) || 0;
 
-  const leftPins = def.pins.filter(p => p.side === 'left');
-  const rightPins = def.pins.filter(p => p.side === 'right');
+  // Pins that depend on the node's data (loop variables, Expression inputs,
+  // Parallel branches, run-settings error pins) follow the type's own pins.
+  const known = new Set(def.pins.map(p => p.id));
+  const pins = [...def.pins,
+    ...((data._dynamicPins || []) as PinDef[]).filter(p => !known.has(p.id) && known.add(p.id))];
+  const leftPins = pins.filter(p => p.side === 'left');
+  const rightPins = pins.filter(p => p.side === 'right');
   const leftCol = computeColumn(leftPins, true, connected, widgets);
   const rightCol = computeColumn(rightPins, false, connected, widgets);
   const leftH = leftCol.reduce((s, c) => s + c.rowH, 0);
@@ -1446,6 +1451,8 @@ const WorkflowEditor: FC = () => {
   const [workflowId, _setWorkflowId] = useState('');
   const [workflowName, setWorkflowName] = useState('New Workflow');
   const [workflowDesc, setWorkflowDesc] = useState('');
+  // the code this graph was made from: saved with it, so "From graph" gives that code back
+  const [workflowSource, setWorkflowSource] = useState('');
 
   const setWorkflowId = useCallback((id: string) => {
     _setWorkflowId(id);
@@ -1680,22 +1687,70 @@ const WorkflowEditor: FC = () => {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   [toolDefs, replyTypeFieldsMap, edges, nodes]);
 
-  const computeTypePins = (n: Node): PinDef[] => {
+  /* Type of a pin on a node: its type's own pins, else the pins its data adds. */
+  const pinTypeAt = (n: Node | undefined, handle: string, depth = 0): string => {
+    if (!n) return 'any';
+    const own = getPinDefs(n.type || '').find(p => p.id === handle);
+    if (own?.pin_type) return own.pin_type;
+    if (depth > 6) return 'any';
+    const dyn = [...computeTypePins(n, depth + 1), ...settingsPins((n.data || {}) as Record<string, unknown>)]
+      .find(p => p.id === handle);
+    return dyn?.pin_type || 'any';
+  };
+
+  /* Loop variable types, deduced from the wiring (same rule as the server):
+     the pin feeding "<v> (start)", else the one feeding "<v> (next)", else an input reading it. */
+  const loopVarTypes = (startId: string, depth: number): Record<string, string> => {
+    const start = nodes.find(x => x.id === startId);
+    if (!start) return {};
+    const starts = nodes.filter(x => x.type === 'loop_start');
+    const ends = new Set(nodes.filter(x => x.type === 'loop_end' && (
+      String((x.data as any)?.loop || '') === startId
+      || (!(x.data as any)?.loop && starts.length === 1))).map(x => x.id));
+    const own = (id: string) => id === startId || ends.has(id);
+    const out: Record<string, string> = {};
+    for (const v of loopVarList((start.data as any)?.vars)) {
+      let found = 'any';
+      const feeds = edges.filter(e => e.type !== 'exec' && !own(e.source) && (
+        (e.target === startId && e.targetHandle === `data_init_${v}`)
+        || (ends.has(e.target) && e.targetHandle === `data_next_${v}`)));
+      feeds.sort((a, b) => (a.target === startId ? 0 : 1) - (b.target === startId ? 0 : 1));
+      for (const e of feeds) {
+        found = pinTypeAt(nodes.find(x => x.id === e.source), String(e.sourceHandle || ''), depth);
+        if (found !== 'any') break;
+      }
+      if (found === 'any') {
+        for (const e of edges) {
+          if (e.type === 'exec' || !own(e.source) || own(e.target) || e.sourceHandle !== `data_${v}`) continue;
+          found = pinTypeAt(nodes.find(x => x.id === e.target), String(e.targetHandle || ''), depth);
+          if (found !== 'any') break;
+        }
+      }
+      out[v] = found;
+    }
+    return out;
+  };
+
+  const computeTypePins = (n: Node, depth = 0): PinDef[] => {
     const type = n.type || '';
     const data = (n.data || {}) as Record<string, unknown>;
-    const dataPin = (id: string, label: string, side: 'left' | 'right'): PinDef => ({
-      id, label, color: C.amber, side, kind: 'data' as const, pin_type: 'any', optional: true,
+    const dataPin = (id: string, label: string, side: 'left' | 'right', pinType = 'any'): PinDef => ({
+      id, label, color: pinTypeColor(pinType), side, kind: 'data' as const, pin_type: pinType, optional: true,
     });
     if (type === 'loop_start') {
+      const types = loopVarTypes(n.id, depth);
       return loopVarList(data.vars).flatMap(v => [
-        dataPin(`data_init_${v}`, `${v} (start)`, 'left'), dataPin(`data_${v}`, v, 'right')]);
+        dataPin(`data_init_${v}`, `${v} (start)`, 'left', types[v]),
+        dataPin(`data_${v}`, v, 'right', types[v])]);
     }
     if (type === 'loop_end') {
       const want = String(data.loop || '');
       const starts = nodes.filter(x => x.type === 'loop_start');
       const start = want ? starts.find(x => x.id === want) : (starts.length === 1 ? starts[0] : undefined);
+      const types = start ? loopVarTypes(start.id, depth) : {};
       return loopVarList((start?.data as any)?.vars).flatMap(v => [
-        dataPin(`data_next_${v}`, `${v} (next)`, 'left'), dataPin(`data_${v}`, v, 'right')]);
+        dataPin(`data_next_${v}`, `${v} (next)`, 'left', types[v]),
+        dataPin(`data_${v}`, v, 'right', types[v])]);
     }
     if (type === 'expression') {
       return expressionNames(String(data.expression || '')).map(v => dataPin(`data_${v}`, v, 'left'));
@@ -1785,18 +1840,20 @@ const WorkflowEditor: FC = () => {
   const enrichedEdges = useMemo(() =>
     edges.map(e => {
       let _invalid = false;
+      let color = '';
       if (e.type === 'data' && e.sourceHandle && e.targetHandle) {
         const srcNode = nodes.find(n => n.id === e.source);
         const tgtNode = nodes.find(n => n.id === e.target);
         if (srcNode && tgtNode) {
-          const srcType = getPinType(srcNode.type || '', e.sourceHandle, srcNode.data as Record<string, unknown>);
-          const tgtType = getPinType(tgtNode.type || '', e.targetHandle, tgtNode.data as Record<string, unknown>);
+          const srcType = pinTypeAt(srcNode, e.sourceHandle);
+          const tgtType = pinTypeAt(tgtNode, e.targetHandle);
           _invalid = !pinTypesCompatible(srcType, tgtType);
+          if (srcType !== 'any') color = pinTypeColor(srcType);
         }
       }
       return {
         ...e,
-        data: { ...(e.data || {}), _traversed: e.id === activeEdgeId, _invalid },
+        data: { ...(e.data || {}), ...(color ? { color } : {}), _traversed: e.id === activeEdgeId, _invalid },
       };
     }),
   [edges, nodes, activeEdgeId]);
@@ -1877,13 +1934,13 @@ const WorkflowEditor: FC = () => {
       const srcNode = nodes.find(n => n.id === conn.source);
       const tgtNode = nodes.find(n => n.id === conn.target);
       if (srcNode?.type && tgtNode?.type) {
-        const srcPinType = getPinType(srcNode.type, src, srcNode.data as Record<string, unknown>);
-        const tgtPinType = getPinType(tgtNode.type, tgt, tgtNode.data as Record<string, unknown>);
+        const srcPinType = pinTypeAt(srcNode, src);
+        const tgtPinType = pinTypeAt(tgtNode, tgt);
         if (!pinTypesCompatible(srcPinType, tgtPinType)) return false;
       }
     }
     return true;
-  }, [nodes]);
+  }, [nodes, edges]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onNodeClick = useCallback((_: React.MouseEvent, node: Node) => setSelectedNode(node), []);
   const onPaneClick = useCallback(() => { setSelectedNode(null); setCtxMenu(null); }, []);
@@ -1955,7 +2012,8 @@ const WorkflowEditor: FC = () => {
       sourceHandle: e.sourceHandle || '', targetHandle: e.targetHandle || '',
       type: (e.type as string) || 'data',
     })),
-  }), [nodes, edges, workflowId, workflowName, workflowDesc]);
+    ...(workflowSource ? { source: workflowSource } : {}),
+  }), [nodes, edges, workflowId, workflowName, workflowDesc, workflowSource]);
 
   /* Save */
   const handleSave = useCallback(async () => {
@@ -2009,6 +2067,7 @@ const WorkflowEditor: FC = () => {
     setWorkflowId(spec.id || '');
     setWorkflowName(spec.name || spec.id || '');
     setWorkflowDesc(spec.description || '');
+    setWorkflowSource(typeof spec.source === 'string' ? spec.source : '');
     setIsBuiltin(!!(spec as any).builtin);
     const specNodes = (spec.nodes || []).map((n: any) => ({
       id: n.id, type: n.type || 'agent',
@@ -2050,7 +2109,7 @@ const WorkflowEditor: FC = () => {
   const applyCode = useCallback(async () => {
     setCodeError('');
     try {
-      const result = await workflowFromPython(codeText);
+      const result = await workflowFromPython(codeText, buildSpec());
       loadSpec(result.spec);
       setValidationErrors(result.diagnostics || []);
       setShowValidation((result.diagnostics || []).length > 0);
@@ -2058,7 +2117,7 @@ const WorkflowEditor: FC = () => {
     } catch (err) {
       setCodeError(String((err as Error).message || err));
     }
-  }, [codeText, loadSpec]);
+  }, [codeText, loadSpec, buildSpec]);
 
   /* Auto-load workflow from URL param */
   const initialLoadDone = useRef(false);
@@ -2075,7 +2134,7 @@ const WorkflowEditor: FC = () => {
       await deleteWorkflow(id);
       setSavedWorkflows(await listWorkflows());
       if (workflowId === id) {
-        setWorkflowId(''); setWorkflowName('New Workflow'); setWorkflowDesc('');
+        setWorkflowId(''); setWorkflowName('New Workflow'); setWorkflowDesc(''); setWorkflowSource('');
         setIsBuiltin(false);
         setNodes(DEFAULT_NODES); setEdges(DEFAULT_EDGES);
       }
@@ -2135,7 +2194,7 @@ const WorkflowEditor: FC = () => {
                   <Box px={2} py={1} borderBottom={`1px solid ${C.border}`}
                     cursor="pointer" _hover={{ bg: '#383838' }}
                     onClick={() => {
-                      setWorkflowId(''); setWorkflowName('New Workflow'); setWorkflowDesc('');
+                      setWorkflowId(''); setWorkflowName('New Workflow'); setWorkflowDesc(''); setWorkflowSource('');
                       setIsBuiltin(false); setNodes(DEFAULT_NODES); setEdges(DEFAULT_EDGES);
                       setShowWfDropdown(false);
                     }}>

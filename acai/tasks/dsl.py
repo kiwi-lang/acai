@@ -399,8 +399,26 @@ def _literal(value: Any, indent: int) -> str:
     if isinstance(value, str) and "\n" in value and len(value) > 60:
         pad = " " * (indent + 1)
         parts = value.splitlines(keepends=True)
-        return "(" + f"\n{pad}".join(repr(p) for p in parts) + ")"
+        return "(" + f"\n{pad}".join(_str_repr(p) for p in parts) + ")"
+    if isinstance(value, str):
+        return _str_repr(value)
+    if isinstance(value, (list, dict)):
+        return _container_repr(value)
     return repr(value)
+
+
+def _str_repr(text: str) -> str:
+    """repr() with double quotes when the text has none."""
+    r = repr(text)
+    if r.startswith("'") and '"' not in text:
+        r = '"' + r[1:-1].replace("\\'", "'") + '"'
+    return r
+
+
+def _container_repr(value: Any) -> str:
+    if isinstance(value, list):
+        return "[" + ", ".join(_literal(v, 0) for v in value) + "]"
+    return "{" + ", ".join(f"{_str_repr(str(k))}: {_literal(v, 0)}" for k, v in value.items()) + "}"
 
 
 def _num(v: Any) -> Any:
@@ -450,9 +468,12 @@ def to_python(spec: dict, style: str = "auto") -> str:
     (:mod:`acai.tasks.flow_dsl`) when the graph has one; ``builder`` (and
     ``auto`` for graphs that have none) writes the builder form.
     """
-    if style in ("auto", "code"):
-        from acai.tasks.flow_dsl import decompile
+    from acai.tasks.flow_dsl import decompile, from_stored_source, is_code_form
 
+    stored = from_stored_source(spec)
+    if stored is not None and (style == "auto" or (style == "code") == is_code_form(stored)):
+        return stored  # the code the graph was made from, as written
+    if style in ("auto", "code"):
         source = decompile(spec)
         if source is not None:
             return source
@@ -778,12 +799,24 @@ def _is_node_factory(func: Any) -> bool:
     return getattr(func, "__qualname__", "").startswith("Workflow.__getattr__")
 
 
-def parse_python(source: str) -> dict:
-    """The spec described by *source* (code or builder form), without running it."""
-    from acai.tasks.flow_dsl import compile_code, is_code_form
+def parse_python(source: str, base: dict | None = None) -> dict:
+    """The spec described by *source* (code or builder form), without running it.
+
+    *base*: the graph the code replaces; unchanged edges keep their ids and
+    nodes without a position in the code keep theirs.  The source is kept in
+    ``spec["source"]`` (see :func:`to_python`).
+    """
+    from acai.tasks.flow_dsl import compile_code, is_code_form, reuse_base
 
     if is_code_form(source):
-        return compile_code(source)
+        return compile_code(source, base)
+    spec = _parse_builder(source)
+    reuse_base(spec, base, {n["id"] for n in spec["nodes"]})
+    spec["source"] = source
+    return spec
+
+
+def _parse_builder(source: str) -> dict:
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
@@ -807,7 +840,7 @@ def normalize_spec(spec: dict) -> dict:
                    key=lambda n: n["id"])
     edges = sorted((e.get("source"), e.get("sourceHandle"), e.get("target"),
                     e.get("targetHandle"), e.get("type")) for e in spec.get("edges") or [])
-    meta = {k: v for k, v in spec.items() if k not in ("nodes", "edges")}
+    meta = {k: v for k, v in spec.items() if k not in ("nodes", "edges", "source")}
     meta.setdefault("description", "")
     meta.setdefault("name", meta.get("id"))
     return {**meta, "nodes": nodes, "edges": [list(e) for e in edges]}

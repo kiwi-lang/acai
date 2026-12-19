@@ -782,13 +782,22 @@ def is_code_form(source: str) -> bool:
     return re.search(r"^@workflow\(", source, re.M) is not None
 
 
-def compile_code(source: str) -> dict:
-    """The workflow spec of code-form *source*, without running it."""
+def compile_code(source: str, base: dict | None = None) -> dict:
+    """The workflow spec of code-form *source*, without running it.
+
+    With *base* (the graph the code replaces), edges that did not change keep
+    their ids and nodes the code does not place (no LAYOUT entry) keep their
+    position.  The source is kept in ``spec["source"]``.
+    """
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
         raise CodeError(f"syntax error: {exc.msg}", exc.lineno) from None
-    return _Compiler().module(tree)
+    c = _Compiler()
+    spec = c.module(tree)
+    reuse_base(spec, base, set(c.layout))
+    spec["source"] = source
+    return spec
 
 
 # ----------------------------------------------------------------------
@@ -826,6 +835,7 @@ class _Decompiler:
         self.emitted_exprs: set[str] = set()
         #: long texts written as module constants: name -> text
         self.consts: dict[str, str] = {}
+        self.hints = _Hints()
         self.ifs = 0
         self.loop_stack: list[dict] = []
         self.ends_of: dict[str, str] = {}
@@ -969,12 +979,17 @@ class _Decompiler:
         return args
 
     def lit(self, value: Any, indent: str, hint: str) -> str:
-        """A literal; a long text becomes a module constant named after *hint*."""
-        if not (isinstance(value, str) and (len(value) > 160 or value.count("\n") > 2)):
+        """A literal; a long text becomes a module constant named after *hint*
+        (or the name the stored source gave it)."""
+        known = self.hints.consts.get(value) if isinstance(value, str) else None
+        if not known and not (isinstance(value, str) and (len(value) > 160 or value.count("\n") > 2)):
             return _lit(value, indent)
         for name, text in self.consts.items():
             if text == value:
                 return name
+        if known and known not in self.consts and known not in self.nodes:
+            self.consts[known] = value
+            return known
         base = re.sub(r"\W", "_", hint).upper().strip("_") or "TEXT"
         name, i = base, 1
         while name in self.consts or name in ("LAYOUT",):
@@ -1262,9 +1277,9 @@ class _Decompiler:
             if n.get("type") == "expression" and self.consumers.get(n["id"]):
                 continue
             raise _Unstructured(f"{n['id']} is not reached from Start")
-        meta_args = [repr(self.spec.get("id", "untitled"))]
+        meta_args = [_lit(self.spec.get("id", "untitled"), "")]
         for k, v in self.spec.items():
-            if k in ("id", "nodes", "edges", "description"):
+            if k in ("id", "nodes", "edges", "description", "source"):
                 continue
             if k == "name" and v == self.spec.get("id"):
                 continue
@@ -1274,8 +1289,8 @@ class _Decompiler:
         sdata = starts[0].get("data") or {}
         if sdata:
             meta_args.append(f"start={_lit(sdata, '')}")
-        lines = ['"""Workflow in code form (see acai.tasks.flow_dsl)."""',
-                 "from acai.tasks.flow import *"]
+        doc = self.hints.doc if self.hints.doc is not None else "Workflow in code form (see acai.tasks.flow_dsl)."
+        lines = [_docstring(doc), "from acai.tasks.flow import *"]
         for name, text in self.consts.items():
             lines += ["", f"{name} = {_text_literal(text)}"]
         lines += ["", ""]
@@ -1294,7 +1309,7 @@ class _Decompiler:
         if layout:
             lines += ["", "", "LAYOUT = {"]
             for nid, p in layout.items():
-                lines.append(f"    {nid!r}: ({_num(p.get('x', 0))}, {_num(p.get('y', 0))}),")
+                lines.append(f"    {_lit(nid, '')}: ({_num(p.get('x', 0))}, {_num(p.get('y', 0))}),")
             lines.append("}")
         return "\n".join(lines) + "\n"
 
@@ -1324,7 +1339,7 @@ def _text_literal(text: str) -> str:
     if '"""' not in text and "\\" not in text and not text.endswith('"') \
             and all(c == "\n" or c.isprintable() for c in text):
         return '"""' + text + '"""'
-    return "(\n" + "".join(f"    {line!r}\n" for line in text.splitlines(keepends=True)) + ")"
+    return "(\n" + "".join(f"    {_lit(line, '')}\n" for line in text.splitlines(keepends=True)) + ")"
 
 
 def _docstring(text: str) -> str:
@@ -1364,18 +1379,250 @@ def decompile(spec: dict) -> str | None:
     """Code-form source for *spec*, or ``None`` when it has no structured form.
 
     The result is compiled back and compared with *spec*: only code that
-    gives the same graph is returned.
+    gives the same graph is returned.  The docstring, constant names and
+    comments of a stored ``spec["source"]`` are kept.
     """
     from acai.tasks.dsl import normalize_spec
 
+    stored = spec.get("source") if isinstance(spec.get("source"), str) else ""
+    hints = _hints(stored) if stored and is_code_form(stored) else _Hints()
     try:
-        source = _Decompiler(spec).module()
+        d = _Decompiler(spec)
+        d.hints = hints
+        source = d.module()
     except (_Unstructured, KeyError, ValueError, SyntaxError):
         return None
-    try:
-        back = compile_code(source)
-    except CodeError:
-        return None
     a = normalize_spec(_strip_positions(spec, spec))
-    b = normalize_spec(_strip_positions(back, spec))
-    return source if a == b else None
+
+    def same(code: str) -> bool:
+        try:
+            back = compile_code(code)
+        except CodeError:
+            return False
+        return normalize_spec(_strip_positions(back, spec)) == a
+
+    if not same(source):
+        return None
+    try:
+        commented = _apply_comments(source, hints)
+    except (SyntaxError, IndexError, ValueError):
+        return source
+    return commented if commented != source and same(commented) else source
+
+
+# ----------------------------------------------------------------------
+# Keeping what the code says beyond the graph
+# ----------------------------------------------------------------------
+#
+# A spec made from code keeps that code in ``spec["source"]``.  Exporting it
+# again gives the stored text as is while it still compiles to the graph
+# (with only node positions changed, its LAYOUT is rewritten).  After the
+# graph was edited, the code is regenerated but keeps the stored module
+# docstring, constant names and comments (attached to the statement they
+# precede or end, by node id / loop / test).
+
+def _stmt_key(s: ast.stmt, parent: str) -> str:
+    if isinstance(s, ast.FunctionDef):
+        return "def"
+    if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+        name = s.targets[0].id
+        if parent == "module":
+            return f"const:{name}"
+        if isinstance(s.value, (ast.Name, ast.Attribute)):
+            return f"{name}={ast.unparse(s.value)}"
+        return name
+    if isinstance(s, ast.For):
+        return f"for:{ast.unparse(s.target)}"
+    if isinstance(s, ast.If):
+        test = s.test.operand if isinstance(s.test, ast.UnaryOp) and isinstance(s.test.op, ast.Not) \
+            else s.test
+        if isinstance(test, ast.NamedExpr):
+            return f"if:{test.target.id}"
+        return f"if:{ast.unparse(s.test)}"
+    if isinstance(s, (ast.Break, ast.Continue, ast.Return, ast.Pass)):
+        return f"{type(s).__name__.lower()}@{parent}"
+    return ast.unparse(s)
+
+
+def _statements(tree: ast.Module) -> list[tuple[str, ast.stmt]]:
+    """Every statement with a key that survives regeneration (``key#n`` for repeats)."""
+    out: list[tuple[str, ast.stmt]] = []
+    seen: dict[str, int] = {}
+
+    def walk(stmts: list, parent: str) -> None:
+        for s in stmts:
+            key = _stmt_key(s, parent)
+            n = seen.get(key, 0)
+            seen[key] = n + 1
+            out.append((f"{key}#{n}", s))
+            if isinstance(s, ast.FunctionDef):
+                walk(s.body, "def")
+            elif isinstance(s, (ast.For, ast.If)):
+                walk(s.body, key)
+                walk(s.orelse, key + ":else")
+
+    walk(tree.body, "module")
+    return out
+
+
+def _first_line(s: ast.stmt) -> int:
+    if isinstance(s, ast.FunctionDef) and s.decorator_list:
+        return min(d.lineno for d in s.decorator_list)
+    return s.lineno
+
+
+def _comment_line(s: ast.stmt) -> int:
+    """The line a same-line comment of *s* sits on."""
+    if isinstance(s, (ast.For, ast.If, ast.FunctionDef)):
+        return s.lineno
+    return s.end_lineno or s.lineno
+
+
+@dataclass
+class _Hints:
+    doc: str | None = None
+    consts: dict = field(default_factory=dict)     # text -> name
+    above: dict = field(default_factory=dict)      # key -> [comment lines]
+    trailing: dict = field(default_factory=dict)   # key -> comment
+
+
+def _hints(source: str) -> _Hints:
+    import io
+    import tokenize
+
+    hints = _Hints()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return hints
+    hints.doc = ast.get_docstring(tree, clean=False)
+    for s in tree.body:
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) \
+                and s.targets[0].id != "LAYOUT":
+            try:
+                value = _Compiler().literal(s.value)
+            except CodeError:
+                continue
+            if isinstance(value, str):
+                hints.consts.setdefault(value, s.targets[0].id)
+    comments: dict[int, tuple[str, bool]] = {}
+    lines = source.splitlines()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT:
+                row, col = tok.start
+                full = not lines[row - 1][:col].strip()
+                comments[row] = (tok.string, full)
+    except (tokenize.TokenError, IndentationError):
+        return hints
+    for key, s in _statements(tree):
+        first = _first_line(s)
+        block: list[str] = []
+        row = first - 1
+        while row in comments and comments[row][1]:
+            block.insert(0, comments[row][0])
+            row -= 1
+        if block:
+            hints.above[key] = block
+        c = comments.get(_comment_line(s))
+        if c and not c[1]:
+            hints.trailing[key] = c[0]
+    return hints
+
+
+def _apply_comments(code: str, hints: _Hints) -> str:
+    if not hints.above and not hints.trailing:
+        return code
+    tree = ast.parse(code)
+    lines = code.splitlines()
+    inserts: list[tuple[int, list[str]]] = []
+    for key, s in _statements(tree):
+        if key in hints.trailing:
+            row = _comment_line(s) - 1
+            lines[row] = f"{lines[row]}  {hints.trailing[key]}"
+        if key in hints.above:
+            first = _first_line(s) - 1
+            indent = re.match(r"\s*", lines[first]).group(0)
+            inserts.append((first, [indent + c for c in hints.above[key]]))
+    for row, block in sorted(inserts, reverse=True):
+        lines[row:row] = block
+    return "\n".join(lines) + "\n"
+
+
+def _with_layout(source: str, spec: dict) -> str:
+    """*source* with its LAYOUT replaced by the positions in *spec*."""
+    tree = ast.parse(source)
+    lines = source.splitlines()
+    for s in tree.body:
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 \
+                and isinstance(s.targets[0], ast.Name) and s.targets[0].id == "LAYOUT":
+            del lines[s.lineno - 1:s.end_lineno]
+            break
+    while lines and not lines[-1].strip():
+        lines.pop()
+    layout = [(n["id"], n["position"]) for n in spec.get("nodes") or []
+              if isinstance(n.get("position"), dict)]
+    if layout:
+        lines += ["", "", "LAYOUT = {"]
+        lines += [f"    {_lit(nid, '')}: ({_num(p.get('x', 0))}, {_num(p.get('y', 0))})," for nid, p in layout]
+        lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def from_stored_source(spec: dict) -> str | None:
+    """The spec's stored source when it still describes the graph (LAYOUT
+    refreshed when only positions moved), else ``None``."""
+    from acai.tasks.dsl import DSLError, normalize_spec, parse_python
+
+    source = spec.get("source")
+    if not isinstance(source, str) or not source.strip():
+        return None
+    def parse(code: str) -> dict:
+        # edge ids from the graph; positions only from the code itself, so the
+        # text stands on its own
+        return reuse_base(parse_python(code), spec)
+
+    try:
+        back = parse(source)
+    except (DSLError, SyntaxError, ValueError):
+        return None
+    if normalize_spec(back) == normalize_spec(spec):
+        return source
+    unplaced = lambda s: normalize_spec({**s, "nodes": [{**n, "position": None}  # noqa: E731
+                                                         for n in s.get("nodes") or []]})
+    if unplaced(back) != unplaced(spec) or not is_code_form(source):
+        return None
+    try:
+        moved = _with_layout(source, spec)
+        if normalize_spec(parse(moved)) == normalize_spec(spec):
+            return moved
+    except (DSLError, SyntaxError, ValueError):
+        pass
+    return None
+
+
+def reuse_base(spec: dict, base: dict | None, laid_out: set | None = None) -> dict:
+    """Keep *base*'s edge ids for the same edges, and its node positions for
+    nodes the code does not place (*laid_out*: ids that LAYOUT placed)."""
+    if not isinstance(base, dict):
+        return spec
+    ids = {}
+    for e in base.get("edges") or []:
+        key = (e.get("source"), e.get("sourceHandle"), e.get("target"), e.get("targetHandle"),
+               e.get("type"))
+        ids.setdefault(key, e.get("id"))
+    taken: set = set()
+    for e in spec.get("edges") or []:
+        key = (e.get("source"), e.get("sourceHandle"), e.get("target"), e.get("targetHandle"),
+               e.get("type"))
+        old = ids.get(key)
+        if old and old not in taken:
+            e["id"] = old
+        taken.add(e["id"])
+    if laid_out is not None:
+        pos = {n.get("id"): n.get("position") for n in base.get("nodes") or []
+               if isinstance(n.get("position"), dict)}
+        for n in spec.get("nodes") or []:
+            if n["id"] not in laid_out and n["id"] in pos:
+                n["position"] = dict(pos[n["id"]])
+    return spec

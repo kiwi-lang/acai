@@ -153,7 +153,7 @@ def test_constants_and_multiline_prompt():
     r = next(n for n in spec["nodes"] if n["id"] == "r")
     assert r["data"]["prompt_template"] == "Line one\n{{context}}\nline three\nline four"
     code = _round_trip(spec)
-    assert 'R_PROMPT_TEMPLATE = """Line one' in code
+    assert 'PROMPT = """Line one' in code  # the written constant name is kept
 
 
 @pytest.mark.parametrize("body,msg", [
@@ -188,6 +188,8 @@ def test_detection_and_entry_points():
     src = _code("end = output()\n")
     assert is_code_form(src) and not is_code_form("wf = Workflow('x')\n")
     spec = parse_python(src)
+    assert to_python(spec) == src  # the stored source, as written
+    spec.pop("source")
     assert to_python(spec).startswith('"""Workflow in code form')
 
 
@@ -213,3 +215,107 @@ def test_goal_loop_source_matches_definition():
     code = decompile(saved)
     assert code is not None and "for rounds in loop(history" in code
     assert "if 'DONE' in judge.text[:40]:\n            break" in code
+
+
+# ---------------------------------------------------------------------------
+# Lossless both ways: the stored source, comments, constants, ids
+# ---------------------------------------------------------------------------
+
+_COMMENTED = '''"""My workflow.
+
+Two paragraphs of notes.
+"""
+from acai.tasks.flow import *
+
+# the prompt
+PROMPT = """Answer briefly.
+
+{{context}}
+
+Then stop, and do not add anything the user did not ask for. Keep it to one line please."""
+
+
+@workflow("commented", name="Commented")
+def commented(start):
+    """Does one thing."""
+    # build the context
+    ctx = append(a=start.history, b=start.message, label="Context")
+    history = ctx.result
+    for rounds in loop(history, max_iterations=2):
+        reply = simple_agent(context=history, agent="default", prompt_template=PROMPT)  # the model
+        if "DONE" in reply.text:
+            break  # finished
+        more = append(a=history, b=reply.text)
+        history = more.result
+    end = output()
+'''
+
+
+def test_unchanged_graph_exports_the_written_code():
+    spec = parse_python(_COMMENTED)
+    assert spec["source"] == _COMMENTED
+    assert to_python(spec) == _COMMENTED
+
+
+def test_moved_nodes_only_rewrite_layout():
+    import copy
+    spec = parse_python(_COMMENTED)
+    moved = copy.deepcopy(spec)
+    moved["nodes"][2]["position"] = {"x": 1234, "y": 56}
+    code = to_python(moved)
+    assert code.split("\n\n\nLAYOUT")[0] == _COMMENTED.rstrip()
+    assert '(1234, 56)' in code
+    assert normalize_spec(parse_python(code)) == normalize_spec(moved)
+
+
+def test_edited_graph_keeps_docstring_constants_and_comments():
+    import copy
+    spec = parse_python(_COMMENTED)
+    edited = copy.deepcopy(spec)
+    for n in edited["nodes"]:
+        if n["id"] == "reply":
+            n["data"]["agent"] = "explorer"
+    code = to_python(edited)
+    assert normalize_spec(parse_python(code)) == normalize_spec(edited)
+    assert code.startswith('"""My workflow.\n\nTwo paragraphs of notes.\n"""')
+    assert "prompt_template=PROMPT" in code and 'PROMPT = """Answer briefly.' in code
+    for comment in ("# the prompt", "# build the context", "# the model", "# finished"):
+        assert comment in code, comment
+    assert 'agent="explorer"' in code
+
+
+def test_base_keeps_edge_ids_and_unplaced_positions():
+    spec = parse_python(_COMMENTED)
+    for i, e in enumerate(spec["edges"]):
+        e["id"] = f"ui-edge-{i}"
+    for n in spec["nodes"]:
+        n["position"] = {"x": 7, "y": 7}
+    spec.pop("source")
+    code = _COMMENTED.replace('agent="default"', 'agent="explorer"')
+    back = parse_python(code, base=spec)
+    assert {e["id"] for e in back["edges"]} == {e["id"] for e in spec["edges"]}
+    assert all(n["position"] == {"x": 7, "y": 7} for n in back["nodes"])
+
+
+def test_builder_source_is_kept_too():
+    from acai.tasks.dsl import Workflow
+    wf = Workflow("b", name="B")
+    start = wf.start("start")
+    end = wf.output("end")
+    start >> end
+    builder = to_python(wf.to_spec(), style="builder")
+    spec = parse_python(builder)
+    assert to_python(spec, style="builder") == builder
+
+
+def test_every_workflow_round_trips_without_loss():
+    import glob
+    paths = glob.glob(os.path.join(HERE, "..", "..", "acai", "workflows", "*", "definition.json"))
+    for path in paths:
+        with open(path) as f:
+            spec = json.load(f)
+        code = to_python(spec)
+        back = parse_python(code, base=spec)
+        assert normalize_spec(back) == normalize_spec(spec), path
+        assert sorted(e["id"] for e in back["edges"]) == sorted(e["id"] for e in spec["edges"]), path
+        assert to_python(back) == code, path

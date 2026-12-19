@@ -50,8 +50,14 @@ class Import(Command):
             return 1
         with open(args.file, encoding="utf-8") as f:
             source = f.read()
+        config, _ = setup(args)
+        base = None
+        if args.id:
+            # the graph this replaces: unchanged edges keep their ids
+            from acai.cli.workflow import load_spec
+            base = load_spec(config.workspace, args.id)
         try:
-            spec = exec_python(source, args.file) if args.trusted else parse_python(source)
+            spec = exec_python(source, args.file) if args.trusted else parse_python(source, base=base)
         except DSLError as exc:
             print(f"{args.file}: {exc}", file=sys.stderr)
             return 2
@@ -65,7 +71,6 @@ class Import(Command):
         if args.dry_run:
             print(json.dumps(spec, indent=2, ensure_ascii=False))
             return 0
-        config, _ = setup(args)
         wf_dir = os.path.join(config.workspace, "workflows", spec["id"])
         os.makedirs(wf_dir, exist_ok=True)
         path = os.path.join(wf_dir, "definition.json")

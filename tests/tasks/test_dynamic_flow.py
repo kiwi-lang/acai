@@ -543,3 +543,24 @@ async def test_bad_expression_is_a_node_error(graph_deps):
     events = await collect(make_graph(graph_deps), {"workflow_spec": spec, "message": "x"})
     errs = [e for e in events if e["event_type"] == "error"]
     assert errs and "ZeroDivisionError" in errs[0]["data"]["message"]
+
+
+def test_loop_variable_types_are_deduced():
+    import json as _json
+    from acai.tasks.nodes_flow import loop_var_types
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "acai", "workflows",
+                        "custom-agent-loop", "definition.json")
+    with open(path) as f:
+        spec = _json.load(f)
+    assert loop_var_types("rounds", spec) == {"messages": "message_list"}
+    end = registry.node_pins(registry.get("loop_end"), {"loop": "rounds", "_node_id": "rounds_end"}, spec)
+    assert {p.id: p.pin_type for p in end if p.id.endswith("messages")} == {
+        "data_next_messages": "message_list", "data_messages": "message_list"}
+    # a string into the next value is a type error now
+    spec["edges"].append({"id": "x", "source": "acc", "sourceHandle": "data_text", "target": "rounds_end",
+                          "targetHandle": "data_next_messages", "type": "data"})
+    errors = [d for d in typecheck(spec) if d.get("severity") == "error"]
+    assert any("incompatible" in d["message"] and "messages (next)" in d["message"] for d in errors)
+    # nothing typed wired: any (and from the reader when only that is typed)
+    spec2 = _loop_spec()
+    assert loop_var_types("L", spec2) == {"n": "any", "trail": "any"}
