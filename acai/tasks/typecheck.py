@@ -196,6 +196,9 @@ def typecheck(
                 "message": f"Edge '{eid}': {_node_label(node)} ({node.get('type')}) {problem}",
             })
 
+    # ── 2c. variables: set once, read only what is set ───────────
+    diags.extend(_variable_diags(spec, nodes_list, edges_list))
+
     # ── 3. type mismatches on data edges ─────────────────────────
     for edge in edges_list:
         if edge.get("type") != "data":
@@ -442,4 +445,59 @@ def _grammar_with_tools(nodes_by_id: dict, edges: list[dict], agent_store: Any,
                             f"calls included; agent '{agent_name}' has tools it may be "
                             f"unable to call"),
             })
+    return out
+
+
+def _variable_diags(spec: dict, nodes: list[dict], edges: list[dict]) -> list[dict]:
+    from acai.tasks.nodes_flow import variable_name, variable_setters
+
+    setters = variable_setters(spec)
+    out: list[dict] = []
+
+    def diag(node: dict, code: str, message: str) -> None:
+        out.append({"severity": "error", "code": code, "node_id": node["id"],
+                    "message": f"{_node_label(node)}: {message}"})
+
+    for node in nodes:
+        t = node.get("type")
+        if t not in ("set_variable", "get_variable"):
+            continue
+        name = variable_name(node.get("data"))
+        if not name:
+            diag(node, "variable_unnamed", "no variable name")
+        elif t == "set_variable" and len(setters.get(name, [])) > 1:
+            others = ", ".join(i for i in setters[name] if i != node["id"])
+            diag(node, "variable_set_twice",
+                 f"variable '{name}' is also set by {others}: a variable is set once")
+        elif t == "get_variable" and name not in setters:
+            diag(node, "variable_not_set", f"no Set Variable names '{name}'")
+
+    # a variable whose value reads itself (through Gets and pure nodes) never resolves
+    by_id = {n["id"]: n for n in nodes}
+    feeds: dict[str, list[str]] = {}
+    for e in edges:
+        if e.get("type", "data") != "exec":
+            feeds.setdefault(e.get("target", ""), []).append(e.get("source", ""))
+
+    def reads(nid: str, seen: set) -> set[str]:
+        if nid in seen:
+            return set()
+        seen.add(nid)
+        n = by_id.get(nid) or {}
+        found: set[str] = set()
+        if n.get("type") == "get_variable":
+            name = variable_name(n.get("data"))
+            found.add(name)
+            for s in setters.get(name, []):
+                found |= reads(s, seen)
+            return found
+        if n.get("type") in ("set_variable", "expression"):
+            for src in feeds.get(nid, []):
+                found |= reads(src, seen)
+        return found
+
+    for name, ids in setters.items():
+        if name and len(ids) == 1 and name in reads(ids[0], set()) - set():
+            # reads(ids[0]) includes the name only through a Get of it
+            diag(by_id[ids[0]], "variable_cycle", f"variable '{name}' is computed from itself")
     return out

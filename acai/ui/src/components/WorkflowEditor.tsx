@@ -217,9 +217,42 @@ function DataEdge(props: EdgeProps) {
   );
 }
 
+/* Loop Start -> Loop End link: an arch over both nodes, from the top of the
+   start to the top of its end.  Drawn from Loop End's "loop" field, never
+   stored as an edge; dragging a new one between the top handles relinks. */
+const LOOP_LINK = 'loop_link';
+const LOOP_LINK_COLOR = '#d69e2e';
+
+function LoopLinkEdge(props: EdgeProps) {
+  const { sourceX: sx, sourceY: sy, targetX: tx, targetY: ty } = props;
+  const lift = 50 + Math.min(120, Math.abs(tx - sx) * 0.12);
+  const top = Math.min(sy, ty) - lift;
+  const path = `M ${sx},${sy} C ${sx},${top} ${tx},${top} ${tx},${ty}`;
+  const midX = (sx + tx) / 2;
+  const midY = 0.125 * sy + 0.375 * top + 0.375 * top + 0.125 * ty;  // the curve's apex
+  const active = !!(props.data as any)?._traversed;
+  return (
+    <>
+      <BaseEdge id={props.id} path={path} style={{
+        stroke: LOOP_LINK_COLOR, strokeWidth: active ? 2.5 : 1.5,
+        strokeDasharray: '6 4', opacity: active ? 1 : 0.8,
+      }} />
+      <foreignObject x={midX - 40} y={midY - 11} width={80} height={22}
+        style={{ pointerEvents: 'none', overflow: 'visible' }}>
+        <div style={{
+          margin: '0 auto', width: 'fit-content', padding: '1px 8px', borderRadius: 9,
+          background: '#1e1e1e', border: `1px solid ${LOOP_LINK_COLOR}`, color: LOOP_LINK_COLOR,
+          fontSize: 11, whiteSpace: 'nowrap',
+        }}>{'\u21bb loop'}</div>
+      </foreignObject>
+    </>
+  );
+}
+
 const edgeTypes: EdgeTypes = {
   exec: ExecEdge,
   data: DataEdge,
+  [LOOP_LINK]: LoopLinkEdge,
 };
 
 /* ================================================================== */
@@ -470,7 +503,10 @@ function NodeShell({ def, selected, connectedHandles, data, onUpdate, pinWidgets
   const rightHasWidget = rightPins.some(p => !!widgets[p.id]);
   const leftW = hasLeft ? colWidth(leftPins, leftHasField) : 0;
   const rightW = hasRight ? colWidth(rightPins, rightHasWidget) : 0;
-  const headerW = def.label.length * 6.5 + 20;
+  const varName = String(data.name || '');
+  const title = def.type === 'set_variable' ? `Set ${varName || 'variable'}`
+    : def.type === 'get_variable' ? (varName || 'Get variable') : def.label;
+  const headerW = title.length * 6.5 + 20;
   const totalW = Math.max(leftW + rightW + (hasBothCols ? 1 : 0), headerW);
 
   let borderColor = selected ? def.accent : C.border;
@@ -532,7 +568,7 @@ function NodeShell({ def, selected, connectedHandles, data, onUpdate, pinWidgets
         borderBottom: `1px solid ${C.border}`,
       }}>
         <span style={{ color: C.text, fontWeight: 500, fontSize: 11, letterSpacing: '0.02em' }}>
-          {def.label}
+          {title}
         </span>
         {timingMs != null && (
           <span style={{
@@ -595,6 +631,21 @@ function NodeShell({ def, selected, connectedHandles, data, onUpdate, pinWidgets
           <PinHandle key={pin.id} pin={pin} side="right" top={center} isConnected={connected.has(pin.id)} />
         ))}
       </div>
+
+      {/* Loop Start / Loop End: the link to the other half of the loop, on top */}
+      {(def.type === 'loop_start' || def.type === 'loop_end') && (
+        <Handle
+          type={def.type === 'loop_start' ? 'source' : 'target'}
+          position={Position.Top}
+          id={LOOP_LINK}
+          title={def.type === 'loop_start' ? 'Drag to a Loop End to link it' : 'Linked Loop Start'}
+          style={{
+            width: 10, height: 10, top: -5, transform: 'translateX(-50%) rotate(45deg)',
+            background: data._loopLinked ? LOOP_LINK_COLOR : '#1e1e1e',
+            border: `1.5px solid ${LOOP_LINK_COLOR}`, borderRadius: 2,
+          }}
+        />
+      )}
 
       {/* Optional extra body content */}
       {children && (
@@ -1308,6 +1359,16 @@ const PropPanel: FC<PropPanelProps> = ({ node, onUpdate, onDelete }) => {
           </Text>
         </>
       )}
+      {(ntype === 'set_variable' || ntype === 'get_variable') && (
+        <>
+          {field('Variable name', 'name', { placeholder: 'history', mono: true })}
+          <Text fontSize="13px" color={C.muted}>
+            {ntype === 'set_variable'
+              ? 'Set once per workflow. Every Get Variable of this name reads the value wired in here, as a direct link would; no exec wires.'
+              : 'Reads the value of the Set Variable with this name. Use as many as you like, next to the nodes that need it.'}
+          </Text>
+        </>
+      )}
       {ntype === 'loop_start' && (
         <>
           <div style={{ marginBottom: 8 }}>
@@ -1383,7 +1444,7 @@ function settingsPins(data: Record<string, unknown>): PinDef[] {
 
 /** Nodes the run settings do not apply to (run by the executor itself). */
 const NO_RUN_SETTINGS = new Set(['start', 'output', 'for_each', 'parallel', 'parallel_for_each',
-  'loop_start', 'loop_end', 'expression']);
+  'loop_start', 'loop_end', 'expression', 'set_variable', 'get_variable']);
 
 /* ================================================================== */
 /*  Connection validation                                              */
@@ -1731,6 +1792,17 @@ const WorkflowEditor: FC = () => {
     return out;
   };
 
+  /* A variable's type: the pin feeding its one Set Variable (same rule as the server). */
+  const variableType = (name: string, depth: number): string => {
+    const sets = nodes.filter(x => x.type === 'set_variable' && String((x.data as any)?.name || '') === name);
+    if (sets.length !== 1 || depth > 6) return 'any';
+    const e = edges.find(x => x.target === sets[0].id && x.type !== 'exec' && x.targetHandle === 'data_value');
+    if (e) return pinTypeAt(nodes.find(x => x.id === e.source), String(e.sourceHandle || ''), depth + 1);
+    const v = (sets[0].data as any)?.value;
+    return typeof v === 'boolean' ? 'bool' : typeof v === 'number' ? (Number.isInteger(v) ? 'int' : 'float')
+      : typeof v === 'string' ? 'string' : 'any';
+  };
+
   const computeTypePins = (n: Node, depth = 0): PinDef[] => {
     const type = n.type || '';
     const data = (n.data || {}) as Record<string, unknown>;
@@ -1751,6 +1823,11 @@ const WorkflowEditor: FC = () => {
       return loopVarList((start?.data as any)?.vars).flatMap(v => [
         dataPin(`data_next_${v}`, `${v} (next)`, 'left', types[v]),
         dataPin(`data_${v}`, v, 'right', types[v])]);
+    }
+    if (type === 'set_variable' || type === 'get_variable') {
+      const name = String(data.name || '');
+      const t = name ? variableType(name, depth) : 'any';
+      return [dataPin('data_value', name || 'value', type === 'set_variable' ? 'left' : 'right', t)];
     }
     if (type === 'expression') {
       return expressionNames(String(data.expression || '')).map(v => dataPin(`data_${v}`, v, 'left'));
@@ -1806,6 +1883,19 @@ const WorkflowEditor: FC = () => {
     return [];
   };
 
+  /* Each Loop End's Loop Start: its "loop" field, or the only Loop Start (as the server does). */
+  const loopLinks = useMemo(() => {
+    const starts = nodes.filter(n => n.type === 'loop_start');
+    const links: { start: string; end: string }[] = [];
+    for (const n of nodes) {
+      if (n.type !== 'loop_end') continue;
+      const want = String((n.data as any)?.loop || '');
+      const start = want ? starts.find(x => x.id === want) : (starts.length === 1 ? starts[0] : undefined);
+      if (start) links.push({ start: start.id, end: n.id });
+    }
+    return links;
+  }, [nodes]);
+
   const enrichedNodes = useMemo(() =>
     nodes.map(n => ({
       ...n,
@@ -1821,11 +1911,12 @@ const WorkflowEditor: FC = () => {
         _diagErrors: nodeDiagMap[n.id]?.errors || 0,
         _diagWarnings: nodeDiagMap[n.id]?.warnings || 0,
         _dynamicPins: computeDynamicPins(n),
+        _loopLinked: loopLinks.some(l => l.start === n.id || l.end === n.id),
         ...(n.type === 'read_reply' ? { _replyTypeFields: replyTypeFieldsMap[n.id] || [] } : {}),
         ...((n.type === 'skill_call' || n.type === 'tool_call') ? { _toolDefs: toolDefs } : {}),
       },
     })),
-  [nodes, connectedMap, updateNodeData, activeNodeId, completedNodeIds, nodeTimings, maxNodeTime, execReachable, replyTypeFieldsMap, toolDefs, nodeDiagMap, computeDynamicPins]);
+  [nodes, connectedMap, updateNodeData, activeNodeId, completedNodeIds, nodeTimings, maxNodeTime, execReachable, replyTypeFieldsMap, toolDefs, nodeDiagMap, computeDynamicPins, loopLinks]);
 
   const buildChatContext = useMemo(() => {
     const spec = {
@@ -1837,8 +1928,8 @@ const WorkflowEditor: FC = () => {
     return { current_workflow: JSON.stringify(spec, null, 2), workflow_id: workflowId || '' };
   }, [nodes, edges, workflowId]);
 
-  const enrichedEdges = useMemo(() =>
-    edges.map(e => {
+  const enrichedEdges = useMemo(() => [
+    ...edges.map(e => {
       let _invalid = false;
       let color = '';
       if (e.type === 'data' && e.sourceHandle && e.targetHandle) {
@@ -1856,7 +1947,13 @@ const WorkflowEditor: FC = () => {
         data: { ...(e.data || {}), ...(color ? { color } : {}), _traversed: e.id === activeEdgeId, _invalid },
       };
     }),
-  [edges, nodes, activeEdgeId]);
+    ...loopLinks.map(l => ({
+      id: `_${LOOP_LINK}_${l.end}`, source: l.start, target: l.end,
+      sourceHandle: LOOP_LINK, targetHandle: LOOP_LINK, type: LOOP_LINK,
+      selectable: false, deletable: false, focusable: false, zIndex: -1,
+      data: { _traversed: activeNodeId === l.start || activeNodeId === l.end },
+    })),
+  ], [edges, nodes, activeEdgeId, loopLinks, activeNodeId]);
 
   const handleWorkflowGraphEvent = useCallback((event: string, data: Record<string, unknown>) => {
     if (event === 'workflow_start') {
@@ -1915,6 +2012,11 @@ const WorkflowEditor: FC = () => {
   }, []);
 
   const onConnect = useCallback((params: Connection) => {
+    if (params.sourceHandle === LOOP_LINK) {  // relink a Loop End to this Loop Start
+      setNodes(nds => nds.map(n => n.id === params.target
+        ? { ...n, data: { ...(n.data || {}), loop: params.source } } : n));
+      return;
+    }
     const etype = edgeTypeFromHandles(params.sourceHandle);
     const color = edgeColorFromHandle(params.sourceHandle, nodes.find(n => n.id === params.source)?.type);
     setEdges(eds => addEdge({
@@ -1922,11 +2024,12 @@ const WorkflowEditor: FC = () => {
       type: etype,
       ...(etype === 'data' ? { data: { color } } : {}),
     }, eds));
-  }, [setEdges, nodes]);
+  }, [setEdges, setNodes, nodes]);
 
   const checkConnection = useCallback((conn: Connection | Edge): boolean => {
     const src = conn.sourceHandle || '';
     const tgt = conn.targetHandle || '';
+    if (src === LOOP_LINK || tgt === LOOP_LINK) return src === tgt;
     const srcIsExec = src.startsWith('exec_');
     const tgtIsExec = tgt.startsWith('exec_');
     if (srcIsExec !== tgtIsExec) return false;

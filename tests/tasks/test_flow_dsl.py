@@ -319,3 +319,38 @@ def test_every_workflow_round_trips_without_loss():
         assert normalize_spec(back) == normalize_spec(spec), path
         assert sorted(e["id"] for e in back["edges"]) == sorted(e["id"] for e in spec["edges"]), path
         assert to_python(back) == code, path
+
+
+_VARS = '''"""Variables."""
+from acai.tasks.flow import *
+
+
+@workflow("vars")
+def vars(start):
+    size = variable(len(start.message) * 10)
+    first = print(value=size)
+    total = str(size + size)
+    o = print(value=total)
+    unused = variable(3)
+    lonely = get_variable(name="size")
+'''
+
+
+def test_variables_set_once_read_anywhere():
+    spec = compile_code(_VARS)
+    types_ = {n["id"]: n["type"] for n in spec["nodes"]}
+    assert types_["size"] == "set_variable" and types_["unused"] == "set_variable"
+    gets = sorted(i for i, t in types_.items() if t == "get_variable")
+    assert gets == ["first_value", "lonely", "total_size"]  # one per reader, plus the explicit one
+    spec.pop("source")
+    code = decompile(spec)
+    assert "size = variable(len(start.message) * 10)" in code
+    assert "total = str(size + size)" in code and 'lonely = get_variable(name="size")' in code
+    assert normalize_spec(compile_code(code)) == normalize_spec(spec)
+
+
+def test_variable_errors():
+    with pytest.raises(CodeError, match="set once"):
+        compile_code(_VARS.replace("unused = variable(3)", "size = variable(3)"))
+    with pytest.raises(CodeError, match="one value"):
+        compile_code(_VARS.replace("variable(3)", "variable(3, 4)"))

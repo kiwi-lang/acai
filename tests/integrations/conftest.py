@@ -1,7 +1,7 @@
 """Shared fixtures for integration tests that require a running vLLM instance.
 
 Environment variables:
-    VLLM_ENDPOINT : str — base URL of the vLLM server (default: http://localhost:5103)
+    VLLM_ENDPOINT : str — base URL of the vLLM server (default: http://localhost:9123, acai serve's port)
     VLLM_MODEL    : str — model slug to use (auto-detected from /v1/models if empty)
     VLLM_API_KEY  : str — optional API key
 
@@ -19,7 +19,7 @@ import time
 import pytest
 import requests
 
-VLLM_ENDPOINT = os.environ.get("VLLM_ENDPOINT", "http://localhost:5103")
+VLLM_ENDPOINT = os.environ.get("VLLM_ENDPOINT", "http://localhost:9123")
 VLLM_MODEL = os.environ.get("VLLM_MODEL", "")
 VLLM_API_KEY = os.environ.get("VLLM_API_KEY", "")
 
@@ -130,10 +130,12 @@ def worker_app(provider_config):
 
     from acai.worker.app import create_worker_router
     app = FastAPI()
-    router, _llm_server, _registry, _sandbox = create_worker_router(
+    router, _llm_server, registry, sandbox = create_worker_router(
         cfg, prefix="", extern_llm=True,
     )
     app.include_router(router)
+    # the tool routes, as create_worker_app mounts them (tools/call)
+    app.include_router(registry.router(url_prefix="/tools", sandbox_proxy=sandbox))
     return app
 
 

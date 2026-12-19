@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import traceback as _tb
 from dataclasses import dataclass, field
@@ -76,6 +77,40 @@ def with_loop_guard(hooks: "LoopHooks | None") -> "LoopHooks | None":
 _MAX_TOOL_RESULT_CHARS = 50_000
 #: Read-only tool calls of one round run at most this many at a time.
 PARALLEL_TOOL_LIMIT = 8
+
+#: argument names that name the file or folder a tool reads
+_PATH_ARGS = ("path", "file", "file_path", "notebook_path", "worktree_path")
+#: namespaces whose tools touch files (a read without a path reads the workspace)
+_FILE_NAMESPACES = ("filesystem_", "search_", "code_", "project_", "git_",
+                    "python_code_", "notebook_", "make_")
+
+
+def _paths_overlap(a: list[str], b: list[str]) -> bool:
+    """True when a path of *a* is, holds or sits in a path of *b*.  ``*``
+    overlaps everything; a relative path is matched against the end of an
+    absolute one (tools resolve it in the workspace)."""
+    def parts(p: str) -> list[str]:
+        return [x for x in os.path.normpath(p).split(os.sep) if x not in ("", ".")]
+
+    for x in a:
+        for y in b:
+            if x == "*" or y == "*":
+                return True
+            px, py = parts(x), parts(y)
+            if not px or not py:
+                return True  # the workspace itself
+            if os.path.isabs(x) == os.path.isabs(y):
+                n = min(len(px), len(py))
+                if px[:n] == py[:n]:
+                    return True
+            else:
+                rel, ab = (px, py) if not os.path.isabs(x) else (py, px)
+                for i in range(len(ab)):  # rel's start sits somewhere in ab
+                    tail = ab[i:]
+                    n = min(len(rel), len(tail))
+                    if tail[:n] == rel[:n] and (len(tail) <= len(rel) or n == len(rel)):
+                        return True
+    return False
 _TOOL_RESULT_TRUNCATION_MSG = "\n...[truncated — result exceeded 50 KB]"
 
 # Context budget warning threshold (emit event when usage exceeds this)
@@ -271,17 +306,33 @@ class Acc:
         print(acc.tool_calls)
     """
 
-    def __init__(self, stream: AsyncIterator[dict]):
+    def __init__(self, stream: AsyncIterator[dict], on_tool_call: Any = None):
         self._stream = stream
         self.text: str = ""
         self.reasoning: str = ""
         self.tool_calls: list[dict] = []
         self._tc_buf: dict[int, dict] = {}
+        #: called with each tool call once it is complete, while the model
+        #: still writes the rest of its reply (TaskGraph.start_early)
+        self._on_tool_call = on_tool_call
+        self._announced: set[int] = set()
 
     async def __aiter__(self) -> AsyncIterator[dict]:
         async for event in self._stream:
             self._accumulate(event)
             yield event
+
+    def _announce_before(self, idx: int) -> None:
+        """Calls are streamed in index order: a new index completes the earlier ones."""
+        if self._on_tool_call is None:
+            return
+        for i in sorted(self._tc_buf):
+            if i < idx and i not in self._announced:
+                self._announced.add(i)
+                try:
+                    self._on_tool_call(self._tc_buf[i])
+                except Exception:  # an early start is only an optimization
+                    log.exception("early tool start failed")
 
     def _accumulate(self, event: dict) -> None:
         etype = event.get("event_type", "")
@@ -296,6 +347,7 @@ class Acc:
         elif etype == "tool_call_delta":
             idx = data.get("index", 0)
             if idx not in self._tc_buf:
+                self._announce_before(idx)
                 self._tc_buf[idx] = {
                     "id": data.get("id", ""),
                     "type": "function",
@@ -388,6 +440,10 @@ class TaskGraph:
         self._last_agent_dir: str | None = None
         #: Hooks of the last prepared agent (``AgentDef.hooks``), used by tool_loop.
         self._agent_hooks: LoopHooks | None = None
+        #: tools started while the model still streams: call id -> (name, args, task)
+        self._early: dict[str, tuple[str, str, asyncio.Task]] = {}
+        #: (hooks, hook context) consulted before an early start; None: no early starts
+        self._early_hooks: tuple | None = None
         #: Token / cost totals of this graph's LLM calls (for status footers, budgets).
         self.usage: dict = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
         #: Answers given while the run was parked, by question id (``"*"``: the
@@ -1645,14 +1701,20 @@ class TaskGraph:
             if isinstance(new_payload, dict):
                 payload = new_payload
 
-        async for event in self._tool_loop_impl(
-            payload, result=result, max_iterations=max_iterations,
-            initial_acc=initial_acc, persist=persist, follow_up=follow_up,
-            event_prefix=event_prefix, token_event_type=token_event_type,
-            silent_followups=silent_followups, hooks=hooks, hctx=hctx,
-            parallel_tools=parallel_tools,
-        ):
-            yield event
+        saved_early = self._early_hooks
+        self._early_hooks = (hooks or HookChain(), hctx) if parallel_tools is not False else None
+        try:
+            async for event in self._tool_loop_impl(
+                payload, result=result, max_iterations=max_iterations,
+                initial_acc=initial_acc, persist=persist, follow_up=follow_up,
+                event_prefix=event_prefix, token_event_type=token_event_type,
+                silent_followups=silent_followups, hooks=hooks, hctx=hctx,
+                parallel_tools=parallel_tools,
+            ):
+                yield event
+        finally:
+            self._early_hooks = saved_early
+            self.cancel_early()
 
         if hooks:
             await hooks.after_agent_loop(hctx, result)
@@ -1713,7 +1775,7 @@ class TaskGraph:
             payload = await self._hooked_llm_call(payload, hooks, hctx, persist, pre)
             for ev in pre:
                 yield ev
-            acc = Acc(self.dispatch(payload))
+            acc = Acc(self.dispatch(payload), on_tool_call=self.start_early)
             async for event in acc:
                 yield event
                 if event.get("event_type") == "error":
@@ -1848,7 +1910,7 @@ class TaskGraph:
 
             result.messages = list(followup_payload.get("messages", followup))
             result.rounds = _tool_round
-            acc = Acc(self.dispatch(followup_payload))
+            acc = Acc(self.dispatch(followup_payload), on_tool_call=self.start_early)
             async for event in acc:
                 etype = event.get("event_type")
                 if etype == "error":
@@ -1880,8 +1942,9 @@ class TaskGraph:
 
     def take_steering(self, messages: list[dict], *, persist: bool = True,
                       added: list[dict] | None = None) -> list[dict]:
-        """Append the messages queued for this conversation (see
-        :mod:`acai.orchestrator.inbox`) to *messages* as user turns; return
+        """Append the messages steered into this conversation (see
+        :mod:`acai.orchestrator.inbox`; queued ones wait for the turn to
+        end) to *messages* as user turns; return
         their ``steered`` events.  Only the conversation's own loop
         (*persist*) takes them."""
         if not (persist and self.conversation):
@@ -1889,7 +1952,7 @@ class TaskGraph:
         from acai.orchestrator import inbox
 
         events = []
-        for item in inbox.drain(self.conversation):
+        for item in inbox.drain(self.conversation, kind="steer"):
             text = str(item.get("text", ""))
             msg = {"role": "user", "content": text}
             messages.append(msg)
@@ -1939,14 +2002,20 @@ class TaskGraph:
         alone, in order.  *on_done(outcome)* is called in call order once a
         call (or its batch) finished.  *kwargs* go to :meth:`execute_tool_call`.
         """
-        i = 0
-        while i < len(calls):
-            batch = [calls[i]]
-            if parallel is not False and self.parallel_safe(calls[i]):
-                while (i + len(batch) < len(calls)
-                       and self.parallel_safe(calls[i + len(batch)])):
-                    batch.append(calls[i + len(batch)])
-            i += len(batch)
+        batches = (self.plan_tool_batches(calls, kwargs.get("hooks"), kwargs.get("hook_ctx"))
+                   if parallel is not False else [[c] for c in calls])
+        try:
+            async for ev in self._run_batches(batches, outcomes, on_done, kwargs):
+                yield ev
+        finally:
+            for c in calls:  # started early but not used (skipped, denied, args changed)
+                cid = c.get("id", "") if isinstance(c, dict) else ""
+                if cid in self._early:
+                    self._early.pop(cid)[2].cancel()
+
+    async def _run_batches(self, batches: list, outcomes: list, on_done: Any,
+                           kwargs: dict) -> AsyncIterator[dict]:
+        for batch in batches:
             outs = [ToolCallOutcome() for _ in batch]
             if len(batch) == 1:
                 async for ev in self.execute_tool_call(batch[0], out=outs[0], **kwargs):
@@ -1958,6 +2027,113 @@ class TaskGraph:
                 outcomes.append(o)
                 if on_done is not None:
                     on_done(o)
+
+    # -- grouping: which calls may run together ----------------------------
+    def _tool_def(self, name: str) -> Any:
+        reg = getattr(self, "tool_registry", None)
+        try:
+            td = reg.get(name) if reg is not None and hasattr(reg, "get") else None
+        except Exception:  # noqa: BLE001 - registries differ
+            return None
+        return td if td is not None and getattr(td.fn, "_tool_meta", None) else None
+
+    def file_targets(self, call: dict) -> tuple[str, list[str]]:
+        """``(kind, paths)``: kind ``read`` (read-only tool), ``write`` (a write
+        tool aimed at a file) or ``""`` (anything else: runs alone)."""
+        if self.parallel_safe(call):
+            name, args = tool_call_parts(call)
+            paths = [str(args[k]) for k in _PATH_ARGS if args.get(k)]
+            if not paths and args.get("cwd"):
+                paths = [os.path.join(str(args["cwd"]), str(args.get("subpath") or ""))]
+            if not paths and name.startswith(_FILE_NAMESPACES):
+                paths = ["*"]  # a default folder: may read any file
+            return "read", paths
+        name, args = tool_call_parts(call)
+        if not name or self._is_interaction_tool(name) or self._is_subagent_tool(name):
+            return "", []
+        td = self._tool_def(name)
+        perms = set(getattr(td, "permissions", ()) or ()) if td is not None else set()
+        paths = [str(args[k]) for k in ("path", "notebook_path") if args.get(k)]
+        if td is None or "execute" in perms or "write" not in perms or len(paths) != 1:
+            return "", []
+        return "write", paths
+
+    def plan_tool_batches(self, calls: list[dict], hooks: Any = None,
+                          hook_ctx: Any = None) -> list[list[dict]]:
+        """Split a round into batches run one after the other; the calls of a
+        batch run at the same time.  A batch holds read-only calls and writes
+        aimed at one file each, as long as no write shares a file (or a folder
+        above it) with another call of the batch.  Anything else, and any
+        call a hook would ask the user about, runs alone, in its place."""
+        batches: list[list[dict]] = []
+        cur: list[tuple[dict, str, list[str]]] = []
+
+        def flush() -> None:
+            if cur:
+                batches.append([c for c, _, _ in cur])
+                cur.clear()
+
+        for call in calls:
+            kind, paths = self.file_targets(call)
+            if kind and isinstance(hooks, LoopHooks) \
+                    and hooks.preview(hook_ctx or self._hook_ctx(), call) == "ask":
+                kind = ""
+            if not kind:
+                flush()
+                batches.append([call])
+                continue
+            clash = any((kind == "write" or k == "write") and _paths_overlap(paths, p)
+                        for _, k, p in cur)
+            if clash or len(cur) >= PARALLEL_TOOL_LIMIT:
+                flush()
+            cur.append((call, kind, paths))
+        flush()
+        return batches
+
+    # -- early start: a tool begins while the model still streams ----------
+    def _hook_ctx(self) -> HookContext:
+        return HookContext(graph=self, conversation=getattr(self, "conversation", "") or "")
+
+    def start_early(self, call: dict) -> None:
+        """Start a read-only *call* now (the model is still writing its reply);
+        :meth:`execute_tool_call` uses the result when it reaches the call
+        with the same name and arguments.  Only when the loop's hooks would
+        let it run without asking (:meth:`LoopHooks.preview`)."""
+        if self._early_hooks is None or not isinstance(call, dict):
+            return
+        call_id = call.get("id") or ""
+        if not call_id or call_id in self._early or len(self._early) >= PARALLEL_TOOL_LIMIT:
+            return
+        if not self.parallel_safe(call):
+            return
+        name, args, status = tool_call_args(call)
+        if status == "invalid":
+            return
+        hooks, hctx = self._early_hooks
+        if isinstance(hooks, LoopHooks) and hooks.preview(hctx or self._hook_ctx(), call) != "allow":
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self.dispatch_tool(name, args))
+        except RuntimeError:
+            return
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # no "never retrieved"
+        self._early[call_id] = (name, json.dumps(args, sort_keys=True, default=str), task)
+        self.audit.record("tool.early_start", phase="tool", tool=name)
+
+    def _take_early(self, call_id: str, name: str, args: dict) -> "asyncio.Task | None":
+        entry = self._early.pop(call_id, None) if call_id else None
+        if entry is None:
+            return None
+        e_name, e_args, task = entry
+        if e_name != name or e_args != json.dumps(args, sort_keys=True, default=str):
+            task.cancel()  # a hook changed the call: run it as it is now
+            return None
+        return task
+
+    def cancel_early(self) -> None:
+        for _, _, task in self._early.values():
+            task.cancel()
+        self._early.clear()
 
     async def _parallel_calls(self, batch: list[dict], outs: list[ToolCallOutcome],
                               kwargs: dict) -> AsyncIterator[dict]:
@@ -2158,7 +2334,12 @@ class TaskGraph:
                     tool_round=tool_round,
                 ):
                     try:
-                        result_text = await self.dispatch_tool(tool_name, tool_args)
+                        early = self._take_early(call_id, tool_name, tool_args)
+                        if early is not None:
+                            self.audit.record("tool.early_used", phase="tool", tool=tool_name)
+                            result_text = await early
+                        else:
+                            result_text = await self.dispatch_tool(tool_name, tool_args)
                     except Exception as exc:
                         log.exception("tool dispatch error: %s", tool_name)
                         result_text = f"[Tool error] {type(exc).__name__}: {exc}"

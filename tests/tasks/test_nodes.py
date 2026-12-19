@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, AsyncMock, patch
 
 import pytest
 
+from acai.tasks.nodes_flow import GetVariableNode, SetVariableNode
 from acai.tasks.nodes import (
     LoadKnowledgeNode,
     ReadReplyNode,
@@ -16,8 +17,6 @@ from acai.tasks.nodes import (
     ContentNode,
     RoleNode,
     ConditionNode,
-    SetVariableNode,
-    GetVariableNode,
     ReasoningMessageNode,
     PrintNode,
     StartNode,
@@ -441,68 +440,30 @@ class TestConditionNode:
         assert outputs["_condition"] is True
 
 
-# -- SetVariableNode / GetVariableNode tests ---------------------------------
+# -- Set / Get Variable: pure (no exec pins), set once ------------------------
 
-class TestSetVariableNode:
+class TestVariableNodes:
+
+    def test_pure_with_typed_dynamic_pins(self):
+        for nt in (SetVariableNode, GetVariableNode):
+            assert nt.pure and not nt.pins
+        pins = SetVariableNode.dynamic_pins({"name": "x"})
+        assert [(p.id, p.side) for p in pins] == [("data_value", "left")]
+        pins = GetVariableNode.dynamic_pins({"name": "x"})
+        assert [(p.id, p.side, p.label) for p in pins] == [("data_value", "right", "x")]
+
+    def test_set_passes_its_value(self):
+        assert SetVariableNode.evaluate({"name": "x"}, {"value": 42}) == {"value": 42}
+
+    def test_get_outside_a_run(self):
+        with pytest.raises(ValueError, match="'x'"):
+            GetVariableNode.evaluate({"name": "x"}, {})
 
     @pytest.mark.asyncio
-    async def test_stores_value(self):
-        node = SetVariableNode()
+    async def test_set_does_not_write_the_run_store(self):
         work = {}
-        outputs, events, ctx = await _run_node(
-            node, {"name": "counter", "value": 42}, work=work,
-        )
-        assert work["_variables"]["counter"] == 42
-        assert any("variable_set" in str(e) for e in events)
-
-    @pytest.mark.asyncio
-    async def test_empty_name_skips(self):
-        node = SetVariableNode()
-        work = {}
-        outputs, events, ctx = await _run_node(
-            node, {"name": "", "value": "ignored"}, work=work,
-        )
-        assert "_variables" not in work
-
-    @pytest.mark.asyncio
-    async def test_name_from_data_fallback(self):
-        node = SetVariableNode()
-        work = {}
-        outputs, _, ctx = await _run_node(
-            node, {"name": "", "value": "val"},
-            data={"name": "from_data"}, work=work,
-        )
-        assert work["_variables"]["from_data"] == "val"
-
-
-class TestGetVariableNode:
-
-    @pytest.mark.asyncio
-    async def test_retrieves_stored_value(self):
-        node = GetVariableNode()
-        work = {"_variables": {"key": "stored_value"}}
-        outputs, _, _ = await _run_node(
-            node, {"name": "key"}, work=work,
-        )
-        assert outputs["value"] == "stored_value"
-
-    @pytest.mark.asyncio
-    async def test_returns_default_when_missing(self):
-        node = GetVariableNode()
-        work = {"_variables": {}}
-        outputs, _, _ = await _run_node(
-            node, {"name": "missing", "default": "fallback"}, work=work,
-        )
-        assert outputs["value"] == "fallback"
-
-    @pytest.mark.asyncio
-    async def test_returns_none_when_no_default(self):
-        node = GetVariableNode()
-        work = {}
-        outputs, _, _ = await _run_node(
-            node, {"name": "x"}, work=work,
-        )
-        assert outputs["value"] is None
+        outputs, _, _ = await _run_node(SetVariableNode(), {"value": 1}, data={"name": "x"}, work=work)
+        assert outputs == {"value": 1} and "_variables" not in work
 
 
 # -- ReasoningMessageNode tests ----------------------------------------------
@@ -930,9 +891,13 @@ def _loop_graph(graph=None):
     graph.tool_loop = types.MethodType(TaskGraph.tool_loop, graph)
     for name in ("_tool_loop_impl", "execute_tool_call", "_drain_hook_events",
                  "_hooked_llm_call", "ask_user", "run_tool_round",
-                 "_parallel_calls", "parallel_safe", "take_steering"):
+                 "_parallel_calls", "parallel_safe", "take_steering", "_run_batches",
+                 "plan_tool_batches", "file_targets", "_tool_def", "start_early",
+                 "_take_early", "cancel_early", "_hook_ctx"):
         setattr(graph, name, types.MethodType(getattr(TaskGraph, name), graph))
     graph._agent_hooks = None
+    graph._early = {}
+    graph._early_hooks = None
     graph.tool_registry = None
     graph._error_event = types.MethodType(TaskGraph._error_event, graph)
     graph.conversation = ""

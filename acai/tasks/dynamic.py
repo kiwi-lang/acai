@@ -317,6 +317,22 @@ class WorkflowSpec:
 # DynamicGraph
 # ------------------------------------------------------------------
 
+def _early_start_hooks(spec: Any) -> Any:
+    """Hooks an *Accumulate* consults before starting a read-only tool call
+    while the model still streams, or None for no early start: the workflow
+    must run tool calls (*Run Tool Calls*), none of them asking before every
+    tool or running calls one by one."""
+    from acai.tasks.hooks import ApprovalHook, HookChain
+    runners = [n for n in spec.nodes if n.get("type") == "run_tool_calls"]
+    if not runners:
+        return None
+    for n in runners:
+        d = n.get("data") or {}
+        if str(d.get("approval", "none")) == "all" or d.get("parallel") is False:
+            return None
+    return HookChain([ApprovalHook({"mode": "risky"})]), None
+
+
 class DynamicGraph(TaskGraph):
     """Execute a workflow by following execution pins and resolving
     data pins.
@@ -407,9 +423,14 @@ class DynamicGraph(TaskGraph):
             yield {"event_type": "workflow_resume",
                    "data": {"workflow_id": spec.id, "node_id": current_id}}
 
-        async for event in self._walk(run, scope, current_id, sink,
-                                      foreach_stack=foreach_stack):
-            yield event
+        self._early_hooks = _early_start_hooks(spec)
+        try:
+            async for event in self._walk(run, scope, current_id, sink,
+                                          foreach_stack=foreach_stack):
+                yield event
+        finally:
+            self._early_hooks = None
+            self.cancel_early()
 
         if run.stop in ("error", "abort"):
             return
@@ -473,6 +494,13 @@ class DynamicGraph(TaskGraph):
         if depth > 32:
             raise ValueError(f"pure nodes nest too deep (cycle at '{node_id}'?)")
         data = node.get("data") or {}
+        if node.get("type") == "get_variable":  # the value its Set Variable is fed
+            from acai.tasks.nodes_flow import variable_name, variable_setter
+            name = variable_name(data)
+            setter = variable_setter({"nodes": spec.nodes}, name)
+            if setter is None:
+                raise ValueError(f"variable '{name}' has no single Set Variable")
+            return DynamicGraph._source_outputs(spec, scope, setter, depth + 1)
         inputs = DynamicGraph._resolve_inputs(spec, scope, node_id, data, _depth=depth + 1)
         seq = -1
         for edge in spec.data_inputs(node_id):

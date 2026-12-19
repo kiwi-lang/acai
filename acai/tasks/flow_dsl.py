@@ -65,7 +65,7 @@ from acai.tasks.nodes import node_pins
 from acai.tasks.nodes_flow import SAFE_FUNCTIONS, expression_names
 
 #: Functions of the code form that are not node types.
-SPECIAL = ("workflow", "loop", "each", "check", "collect")
+SPECIAL = ("workflow", "loop", "each", "check", "collect", "variable")
 _MODULES = ("acai.tasks.flow", "acai.tasks.dsl", "acai.tasks.flow_dsl")
 _TWO_WAY_SKIP = {"exec_error"}  # settings pin; a wired one has no code form
 
@@ -111,6 +111,12 @@ class _LoopVal:
 @dataclass
 class _EachVal:
     node: str
+
+
+@dataclass
+class _VarVal:
+    """A variable (``name = variable(value)``): each read is a Get Variable."""
+    name: str
 
 
 @dataclass
@@ -354,11 +360,34 @@ class _Compiler:
             ends = self.node_call(nid, value, env, ends)
             env[name] = _NodeVal(nid, value.func.id)
             return ends
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "variable":
+            return self.variable(name, value, env, ends)
         if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id in SPECIAL:
             raise self.fail(value, f"{value.func.id}() is used in an if / for statement")
         v = self.value(value, env, self.new_id(name), named=True)
         env[name] = v
         return ends
+
+    def variable(self, name: str, call: ast.Call, env: dict, ends: list) -> list:
+        """``name = variable(value)``: a Set Variable named *name* (set once);
+        reading ``name`` later adds a Get Variable next to the reader."""
+        if len(call.args) != 1 or call.keywords:
+            raise self.fail(call, "variable(value) takes one value")
+        if name in self.nodes or name in env:
+            raise self.fail(call, f"{name!r} is already defined: a variable is set once")
+        node = self.add_node(name, "set_variable", {"name": name})
+        if self.is_literal(call.args[0]) and not (isinstance(call.args[0], ast.Name)
+                                                  and call.args[0].id in env):
+            node["data"]["value"] = self.literal(call.args[0])
+        else:
+            self.wire_input(name, "value", call.args[0], env, call)
+        env[name] = _VarVal(name)
+        return ends
+
+    def get_var(self, v: "_VarVal", gid: str) -> _Ref:
+        nid = self.new_id(gid)
+        self.add_node(nid, "get_variable", {"name": v.name})
+        return _Ref(nid, "data_value")
 
     def node_call(self, nid: str, call: ast.Call, env: dict, ends: list) -> list:
         ntype = call.func.id  # type: ignore[union-attr]
@@ -434,6 +463,8 @@ class _Compiler:
             return [self.default_out(v, where)]
         if isinstance(v, _EachVal):
             return [_Ref(v.node, "data_item")]
+        if isinstance(v, _VarVal):
+            return [self.get_var(v, f"{v.name}_get")]
         raise self.fail(where, "this value cannot be wired")
 
     def default_out(self, v: _NodeVal, where: ast.AST) -> _Ref:
@@ -449,6 +480,8 @@ class _Compiler:
         if self.is_literal(e) and not (isinstance(e, ast.Name) and e.id in env):
             return _Const(self.literal(e))
         ref = self.reference(e, env)
+        if isinstance(ref, _VarVal):
+            return self.get_var(ref, expr_id)
         if ref is not None:
             return ref
         return self.expression(e, env, expr_id)
@@ -539,6 +572,8 @@ class _Compiler:
         nid = self.new_id(expr_id)
         self.add_node(nid, "expression", {"expression": text})
         for name, v in inputs.items():
+            if isinstance(v, _VarVal):
+                v = self.get_var(v, f"{nid}_{name}")
             for ref in self.refs(v, e):
                 self.edge(ref.node, ref.handle, nid, f"data_{name}", "data")
         return _Ref(nid, "data_value")
@@ -874,6 +909,8 @@ class _Decompiler:
         short = _short(handle)
         if t == "expression":
             return self.render_expression(src, out, indent, for_node, pin)
+        if t == "get_variable":
+            return self.render_get(src, out, indent, for_node, pin)
         if t == "loop_start":
             if short == "index":
                 return _parse(f"{src}.index")
@@ -896,6 +933,53 @@ class _Decompiler:
         if not short.isidentifier() or keyword.iskeyword(short):
             raise _Unstructured(f"pin {handle}")
         return _parse(f"{src}.{short}")
+
+    # -- variables ----------------------------------------------------
+    def var_sugar(self, sid: str) -> bool:
+        """A Set Variable written ``name = variable(value)``: its id is its name."""
+        data = self.nodes[sid].get("data") or {}
+        return (sid == data.get("name") and set(data) <= {"name", "value"}
+                and sid.isidentifier() and not keyword.iskeyword(sid))
+
+    def emit_set(self, sid: str, out: list, indent: str) -> None:
+        if sid in self.visited:
+            return
+        self.visited.add(sid)
+        data = self.nodes[sid].get("data") or {}
+        if self.var_sugar(sid):
+            wired = self.data_in.get(sid, [])
+            if len(wired) > 1:
+                raise _Unstructured("variable set twice")
+            if wired:
+                val = ast.unparse(self.render_ref(wired[0]["source"], wired[0].get("sourceHandle", ""),
+                                                  out, indent, sid, "value"))
+            else:
+                val = _lit(data.get("value"), indent)
+            out.append(f"{indent}{sid} = variable({val})")
+            return
+        out.append(_call_line(f"{indent}{sid} = set_variable", self.call_args(sid, out, indent), indent))
+
+    def render_get(self, gid: str, out: list, indent: str, for_node: str, pin: str) -> ast.expr:
+        from acai.tasks.nodes_flow import variable_name, variable_setter
+        name = variable_name(self.nodes[gid].get("data"))
+        setter = variable_setter(self.spec, name)
+        if setter is not None:
+            self.emit_set(setter, out, indent)
+        data = self.nodes[gid].get("data") or {}
+        reader_is_expr = self.nodes.get(for_node, {}).get("type") == "expression"
+        if (setter is not None and self.var_sugar(setter) and set(data) == {"name"}
+                and gid == f"{for_node}_{pin}" and len(self.consumers.get(gid, [])) == 1
+                and (pin == name or not reader_is_expr)):
+            self.visited.add(gid)
+            return _parse(name)
+        self.emit_get(gid, out, indent)
+        return _parse(f"{gid}.value")
+
+    def emit_get(self, gid: str, out: list, indent: str) -> None:
+        if gid in self.visited:
+            return
+        self.visited.add(gid)
+        out.append(_call_line(f"{indent}{gid} = get_variable", self.call_args(gid, out, indent), indent))
 
     def inline_expr(self, nid: str, for_node: str, pin: str) -> bool:
         cons = self.consumers.get(nid, [])
@@ -1271,6 +1355,18 @@ class _Decompiler:
         body: list[str] = []
         nxt, h = self.next_of(sid, "exec_out")
         self.seq(nxt, h, body, "    ", set(), "end")
+        # variables nothing reads (yet): after the rest, before a final return
+        tail: list[str] = []
+        for n in self.nodes.values():
+            if n["id"] not in self.visited and n.get("type") == "set_variable":
+                self.emit_set(n["id"], tail, "    ")
+        for n in self.nodes.values():
+            if n["id"] not in self.visited and n.get("type") == "get_variable" \
+                    and not self.consumers.get(n["id"]):
+                self.emit_get(n["id"], tail, "    ")
+        if tail:
+            at = len(body) - 1 if body and body[-1].strip() == "return" else len(body)
+            body[at:at] = tail
         for n in self.nodes.values():
             if n["id"] in self.visited:
                 continue

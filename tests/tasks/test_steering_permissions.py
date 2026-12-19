@@ -58,6 +58,7 @@ async def test_steering_enters_the_next_model_call(graph_deps):
     graph = make_graph(graph_deps, conversation="c1")
 
     async def dispatch_tool(name, args, **kw):
+        inbox.push("c1", "and after that, a summary", kind="queue")  # waits for the turn's end
         inbox.push("c1", "actually, use the blue one")  # sent while the tool runs
         return "tool ok"
 
@@ -71,7 +72,9 @@ async def test_steering_enters_the_next_model_call(graph_deps):
     assert second[-1] == {"role": "user", "content": "actually, use the blue one"}
     rows = chat.read("c1")
     assert any(r.get("steered") and r["content"] == "actually, use the blue one" for r in rows)
-    assert inbox.pending("c1") == 0
+    # the queued message is not taken by the turn: it becomes the next one
+    assert all("summary" not in str(m.get("content")) for m in second)
+    assert [i["text"] for i in inbox.drain("c1")] == ["and after that, a summary"]
 
 
 @pytest.mark.asyncio

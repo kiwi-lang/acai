@@ -600,3 +600,98 @@ class ExpressionNode(NodeType):
                 "message": f"expression {expression!r}: {type(exc).__name__}: {exc}"}}}
             return
         yield {"type": "output", "data": {"value": value}}
+
+
+# ---------------------------------------------------------------------------
+# Variables: set once, read anywhere (no exec pins)
+# ---------------------------------------------------------------------------
+
+def variable_name(data: dict | None) -> str:
+    return str((data or {}).get("name", "") or "").strip()
+
+
+def variable_setters(spec: dict | None) -> dict[str, list[str]]:
+    """Set Variable node ids per variable name (more than one is an error)."""
+    out: dict[str, list[str]] = {}
+    for n in (spec or {}).get("nodes") or []:
+        if n.get("type") == "set_variable":
+            out.setdefault(variable_name(n.get("data")), []).append(n["id"])
+    return out
+
+
+def variable_setter(spec: dict | None, name: str) -> str | None:
+    """The Set Variable node of *name*, when there is exactly one."""
+    ids = variable_setters(spec).get(name) or []
+    return ids[0] if len(ids) == 1 else None
+
+
+def variable_type(name: str, spec: dict | None, depth: int = 0) -> str:
+    """Type of variable *name*: the pin feeding its Set Variable (``any`` if unknown)."""
+    setter = variable_setter(spec, name)
+    if setter is None or depth >= _MAX_DEDUCE_DEPTH:
+        return "any"
+    for e in (spec or {}).get("edges") or []:
+        if (e.get("target") == setter and e.get("type", "data") != "exec"
+                and e.get("targetHandle") == "data_value"):
+            return _pin_type_of(e.get("source", ""), e.get("sourceHandle", ""), spec, depth + 1)
+    value = ((next((n for n in spec.get("nodes") or [] if n.get("id") == setter), {}) or {})
+             .get("data") or {}).get("value")
+    return {bool: "bool", int: "int", float: "float", str: "string"}.get(type(value), "any")
+
+
+VARIABLE_COLOR = "#2b8a8a"
+
+
+@register
+class SetVariableNode(NodeType):
+    """Give a value a name, once per workflow: every Get Variable of that name
+    reads it.  No exec pins: it is a link drawn as two small nodes, so a value
+    needed far away needs no long wire.  Reads see the value the pin feeding
+    it has when they run, exactly as a direct link would."""
+
+    type = "set_variable"
+    label = "Set Variable"
+    accent = VARIABLE_COLOR
+    category = "Data"
+    description = "Name a value once; Get Variable reads it anywhere"
+    pure = True
+    pins: list = []
+
+    @classmethod
+    def dynamic_pins(cls, data: dict, spec: dict | None = None, **ctx: Any) -> list[Pin]:
+        name = variable_name(data)
+        t = variable_type(name, spec, ctx.get("_depth", 0)) if spec and name else "any"
+        return [_var_pin("data_value", name or "value", "left", t)]
+
+    @staticmethod
+    def evaluate(data: dict, inputs: dict) -> dict:
+        return {"value": inputs.get("value")}
+
+    async def execute(self, ctx: NodeContext):
+        yield {"type": "output", "data": {"value": ctx.inputs.get("value")}}
+
+
+@register
+class GetVariableNode(NodeType):
+    """Read a variable named by a Set Variable; as many as needed, anywhere."""
+
+    type = "get_variable"
+    label = "Get Variable"
+    accent = VARIABLE_COLOR
+    category = "Data"
+    description = "Read a variable named by its Set Variable"
+    pure = True
+    pins: list = []
+
+    @classmethod
+    def dynamic_pins(cls, data: dict, spec: dict | None = None, **ctx: Any) -> list[Pin]:
+        name = variable_name(data)
+        t = variable_type(name, spec, ctx.get("_depth", 0)) if spec and name else "any"
+        return [_var_pin("data_value", name or "value", "right", t)]
+
+    @staticmethod
+    def evaluate(data: dict, inputs: dict) -> dict:  # resolved by the executor
+        raise ValueError(f"variable '{variable_name(data)}' read outside a workflow run")
+
+    async def execute(self, ctx: NodeContext):
+        yield {"type": "output", "data": {}}

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, KeyboardEvent, useLayoutEffect, type ReactNode } from 'react';
 import { Box, VStack, HStack, Text, Textarea, IconButton, Spinner, NativeSelect, Button } from '@chakra-ui/react';
-import { converse, uberConverse, getHistory, listProviders, listAgents, listGraphs, checkInflight, getContextStats, fetchAllModels, getConfig, submitInteractionInput, sendFeedback, steerConversation, cancelConversationRun, type SSEStream, type GraphDef } from '../services/api';
+import { converse, uberConverse, getHistory, listProviders, listAgents, listGraphs, checkInflight, getContextStats, fetchAllModels, getConfig, submitInteractionInput, sendFeedback, steerConversation, cancelConversationRun, queueMessage, getInbox, steerQueued, withdrawQueued, type InboxItem, type SSEStream, type GraphDef } from '../services/api';
 import { useAgentSocket } from '../contexts/WebSocketContext';
 import type { AgentDef, AgentMessage, ModelEntry, Provider, UIElement } from '../services/types';
 import { AudioPlayer, type AudioChunk, type PlayerState, type AudioProgress } from '../services/audioPlayer';
@@ -299,8 +299,23 @@ const ChatPanel = ({
     const audioPlayerRef = useRef<AudioPlayer | null>(null);
     const [audioVolume, setAudioVolume] = useState(1.0);
     const convIdRef = useRef<string | null>(conversationId);
-    // While a turn runs, a message steers it (or answers its question).
+    // While a turn runs, a message is queued for after it (default) or
+    // steered into it (or answers its question).
     const canSteer = isLoading && !!convIdRef.current && mode !== 'uber' && !ephemeral;
+    // Messages waiting in the conversation's inbox (see /conversations/{id}/inbox).
+    const [queued, setQueued] = useState<InboxItem[]>([]);
+    const queuedRef = useRef<InboxItem[]>([]);
+    queuedRef.current = queued;
+    // The turn ended with messages queued: the stream carries one more turn.
+    const awaitQueuedRef = useRef(false);
+    const refreshInbox = useCallback(async (cid: string | null) => {
+        if (!cid || ephemeral) { setQueued([]); return; }
+        try {
+            const r = await getInbox(cid);
+            if (convIdRef.current === cid) setQueued(r.items || []);
+        } catch { /* older server: no inbox */ }
+    }, [ephemeral]);
+    useEffect(() => { if (!conversationId) setQueued([]); }, [conversationId]);
     const justCreatedRef = useRef(false);
 
     const initialProviderRef = useRef(initialProvider);
@@ -655,6 +670,12 @@ const ChatPanel = ({
             setMessages(prev =>
                 prev.map(m => m.isStreaming ? { ...m, isStreaming: false } : m),
             );
+            if (queuedRef.current.length > 0) {
+                // The server starts the queued turn on this same stream.
+                awaitQueuedRef.current = true;
+                onGraphExecutionEventRef.current?.('done', {});
+                return;
+            }
             activeTaskRef.current = null;
             setIsLoading(false);
             setIsWaitingForInput(false);
@@ -666,7 +687,23 @@ const ChatPanel = ({
             });
         });
 
+        es.addEventListener('queue_start', (e: MessageEvent) => {
+            let data: { message?: string; ids?: string[] } = {};
+            try { data = JSON.parse(e.data); } catch { /* keep defaults */ }
+            awaitQueuedRef.current = false;
+            const ids = new Set(data.ids || []);
+            setQueued(prev => prev.filter(q => !ids.has(q.id)));
+            setIsLoading(true);
+            setMessages(prev => [
+                ...prev.map(m => m.isStreaming ? { ...m, isStreaming: false } : m),
+                { role: 'user', content: data.message || '' },
+                { role: 'assistant', content: '', isStreaming: true },
+            ]);
+        });
+
         es.addEventListener('error', (e: MessageEvent) => {
+            awaitQueuedRef.current = false;
+            refreshInbox(convIdRef.current);
             let errorMsg = 'Stream error';
             let tracebackStr = '';
             let parsed: Record<string, unknown> = {};
@@ -696,6 +733,18 @@ const ChatPanel = ({
         });
 
         es.onerror = (evt?: Event | string) => {
+            if (awaitQueuedRef.current) {
+                // No queued turn came (the messages were withdrawn or taken):
+                // a quiet end, not an error.
+                awaitQueuedRef.current = false;
+                activeTaskRef.current = null;
+                setIsLoading(false);
+                closeEventSource();
+                refreshInbox(convIdRef.current);
+                onResponseCompleteRef.current?.();
+                return;
+            }
+            refreshInbox(convIdRef.current);
             const reason = typeof evt === 'string' ? evt : 'Connection lost';
             onGraphExecutionEventRef.current?.('error', { message: reason });
             setMessages(prev => {
@@ -712,7 +761,7 @@ const ChatPanel = ({
             setIsLoading(false);
             closeEventSource();
         };
-    }, [closeEventSource]);
+    }, [closeEventSource, refreshInbox]);
 
     const openEventSource = useCallback((convId: string) => {
         attachListeners(new EventSource(`/api/agent/stream/${convId}`));
@@ -746,6 +795,7 @@ const ChatPanel = ({
             if (signal?.cancelled) return;
             if (pending) autoSendRef.current = undefined;
             history = resp.messages;
+            refreshInbox(convId);
 
             if (resp.streaming) {
                 const tid = resp.streaming.task_id;
@@ -793,7 +843,7 @@ const ChatPanel = ({
             setMessages(prev => [...prev, { role: 'assistant', content: '', error: detail }]);
             setIsLoading(false);
         }
-    }, [openEventSource, attachListeners, initialThinkingMode, initialThinking, project, taskId]);
+    }, [openEventSource, attachListeners, initialThinkingMode, initialThinking, project, taskId, refreshInbox]);
 
     const loadConversationRef = useRef(loadConversation);
     loadConversationRef.current = loadConversation;
@@ -988,11 +1038,12 @@ const ChatPanel = ({
         }
     }, [isLoading, messages, project, selectedProvider, selectedAgent, thinkingMode, attachListeners, taskId]);
 
-    const handleSend = async (overrideText?: string) => {
+    const handleSend = async (overrideText?: string, delivery: 'queue' | 'steer' = 'queue') => {
         const text = (overrideText ?? input).trim();
         if (!text || externalDisabled) return;
         if (isLoading) {
-            // A turn is running: answer its question, or steer it.
+            // A turn is running: answer its question, queue the message for
+            // after it (default), or steer it into the turn.
             if (!canSteer) return;
             if (!overrideText) {
                 setInput('');
@@ -1002,11 +1053,19 @@ const ChatPanel = ({
                 await handleInteractionReply(text);
                 return;
             }
-            setMessages(prev => [...prev, { role: 'user', content: text }]);
+            const cid = convIdRef.current || '';
             try {
-                await steerConversation(convIdRef.current || '', text);
+                if (delivery === 'steer') {
+                    await steerConversation(cid, text);
+                    setMessages(prev => [...prev, { role: 'user', content: text }]);
+                } else {
+                    const r = await queueMessage(cid, text);
+                    setQueued(prev => [...prev, { id: r.id, text, kind: 'queue' }]);
+                }
             } catch (err) {
-                setMessages(prev => [...prev, { role: 'system' as const, content: `Could not steer: ${(err as Error).message}` }]);
+                // (the turn ended meanwhile): give the text back, nothing lost
+                if (!overrideText) setInput(prev => prev ? prev : text);
+                setMessages(prev => [...prev, { role: 'system' as const, content: `Could not ${delivery === 'steer' ? 'steer' : 'queue'}: ${(err as Error).message}` }]);
             }
             return;
         }
@@ -1070,8 +1129,37 @@ const ChatPanel = ({
     const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
-            handleSend();
+            // Ctrl/Cmd+Enter steers the running turn; Enter queues.
+            handleSend(undefined, (e.ctrlKey || e.metaKey) ? 'steer' : 'queue');
         }
+    };
+
+    /** Send a queued message into the running turn now. */
+    const steerNow = async (item: InboxItem) => {
+        const cid = convIdRef.current;
+        if (!cid) return;
+        try {
+            await steerQueued(cid, item.id);
+            setQueued(prev => prev.filter(q => q.id !== item.id));
+            setMessages(prev => [...prev, { role: 'user', content: item.text }]);
+        } catch {
+            refreshInbox(cid);  // already taken by the queued turn
+        }
+    };
+
+    /** Withdraw a waiting message (its text goes back to the composer when empty). */
+    const withdraw = async (item: InboxItem, thenSend = false) => {
+        const cid = convIdRef.current;
+        if (!cid) return;
+        try {
+            await withdrawQueued(cid, item.id);
+        } catch {
+            refreshInbox(cid);
+            return;
+        }
+        setQueued(prev => prev.filter(q => q.id !== item.id));
+        if (thenSend) handleSendRef.current?.(item.text);
+        else setInput(prev => prev ? prev : item.text);
     };
 
     const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -1756,6 +1844,41 @@ const ChatPanel = ({
                         <ContextRing tokens={contextStats.estimated_tokens} maxTokens={contextStats.max_context} />
                     )}
                 </HStack>
+                {queued.length > 0 && (
+                    <VStack maxW={maxW} mx={mx} gap={1} align="stretch" mb={2} data-testid="inbox-strip">
+                        {queued.map(item => (
+                            <HStack key={item.id} gap={2} px={3} py={1.5} borderRadius="md"
+                                bg="var(--bg-card)" border="1px dashed" borderColor="var(--border-secondary)">
+                                <Text fontSize="2xs" fontWeight="semibold" textTransform="uppercase" letterSpacing="wide"
+                                    color={item.kind === 'steer' ? 'var(--accent)' : 'var(--text-tertiary)'}
+                                    title={item.kind === 'steer'
+                                        ? 'Goes into the running turn at its next tool round'
+                                        : (isLoading ? 'Sent as the next turn once this one ends' : 'Left from an interrupted turn: not sent yet')}>
+                                    {item.kind === 'steer' ? 'steering' : (isLoading ? 'queued' : 'not sent')}
+                                </Text>
+                                <Text fontSize="sm" color="var(--text-secondary)" flex={1} truncate title={item.text}>
+                                    {item.text}
+                                </Text>
+                                {isLoading && item.kind === 'queue' && (
+                                    <Button size="2xs" variant="outline" onClick={() => steerNow(item)}
+                                        title="Send it into the running turn now (taken at its next tool round)">
+                                        Steer now
+                                    </Button>
+                                )}
+                                {!isLoading && (
+                                    <Button size="2xs" variant="outline" onClick={() => withdraw(item, true)}
+                                        title="Send it now as a new turn">
+                                        Send
+                                    </Button>
+                                )}
+                                <Button size="2xs" variant="ghost" onClick={() => withdraw(item)}
+                                    aria-label="Withdraw" title="Withdraw (back to the composer)">
+                                    ✕
+                                </Button>
+                            </HStack>
+                        ))}
+                    </VStack>
+                )}
                 <HStack maxW={maxW} mx={mx} gap={2} align="flex-end">
                     {compact ? (
                         <>
@@ -1764,7 +1887,7 @@ const ChatPanel = ({
                                 value={input}
                                 onChange={handleChange}
                                 onKeyDown={handleKeyDown}
-                                placeholder={canSteer ? 'Steer the running turn…' : (customPlaceholder || "Ask or instruct...")}
+                                placeholder={canSteer ? 'Queue for after this turn… (Ctrl+Enter steers)' : (customPlaceholder || "Ask or instruct...")}
                                 disabled={(isLoading && !canSteer) || externalDisabled}
                                 rows={1} resize="none"
                                 bg="var(--bg-card)" border="1px solid" borderColor="var(--border-secondary)"
@@ -1774,6 +1897,14 @@ const ChatPanel = ({
                                 color="var(--text-primary)" _placeholder={{ color: 'var(--text-muted)' }}
                                 borderRadius="lg"
                             />
+                            {canSteer && !isWaitingForInput && (
+                                <Button size="sm" variant="outline" borderRadius="lg" type="button" tabIndex={-1}
+                                    disabled={!input.trim()}
+                                    title="Steer: send into the running turn now (Ctrl+Enter)"
+                                    onMouseDown={(e) => { e.preventDefault(); handleSend(undefined, 'steer'); }}>
+                                    Steer
+                                </Button>
+                            )}
                             <IconButton
                                 aria-label="Send"
                                 onMouseDown={(e) => { e.preventDefault(); handleSend(); }}
@@ -1795,7 +1926,7 @@ const ChatPanel = ({
                                     value={input}
                                     onChange={handleChange}
                                     onKeyDown={handleKeyDown}
-                                    placeholder={canSteer ? 'Steer the running turn… (taken at its next tool round)' : (customPlaceholder || "Describe what you want to build...")}
+                                    placeholder={canSteer ? 'Queue a message for after this turn… (Steer or Ctrl+Enter sends it into the turn)' : (customPlaceholder || "Describe what you want to build...")}
                                     disabled={(isLoading && !canSteer) || externalDisabled}
                                     rows={1} resize="none"
                                     border="none"
@@ -1805,8 +1936,17 @@ const ChatPanel = ({
                                     color="var(--text-primary)" _placeholder={{ color: 'var(--text-muted)' }}
                                 />
                             </HStack>
+                            {canSteer && !isWaitingForInput && (
+                                <Button variant="outline" size="lg" borderRadius="xl" h="50px" flexShrink={0}
+                                    type="button" tabIndex={-1} disabled={!input.trim()}
+                                    title="Steer: send into the running turn now, taken at its next tool round (Ctrl+Enter)"
+                                    onMouseDown={(e) => { e.preventDefault(); handleSend(undefined, 'steer'); }}>
+                                    Steer
+                                </Button>
+                            )}
                             <IconButton
                                 aria-label="Send message"
+                                title={canSteer ? 'Queue: sent as the next turn once this one ends (Enter)' : undefined}
                                 onMouseDown={(e) => { e.preventDefault(); handleSend(); }}
                                 disabled={(isLoading && !canSteer) || externalDisabled || !input.trim()}
                                 colorScheme="green" size="lg" borderRadius="xl"

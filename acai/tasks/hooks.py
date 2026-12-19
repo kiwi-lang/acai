@@ -225,6 +225,12 @@ class LoopHooks:
     async def after_tool_execution(self, ctx: HookContext, call: dict, result: str) -> str | None:
         return None
 
+    def preview(self, ctx: HookContext, call: dict) -> str:
+        """What :meth:`before_tool_execution` would decide, without asking
+        anyone: ``allow`` | ``deny`` | ``ask``.  Used to start a tool early or
+        next to others; a hook that may stop a call says so here."""
+        return "allow"
+
 
 class HookChain(LoopHooks):
     """Run several hooks in order.
@@ -289,6 +295,10 @@ class HookChain(LoopHooks):
         if args_override is not None:
             return ToolDecision.allow(args_override)
         return None
+
+    def preview(self, ctx, call):
+        seen = {h.preview(ctx, call) for h in self.hooks}
+        return "ask" if "ask" in seen else "deny" if "deny" in seen else "allow"
 
     async def after_tool_execution(self, ctx, call, result):
         changed = None
@@ -421,6 +431,16 @@ class ApprovalHook(LoopHooks):
         for rule in remembered_rules(tool, args, action, project=self._project(ctx)):
             store.add(rule)
             log.info("permission rule saved: %s %s %r", action, rule.tool, rule.match)
+
+    def preview(self, ctx, call):
+        from acai.orchestrator.permissions import decide
+        tool, args = tool_call_parts(call)
+        if not tool:
+            return "allow"
+        d = decide(self._rules(ctx), tool, args, project=self._project(ctx))
+        if d.action in ("allow", "deny", "ask"):
+            return d.action
+        return "ask" if self.needs_approval(ctx, tool) else "allow"
 
     async def before_tool_execution(self, ctx, call):
         from acai.orchestrator.permissions import decide
@@ -576,6 +596,13 @@ class LoopGuardHook(LoopHooks):
 
     def _state(self, ctx: HookContext) -> dict:
         return ctx.state.setdefault("loop_guard", {"sig": "", "result": None, "count": 0})
+
+    def preview(self, ctx, call):
+        st = self._state(ctx)
+        block = int(self.config.get("block_after", 5))
+        if block > 0 and st["sig"] == self.signature(call) and st["count"] >= block - 1:
+            return "deny"
+        return "allow"
 
     async def before_tool_execution(self, ctx, call):
         st = self._state(ctx)

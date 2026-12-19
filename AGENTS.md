@@ -436,21 +436,50 @@ event-sequence parity tests.
        collected. `for_each` collects `result` into `results` too.
      - An Output node inside a branch only ends that branch. A pause node in a branch parks the whole run
        (the resume point is the fork).
-   - Parallel tool calls: `TaskGraph.run_tool_round` runs read-only tools (`@tool(permissions=("read",))`)
-     concurrently, at most `PARALLEL_TOOL_LIMIT` (8); others stay sequential. Events carry `call_id`.
-     Live: 3 `filesystem_read_file` calls started together.
+   - Parallel tool calls: `TaskGraph.run_tool_round` runs the batches of `plan_tool_batches` one after the
+     other, the calls of a batch at the same time (at most `PARALLEL_TOOL_LIMIT`, 8). A batch holds read-only
+     tools (`@tool(permissions=("read",))`) and write tools aimed at one file each (`path`/`notebook_path`)
+     when no write shares a file or folder with another call (`_paths_overlap`). Execute tools, writes
+     without a path, unknown tools and any call a hook would ask about (`LoopHooks.preview`) run alone.
+     Events carry `call_id`. Off with `parallel_tools=False` / the node's `parallel`.
+   - Variables (`nodes_flow.py`): Set Variable and Get Variable are pure (no exec pins). A name is set once
+     (typecheck `variable_set_twice` / `variable_not_set` / `variable_unnamed` / `variable_cycle`); a Get reads
+     what feeds its Set, as a direct link would (`DynamicGraph._source_outputs`), so a far value needs no long
+     wire. Types follow the Set's source (`variable_type`, mirrored in the editor). Code form:
+     `size = variable(value)`, then plain `size` reads (one Get `<reader>_<pin>` each); other layouts use
+     `set_variable(...)` / `get_variable(name=...)`. Nothing is stored in `work["_variables"]`.
+   - Early start: `Acc(stream, on_tool_call=graph.start_early)` hands each tool call over once the next one
+     begins in the stream, and read-only calls start then, while the model still writes (opencode-style);
+     `execute_tool_call` takes the result if name and args are unchanged (`tool.early_start` /
+     `tool.early_used` in the audit), else it is cancelled. Only where hooks preview `allow`; on in
+     `tool_loop` (with parallel tools) and in workflows whose Run Tool Calls nodes don't use approval `all`
+     (`_early_start_hooks`). Leftovers are cancelled at the end of the round, loop or workflow.
+     Live (Qwen4, coder, 2026-12-19): of 3 `filesystem_read_file` calls, 2 started early, 0.4 s before the reply ended.
    - Run settings on every node (Properties → Run settings; `RUN_SETTINGS` in `tasks/nodes.py`):
      - `on_error` stop | continue | branch (`settings_pins` adds `exec_error` / `data_error`);
      - `retries`, `retry_delay` (doubles each retry), `fallback_providers`;
      - `provider` / `provider_model`: a side-task model for that node only.
    - `call_workflow` runs another workflow as a child graph (no conversation, depth up to 8). The child reads
      its inputs with `workflow_inputs` and answers with `workflow_return`; `stream` forwards its tokens.
-   - Steering (`orchestrator/inbox.py`):
-     - `POST /conversations/{id}/steer`, or `POST /converse` with `delivery: "steer"`; in the UI, typing
-       while a turn runs steers it.
-     - `tool_loop` takes the inbox after each tool round (a `steered` event, user message saved with
-       `steered: true`), as does the `inbox` node. What is left when the turn ends becomes a queued
-       follow-up turn.
+   - Queue and steer (`orchestrator/inbox.py`). A message sent while a turn runs is one of two kinds:
+     - **queue** (the default): it waits, then becomes the next turn. Endpoints:
+       `POST /conversations/{id}/queue`, or `POST /converse` with no `delivery`.
+     - **steer**: it goes into the running turn. Endpoints: `POST /conversations/{id}/steer`, or
+       `delivery: "steer"`.
+     - Both return 409 when no turn runs.
+     - A message sent while the turn waits on a question still answers that question.
+     - The inbox is saved on disk, one atomic JSON file per conversation under `<workspace>/inbox/`, so a
+       restart keeps it.
+     - Waiting messages: `GET /conversations/{id}/inbox` lists them. `POST .../inbox/{item}/steer`
+       promotes one to steer. `DELETE .../inbox/{item}` withdraws one.
+   - `tool_loop` takes only steer messages, after each tool round (a `steered` event; the user message is
+     saved with `steered: true`). The `inbox` node does the same.
+   - When the turn ends, everything left (queued messages, and steered ones the turn never reached)
+     becomes one follow-up turn on the same stream, announced by a `queue_start` event. If the turn fails or
+     parks, or the follow-up can't start, the messages stay queued.
+   - UI: while a turn runs, Enter queues. The **Steer** button or Ctrl+Enter steers. Waiting messages show
+     above the composer with **Steer now** and **✕** buttons, or **Send** for messages left from before a
+     restart.
    - Permissions (`orchestrator/permissions.py`, applied by `ApprovalHook`):
      - Rules `{tool, match, action: allow|ask|deny, project}` come from hook config `rules` plus
        `<workspace>/permissions.json`. The last matching rule wins.

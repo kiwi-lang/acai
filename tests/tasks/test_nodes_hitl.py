@@ -124,8 +124,7 @@ class TestPauseResume:
             {"id": "yes", "type": "print", "data": {"label": "Approved"}},
             {"id": "no", "type": "print", "data": {"label": "Denied"}}],
             "edges": [
-                {"id": "1", "source": "s", "target": "v", "sourceHandle": "exec_out", "type": "exec"},
-                {"id": "2", "source": "v", "target": "a", "sourceHandle": "exec_out", "type": "exec"},
+                {"id": "1", "source": "s", "target": "a", "sourceHandle": "exec_out", "type": "exec"},
                 {"id": "3", "source": "a", "target": "yes", "sourceHandle": "exec_approved",
                  "type": "exec"},
                 {"id": "4", "source": "a", "target": "no", "sourceHandle": "exec_denied",
@@ -154,7 +153,7 @@ class TestPauseResume:
         await task
         state = seen["cp"]["workflow_resume"]
         assert state["node_id"] == "a" and state["workflow_id"] == "pause-wf"
-        assert state["variables"] == {"seen": "before"}
+        assert "seen" not in state["variables"]  # Set Variable is pure: nothing to save
         assert chat_store.load_checkpoint(conv.id) is None
         assert any(e["event_type"] == "print" and e["data"]["label"] == "Approved" for e in events)
 

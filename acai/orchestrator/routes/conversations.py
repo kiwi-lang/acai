@@ -370,16 +370,36 @@ def create_conversations_router(
         )
         return events, conversation
 
-    def _steer(conversation: str, message: str):
-        """Queue *message* for the running turn of *conversation* (or None
-        when no turn runs)."""
+    def _deliver(conversation: str, message: str, kind: str = "steer"):
+        """Put *message* in the inbox of the running turn of *conversation*:
+        ``steer`` goes into the turn, ``queue`` waits for it to end (see
+        :mod:`acai.orchestrator.inbox`).  None when no turn runs."""
         if not (conversation and message and transport.run_active(conversation)):
             return None
-        waiting = inbox.push(conversation, message)
-        return {"conversation": conversation, "delivery": "steer", "pending": waiting}
+        item = inbox.add(conversation, message, kind=kind)
+        return {"conversation": conversation, "delivery": kind, "id": item["id"],
+                "pending": inbox.pending(conversation)}
+
+    def _busy_delivery(data: dict):
+        """How /converse delivers a message while the conversation's turn
+        runs: ``queue`` by default, ``steer`` when asked; None when no turn
+        runs or the turn waits on a question (the message answers it)."""
+        conversation = data.get("conversation") or ""
+        if not (conversation and transport.run_active(conversation)):
+            return None
+        delivery = data.get("delivery") or "queue"
+        if delivery not in inbox.KINDS:
+            return None
+        if delivery == "queue" and (
+                pending_question(chat, conversation)
+                or (deps.input_queue is not None
+                    and deps.input_queue.has_pending(conversation) is True)):
+            return None
+        return delivery
 
     async def _then_queued(events, data: dict, conversation: str):
-        """The turn's events, then a turn for messages steered too late."""
+        """The turn's events, then one more turn for the messages queued
+        while it ran (and steered ones it never reached)."""
         ended_ok = False
         async for ev in events:
             et = ev.get("event_type")
@@ -389,38 +409,79 @@ def create_conversations_router(
                 ended_ok = False
             yield ev
         left = inbox.drain(conversation)
-        if not (left and ended_ok):
-            if left:  # the turn failed or parked: keep them for later
-                for item in left:
-                    inbox.push(conversation, item["text"], source=item.get("source", "user"))
+        if not left:
+            return
+        if not ended_ok:  # the turn failed or parked: keep them for later
+            inbox.restore(conversation, left)
             return
         text = "\n\n".join(str(i.get("text", "")) for i in left)
         started = _start_converse({**data, "message": text, "conversation": conversation,
                                    "delivery": "queue"})
-        if isinstance(started, JSONResponse) or started[0] is None:
+        if isinstance(started, JSONResponse):
+            inbox.restore(conversation, left)
+            yield transport.event("error", {"message": "could not start the queued turn; "
+                                            "the messages are still queued",
+                                            "conversation": conversation})
             return
+        if started[0] is None:  # the text answered the question a run waits on
+            return
+        yield transport.event("queue_start", {"conversation": conversation, "message": text,
+                                              "ids": [i.get("id") for i in left]})
         async for ev in _then_queued(started[0], data, conversation):
             yield ev
+
+    @router.get("/conversations/{conv_id}/inbox")
+    def conversation_inbox(conv_id: str):
+        """Messages waiting for the running turn (or left from before a restart)."""
+        return {"conversation": conv_id, "running": transport.run_active(conv_id),
+                "items": inbox.items(conv_id)}
+
+    async def _post_inbox(conv_id: str, request: Request, kind: str):
+        message = str((await _json_body(request)).get("message", "")).strip()
+        if not message:
+            return JSONResponse({"error": "message is required"}, status_code=400)
+        delivered = _deliver(conv_id, message, kind)
+        if delivered is None:
+            return JSONResponse({"error": "no turn is running", "conversation": conv_id},
+                                status_code=409)
+        return delivered
 
     @router.post("/conversations/{conv_id}/steer")
     async def steer_conversation(conv_id: str, request: Request):
         """Send a message into the running turn (taken at its next tool round)."""
-        message = str((await _json_body(request)).get("message", "")).strip()
-        if not message:
-            return JSONResponse({"error": "message is required"}, status_code=400)
-        steered = _steer(conv_id, message)
-        if steered is None:
-            return JSONResponse({"error": "no turn is running", "conversation": conv_id},
+        return await _post_inbox(conv_id, request, "steer")
+
+    @router.post("/conversations/{conv_id}/queue")
+    async def queue_conversation(conv_id: str, request: Request):
+        """Queue a message: it becomes the next turn once the running one ends."""
+        return await _post_inbox(conv_id, request, "queue")
+
+    @router.post("/conversations/{conv_id}/inbox/{item_id}/steer")
+    def steer_queued(conv_id: str, item_id: str):
+        """Send a queued message into the running turn now."""
+        item = inbox.set_kind(conv_id, item_id, "steer")
+        if item is None:
+            return JSONResponse({"error": "message already taken", "id": item_id},
                                 status_code=409)
-        return steered
+        return {"conversation": conv_id, "item": item}
+
+    @router.delete("/conversations/{conv_id}/inbox/{item_id}")
+    def withdraw_queued(conv_id: str, item_id: str):
+        """Withdraw a waiting message."""
+        item = inbox.remove(conv_id, item_id)
+        if item is None:
+            return JSONResponse({"error": "message already taken", "id": item_id},
+                                status_code=409)
+        return {"conversation": conv_id, "item": item}
 
     @router.post("/converse")
     async def agent_converse(request: Request):
         data = await _json_body(request)
-        if data.get("delivery") == "steer":
-            steered = _steer(data.get("conversation", ""), str(data.get("message", "")))
-            if steered is not None:
-                return steered
+        kind = _busy_delivery(data)
+        if kind is not None:
+            delivered = _deliver(data.get("conversation", ""), str(data.get("message", "")), kind)
+            if delivered is not None:
+                return delivered
         started = _start_converse(data)
         if isinstance(started, JSONResponse):
             return started

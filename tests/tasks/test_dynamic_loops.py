@@ -146,7 +146,6 @@ class TestLoops:
         """A pin fed from before the loop and from inside it takes the newest value."""
         spec = {"id": "latest", "nodes": [
             {"id": "s", "type": "start", "data": {}},
-            {"id": "seed", "type": "set_variable", "data": {"name": "x", "value": 0}},
             {"id": "first", "type": "test_counter", "data": {}},
             {"id": "body", "type": "test_counter", "data": {}},
             {"id": "g", "type": "loop_guard", "data": {"max": 2}},

@@ -673,7 +673,10 @@ class AccumulateNode(NodeType):
         event_mode = (ctx.inputs.get("event_mode")
                       or ctx.data.get("event_mode", ""))
 
-        acc = Acc(stream)
+        # Read-only tool calls start as soon as they are complete, while the
+        # model still writes (see TaskGraph.start_early); Run Tool Calls
+        # picks up their results.
+        acc = Acc(stream, on_tool_call=getattr(ctx.graph, "start_early", None))
         async for event in acc:
             if event_mode == "silent":
                 continue
@@ -2346,83 +2349,6 @@ class LoadKnowledgeNode(NodeType):
         yield {"type": "output", "data": {
             "knowledge_context": knowledge_context,
         }}
-
-
-@register
-class SetVariableNode(NodeType):
-    """Store a value under a named key for retrieval by Get Variable nodes.
-
-    Variables are scoped to the current workflow execution and persist
-    across all subsequent nodes.  Writing to the same name overwrites
-    the previous value.
-    """
-
-    type = "set_variable"
-    label = "Set Variable"
-    accent = Colors.amber
-    description = "Store a named variable"
-    category = "Data"
-    pins = [
-        Pin.exec_in(),
-        Pin.exec_out(),
-        Pin.data("data_name", "name", Colors.amber, "left",
-                 pin_type="string", optional=False),
-        Pin.data("data_value", "value", Colors.green, "left",
-                 pin_type="any", optional=False),
-    ]
-
-    async def execute(self, ctx: NodeContext):
-        name = ctx.inputs.get("name", "") or ctx.data.get("name", "")
-        value = ctx.inputs.get("value")
-
-        if not name:
-            log.warning("SetVariable: empty name, skipping")
-            yield {"type": "output", "data": {}}
-            return
-
-        store = ctx.work.setdefault("_variables", {})
-        store[name] = value
-
-        yield {"type": "event", "data": {
-            "event_type": "variable_set",
-            "data": {"node_id": ctx.node_id, "name": name,
-                     "preview": str(value)[:200]},
-        }}
-        yield {"type": "output", "data": {}}
-
-
-@register
-class GetVariableNode(NodeType):
-    """Retrieve a previously stored variable by name.
-
-    If the variable has not been set, outputs ``None`` (or a fallback
-    default if one is wired into the ``default`` pin).
-    """
-
-    type = "get_variable"
-    label = "Get Variable"
-    accent = Colors.amber
-    description = "Read a named variable"
-    category = "Data"
-    pins = [
-        Pin.exec_in(),
-        Pin.exec_out(),
-        Pin.data("data_name", "name", Colors.amber, "left",
-                 pin_type="string", optional=False),
-        Pin.data("data_default", "default", Colors.green, "left",
-                 pin_type="any"),
-        Pin.data("data_value", "value", Colors.green, "right",
-                 pin_type="any"),
-    ]
-
-    async def execute(self, ctx: NodeContext):
-        name = ctx.inputs.get("name", "") or ctx.data.get("name", "")
-        default = ctx.inputs.get("default")
-
-        store = ctx.work.get("_variables", {})
-        value = store.get(name, default)
-
-        yield {"type": "output", "data": {"value": value}}
 
 
 @register

@@ -29,6 +29,7 @@ loop = _stub("loop")
 each = _stub("each")
 check = _stub("check")
 collect = _stub("collect")
+variable = _stub("variable")
 
 
 def _node_types() -> list[str]:
@@ -42,4 +43,4 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(name)
 
 
-__all__ = ["workflow", "loop", "each", "check", "collect", *_node_types()]
+__all__ = ["workflow", "loop", "each", "check", "collect", "variable", *_node_types()]

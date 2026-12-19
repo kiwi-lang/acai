@@ -713,10 +713,35 @@ export interface ValidationResult {
 }
 
 /** Send a message into the conversation's running turn (taken at its next tool round). */
-export async function steerConversation(conversation: string, message: string): Promise<{ delivery: string; pending: number }> {
+export async function steerConversation(conversation: string, message: string): Promise<{ delivery: string; id: string; pending: number }> {
     return request(`/conversations/${encodeURIComponent(conversation)}/steer`, {
         method: 'POST', body: JSON.stringify({ message }),
     });
+}
+
+/** A message waiting for a running turn: ``queue`` runs after it, ``steer`` goes into it. */
+export interface InboxItem { id: string; text: string; kind: 'queue' | 'steer'; source?: string; at?: number }
+
+/** Queue a message: it becomes the next turn once the running one ends (409 when none runs). */
+export async function queueMessage(conversation: string, message: string): Promise<{ delivery: string; id: string; pending: number }> {
+    return request(`/conversations/${encodeURIComponent(conversation)}/queue`, {
+        method: 'POST', body: JSON.stringify({ message }),
+    });
+}
+
+/** The messages waiting for the conversation's turn (or left from before a restart). */
+export async function getInbox(conversation: string): Promise<{ running: boolean; items: InboxItem[] }> {
+    return request(`/conversations/${encodeURIComponent(conversation)}/inbox`);
+}
+
+/** Send a queued message into the running turn now. */
+export async function steerQueued(conversation: string, id: string): Promise<{ item: InboxItem }> {
+    return request(`/conversations/${encodeURIComponent(conversation)}/inbox/${encodeURIComponent(id)}/steer`, { method: 'POST' });
+}
+
+/** Withdraw a waiting message. */
+export async function withdrawQueued(conversation: string, id: string): Promise<{ item: InboxItem }> {
+    return request(`/conversations/${encodeURIComponent(conversation)}/inbox/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 /** Stop the conversation's running turn. */

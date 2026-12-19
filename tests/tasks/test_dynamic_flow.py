@@ -564,3 +564,70 @@ def test_loop_variable_types_are_deduced():
     # nothing typed wired: any (and from the reader when only that is typed)
     spec2 = _loop_spec()
     assert loop_var_types("L", spec2) == {"n": "any", "trail": "any"}
+
+
+# ---------------------------------------------------------------------------
+# Variables: set once, read anywhere
+# ---------------------------------------------------------------------------
+
+def _var_spec(extra_nodes=(), extra_edges=()):
+    return {"id": "vars", "nodes": [
+        {"id": "s", "type": "start", "data": {}},
+        {"id": "n", "type": "expression", "data": {"expression": "len(message[\"content\"]) * 10"}},
+        {"id": "set", "type": "set_variable", "data": {"name": "size"}},
+        {"id": "g1", "type": "get_variable", "data": {"name": "size"}},
+        {"id": "g2", "type": "get_variable", "data": {"name": "size"}},
+        {"id": "total", "type": "expression", "data": {"expression": "str(a + b)"}},
+        {"id": "o", "type": "print", "data": {}},
+        *extra_nodes],
+        "edges": [
+            {"id": "e1", "source": "s", "target": "o", "sourceHandle": "exec_out",
+             "targetHandle": "exec_in", "type": "exec"},
+            {"id": "e2", "source": "s", "target": "n", "sourceHandle": "data_message",
+             "targetHandle": "data_message", "type": "data"},
+            {"id": "e3", "source": "n", "target": "set", "sourceHandle": "data_value",
+             "targetHandle": "data_value", "type": "data"},
+            {"id": "e4", "source": "g1", "target": "total", "sourceHandle": "data_value",
+             "targetHandle": "data_a", "type": "data"},
+            {"id": "e5", "source": "g2", "target": "total", "sourceHandle": "data_value",
+             "targetHandle": "data_b", "type": "data"},
+            {"id": "e6", "source": "total", "target": "o", "sourceHandle": "data_value",
+             "targetHandle": "data_value", "type": "data"},
+            *extra_edges]}
+
+
+@pytest.mark.asyncio
+async def test_variable_read_twice(graph_deps):
+    events = await collect(make_graph(graph_deps), {"workflow_spec": _var_spec(), "message": "hey"})
+    assert not _errors(events)
+    printed = [e["data"] for e in events if e["event_type"] == "print"]
+    assert printed and "60" in json.dumps(printed[0]), events
+
+
+def test_variable_checks():
+    from acai.tasks.nodes_flow import variable_type
+    assert not [d for d in typecheck(_var_spec()) if d["code"].startswith("variable")]
+    assert variable_type("size", _var_spec()) == "any"  # an Expression's value
+    twice = _var_spec([{"id": "set2", "type": "set_variable", "data": {"name": "size"}}])
+    assert {d["code"] for d in typecheck(twice)} >= {"variable_set_twice"}
+    missing = _var_spec([{"id": "g3", "type": "get_variable", "data": {"name": "nope"}},
+                         {"id": "set3", "type": "set_variable", "data": {}}])
+    codes = {d["code"] for d in typecheck(missing)}
+    assert {"variable_not_set", "variable_unnamed"} <= codes
+    loop = _var_spec([{"id": "self", "type": "set_variable", "data": {"name": "me"}},
+                      {"id": "gme", "type": "get_variable", "data": {"name": "me"}}],
+                     [{"id": "c", "source": "gme", "target": "self", "sourceHandle": "data_value",
+                       "targetHandle": "data_value", "type": "data"}])
+    assert "variable_cycle" in {d["code"] for d in typecheck(loop)}
+
+
+def test_variable_type_follows_its_source():
+    from acai.tasks.nodes_flow import variable_type
+    spec = {"nodes": [{"id": "s", "type": "start", "data": {}},
+                      {"id": "set", "type": "set_variable", "data": {"name": "msg"}},
+                      {"id": "g", "type": "get_variable", "data": {"name": "msg"}}],
+            "edges": [{"source": "s", "target": "set", "sourceHandle": "data_message",
+                       "targetHandle": "data_value", "type": "data"}]}
+    assert variable_type("msg", spec) == "message"
+    pins = registry.node_pins(registry.get("get_variable"), {"name": "msg", "_node_id": "g"}, spec)
+    assert [(p.id, p.pin_type, p.side) for p in pins] == [("data_value", "message", "right")]

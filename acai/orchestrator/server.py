@@ -25,7 +25,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response, StreamingResponse
 
-from acai.orchestrator import transport
+from acai.orchestrator import inbox, transport
 from acai.orchestrator.compat import SocketIO, join_room, leave_room
 
 from acai.orchestrator.agent_store import AgentDef, AgentStore, hydrate_task, resolve_task
@@ -238,6 +238,8 @@ def create_router(config: AcaiConfig | None = None,
     projects_dir = os.path.join(config.workspace, "projects")
     projects = ProjectStore(projects_dir)
     chat = ChatStore(config.workspace)
+    # Messages sent while a turn runs survive a restart.
+    inbox.configure(os.path.join(config.workspace, "inbox"))
     scheduler = ProviderScheduler(config.providers)
     agents_dir = os.path.join(config.workspace, "agents")
     agent_store = AgentStore(agents_dir)
