@@ -11,6 +11,10 @@ export interface CodeEditorProps {
     /** Minimum height in px — the editor fills its parent by default. */
     minHeight?: string;
     placeholder?: string;
+    /** Called on Ctrl/Cmd+Enter (e.g. apply the code). */
+    onSubmit?: () => void;
+    /** Overrides the color-mode theme (e.g. 'acai-dark' on an always-dark canvas). */
+    theme?: 'acai-dark' | 'acai-light';
 }
 
 let _jinjaRegistered = false;
@@ -136,15 +140,22 @@ const CodeEditor = ({
     language = 'python',
     readOnly = false,
     minHeight = '200px',
+    onSubmit,
+    theme: themeOverride,
 }: CodeEditorProps) => {
     const { colorMode } = useColorMode();
     const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
+    // The command is bound once at mount: read the latest callback through a ref.
+    const submitRef = useRef(onSubmit);
+    submitRef.current = onSubmit;
 
     const handleMount: OnMount = useCallback((editor, monaco) => {
         editorRef.current = editor;
         registerJinja(monaco);
         defineThemes(monaco, colorMode);
-    }, [colorMode]);
+        if (themeOverride) monaco.editor.setTheme(themeOverride);
+        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => submitRef.current?.());
+    }, [colorMode, themeOverride]);
 
     const handleChange: OnChange = useCallback((val) => {
         if (onChange && val !== undefined) {
@@ -152,7 +163,7 @@ const CodeEditor = ({
         }
     }, [onChange]);
 
-    const theme = colorMode === 'dark' ? 'acai-dark' : 'acai-light';
+    const theme = themeOverride || (colorMode === 'dark' ? 'acai-dark' : 'acai-light');
 
     return (
         <div style={{ width: '100%', height: '100%', minHeight, borderRadius: '6px', overflow: 'hidden' }}>

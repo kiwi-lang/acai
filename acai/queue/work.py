@@ -93,6 +93,22 @@ class Task(Base):
     enable_thinking = Column(Boolean, nullable=True, default=None)
     conversation = Column(String, default="", index=True) # FIXME I don't like this
     ext = Column(JSON)
+
+
+class TaskNote(Base):
+    """One entry of a task's history: a comment, a transition, a run result,
+    a review.  Written by people and agents alike (``author``)."""
+    __tablename__ = "task_notes"
+
+    id         = Column(Integer, primary_key=True, autoincrement=True)
+    task_id    = Column(String, ForeignKey("tasks.id"), index=True, nullable=False)
+    author     = Column(String, default="")
+    role       = Column(String, default="")
+    kind       = Column(String, default="comment")   # comment | transition | run | review | plan
+    body       = Column(Text, default="")
+    data       = Column(JSON, nullable=True, default=None)
+    created_at = Column(DateTime(timezone=True), default=_now)
+
 # ---------------------------------------------------------------------------
 # Queue
 # ---------------------------------------------------------------------------
@@ -272,6 +288,89 @@ class WorkQueue:
         if parent is None:
             return ""
         return parent.root_task or parent.id
+
+    def merge_ext(self, task_id: str, **values) -> dict | None:
+        """Merge *values* into the task's ``ext`` JSON (``None`` deletes a key).
+        Returns the new ``ext``."""
+        with self.session() as s:
+            task = s.get(Task, task_id)
+            if task is None:
+                return None
+            ext = dict(task.ext or {})
+            for k, v in values.items():
+                if v is None:
+                    ext.pop(k, None)
+                else:
+                    ext[k] = v
+            task.ext = ext
+            s.commit()
+            return ext
+
+    def claim(self, project: str, states: list[str], *, assignee: str,
+              working_state: str, ext: dict | None = None,
+              task_id: str = "") -> Task | None:
+        """Atomically take the next task of *project* in one of *states*
+        (dependencies resolved, highest priority, oldest first), set it to
+        *working_state*, assign it and merge *ext* (plus ``claimed_from``,
+        the state it was taken from).  *task_id* restricts the claim to that
+        task.  ``None`` when nothing is eligible."""
+        if not states:
+            return None
+        with self.session() as s:
+            q = s.query(Task).filter(Task.project == project, Task.status.in_(states))
+            if task_id:
+                q = q.filter(Task.id == task_id)
+            candidates = q.order_by(desc(Task.priority), Task.created_at).all()
+            # states listed first win (e.g. reworks before new work); stable
+            # sort: priority then age inside a state
+            candidates.sort(key=lambda t: states.index(t.status))
+            for task in candidates:
+                if not self._deps_resolved(s, task):
+                    continue
+                # conditional update: another claimer may have won the row
+                values = {"status": working_state, "assigned_to": assignee,
+                          "updated_at": _now()}
+                if task.started_at is None:
+                    values["started_at"] = _now()
+                n = (s.query(Task)
+                     .filter(Task.id == task.id, Task.status == task.status)
+                     .update(values, synchronize_session=False))
+                if n != 1:
+                    s.rollback()
+                    continue
+                task.ext = {**(task.ext or {}), **(ext or {}),
+                            "claimed_from": task.status}
+                s.commit()
+                s.refresh(task)
+                s.expunge(task)
+                return task
+        return None
+
+    # ------------------------------------------------------------------
+    # Notes (task history)
+    # ------------------------------------------------------------------
+
+    def add_note(self, task_id: str, body: str, *, author: str = "",
+                 role: str = "", kind: str = "comment",
+                 data: dict | None = None) -> TaskNote:
+        note = TaskNote(task_id=task_id, body=body, author=author, role=role,
+                        kind=kind, data=data)
+        with self.session() as s:
+            s.add(note)
+            s.commit()
+            s.refresh(note)
+            s.expunge(note)
+        return note
+
+    def notes(self, task_id: str, kind: str | None = None) -> list[TaskNote]:
+        with self.session() as s:
+            q = s.query(TaskNote).filter(TaskNote.task_id == task_id)
+            if kind:
+                q = q.filter(TaskNote.kind == kind)
+            rows = q.order_by(TaskNote.id).all()
+            for r in rows:
+                s.expunge(r)
+            return rows
 
     # ------------------------------------------------------------------
     # Dependency resolution

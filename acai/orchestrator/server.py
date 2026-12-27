@@ -179,6 +179,7 @@ def _task_json(task):
         "root_task":    task.root_task or "",
         "enable_thinking": task.enable_thinking,
         "conversation": task.conversation or "",
+        "ext":          task.ext or {},
     }
 
 
@@ -238,6 +239,8 @@ def create_router(config: AcaiConfig | None = None,
     projects_dir = os.path.join(config.workspace, "projects")
     projects = ProjectStore(projects_dir)
     chat = ChatStore(config.workspace)
+    from acai.tracker.service import TrackerService
+    tracker_service = TrackerService(queue, projects, projects_dir, config.workspace)
     # Messages sent while a turn runs survive a restart.
     inbox.configure(os.path.join(config.workspace, "inbox"))
     scheduler = ProviderScheduler(config.providers)
@@ -426,6 +429,38 @@ def create_router(config: AcaiConfig | None = None,
 
     _builtin_wf_dir = os.path.join(os.path.dirname(__file__), os.pardir, "workflows")
     _builtin_wf_dir = os.path.normpath(_builtin_wf_dir)
+
+    def _task_graph_kind(work: dict, blueprint: str = "") -> str:
+        """Tasks run the ``converse`` blueprint (so its Event handlers, e.g.
+        the task.end commit & push, apply and can be edited), like chat
+        turns: ``ACAI_GRAPH_CONVERSE`` picks another workflow, or the Python
+        graph with ``converse``.  A tracker role's ``blueprint`` picks its own
+        (it must exist).  Sets ``workflow_spec`` on *work*."""
+        if blueprint:
+            for base in (workflows_dir, _builtin_wf_dir):
+                path = os.path.join(base, blueprint, "definition.json")
+                if os.path.isfile(path):
+                    with open(path, encoding="utf-8") as f:
+                        work["workflow_spec"] = json.load(f)
+                    work["workflow_dir"] = os.path.dirname(path)
+                    return "workflow"
+            raise RuntimeError(f"blueprint {blueprint!r} not found in the workflow library")
+        alias = os.environ.get("ACAI_GRAPH_CONVERSE", "workflow:converse") or "converse"
+        if not alias.startswith("workflow:"):
+            return alias
+        wf_id = alias[len("workflow:"):]
+        for base in (workflows_dir, _builtin_wf_dir):
+            path = os.path.join(base, wf_id, "definition.json")
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        work["workflow_spec"] = json.load(f)
+                except (OSError, ValueError) as exc:
+                    log.warning("task workflow %s unreadable (%s): using converse", path, exc)
+                    return "converse"
+                work["workflow_dir"] = os.path.dirname(path)
+                return "workflow"
+        return "converse"
 
     _extra_wf_dirs: list[str] = []
     for _res in tool_registry.plugin_resources:
@@ -741,23 +776,63 @@ def create_router(config: AcaiConfig | None = None,
 
     @router.post("/tasks/{task_id}/run")
     async def run_task(task_id: str, request: Request):
+        prep = _prepare_task_run(task_id)
+        if isinstance(prep, JSONResponse):
+            return prep
+        task_events, conv_id = prep
+        return transport.stream_response(
+            task_events, transport.negotiate(request),
+            headers={"X-Task-Id": task_id, "X-Conversation": conv_id},
+            heartbeat=transport.event("heartbeat", {
+                "task_id": task_id, "status": "in_progress",
+            }),
+        )
+
+    async def run_ticket_in_server(task_id: str) -> None:
+        """Run a claimed tracker ticket to the end with nobody watching
+        the stream (the dispatcher's runs).  A shutdown gives the ticket
+        back instead of failing it."""
+        prep = await asyncio.to_thread(_prepare_task_run, task_id, requeue_on_cancel=True)
+        if isinstance(prep, JSONResponse):
+            raise RuntimeError(prep.body.decode(errors="replace"))
+        events_gen, _conv = prep
+        async for _ev in events_gen:
+            pass
+
+    def _prepare_task_run(task_id: str, requeue_on_cancel: bool = False):
+        """Set up a task run: a JSONResponse (refused) or ``(events, conv_id)``,
+        the run itself as an async generator of events."""
         import subprocess as _sp
         import traceback as _tb
 
         task = queue.get(task_id)
         if task is None:
             return JSONResponse({"error": "not found"}, status_code=404)
-        if task.status == TaskStatus.IN_PROGRESS:
-            return JSONResponse(
-                {"error": "task is already running"},
-                status_code=409,
-            )
 
         is_retry = task.status in (TaskStatus.FAILED, TaskStatus.COMPLETED)
 
         project_name = task.project or ""
         proj = projects.get(project_name) if project_name else None
         project_path = proj.path if proj else ""
+
+        # A tracker ticket claimed by an ACAI role (POST /tracker/.../claim):
+        # the role picks the agent, the branch and the prompt, and the run
+        # ends with tracker_service.finish (publish + workflow transition).
+        try:
+            track_role = tracker_service.role_of(task)
+        except Exception as exc:
+            return JSONResponse({"error": f"tracker: {exc}"}, status_code=400)
+        if track_role is not None:
+            if track_role.runner != "acai":
+                return JSONResponse(
+                    {"error": f"role {track_role.name} is run by an external agent"},
+                    status_code=409)
+            if task.status != track_role.working:
+                return JSONResponse(
+                    {"error": f"task is {task.status!r}, claim it for {track_role.name} first"},
+                    status_code=409)
+        elif task.status == TaskStatus.IN_PROGRESS:
+            return JSONResponse({"error": "task is already running"}, status_code=409)
 
         # --- task clone setup ---
         # Each task gets its own clone so concurrent tasks never clash.
@@ -767,9 +842,15 @@ def create_router(config: AcaiConfig | None = None,
         if project_path and os.path.isdir(project_path):
             short_id = task_id[:8]
             branch_name = f"acai/task-{short_id}"
+            if track_role is not None:
+                branch_name = (task.ext or {}).get("branch") or f"acai/scratch-{short_id}"
             clones_base = os.path.join(os.path.dirname(project_path), ".task-clones")
             os.makedirs(clones_base, exist_ok=True)
             clone_path = os.path.join(clones_base, f"task-{short_id}")
+            if track_role is not None:
+                # one clone per role: a scratch clone (no origin) is never reused
+                # by a branch role
+                clone_path = f"{clone_path}-{track_role.name}"
 
             if os.path.isdir(clone_path):
                 log.info("reusing existing task clone for %s: %s", task_id, clone_path)
@@ -811,25 +892,43 @@ def create_router(config: AcaiConfig | None = None,
                             cwd=clone_path,
                             capture_output=True, text=True, timeout=30, check=True,
                         )
+                    # an identity for the agent's own commits (inside the sandbox a
+                    # `git config --global` would write .gitconfig into the clone)
+                    _sp.run(["git", "config", "user.name", f"acai {task.agent or 'agent'}"],
+                            cwd=clone_path, capture_output=True, text=True, timeout=10)
+                    _sp.run(["git", "config", "user.email", "acai@localhost"],
+                            cwd=clone_path, capture_output=True, text=True, timeout=10)
+                    with open(os.path.join(clone_path, ".git", "info", "exclude"), "a") as _ex:
+                        _ex.write("\n.gitconfig\n.bash_history\n.cache/\n")
+                    if track_role is not None and track_role.git != "branch":
+                        # scratch clone: nothing it does can reach the project repo
+                        _sp.run(["git", "remote", "remove", "origin"], cwd=clone_path,
+                                capture_output=True, text=True, timeout=10)
                     log.info("task clone ready: %s  branch=%s", clone_path, branch_name)
                 except _sp.CalledProcessError as exc:
                     log.warning("task clone failed for %s: %s", task_id, exc.stderr)
                     clone_path = project_path
 
-        queue.update(task_id, status=TaskStatus.IN_PROGRESS, worktree=clone_path)
+        if track_role is None:
+            queue.update(task_id, status=TaskStatus.IN_PROGRESS, worktree=clone_path)
+        else:
+            queue.update(task_id, worktree=clone_path)
 
         agent_name = task.agent or "coder"
         description = task.description or ""
         message = task.title
         if description:
             message = f"{task.title}\n\n{description}"
+        if track_role is not None:
+            agent_name = track_role.agent
+            message = tracker_service.run_prompt(task, track_role, clone_path or project_path)
 
         # Task conversations live as conv_N.json in the task dir
         # (never in the ChatStore UI index).  Load prior work from
         # the most recent file for resume context.
         prior_history = chat.task_history(project_name, task_id)
         prior_messages: list[dict] = []
-        if prior_history:
+        if prior_history and track_role is None:   # tracker runs get the notes instead
             prior_messages = chat.read_task_conversation(prior_history[-1])
             log.info(
                 "task %s has %d prior run(s), loading context from %s",
@@ -862,6 +961,18 @@ def create_router(config: AcaiConfig | None = None,
             "provider": active_prov.name,
             "prior_work": prior_messages,
         }
+        if track_role is not None and track_role.max_iterations:
+            work["max_iterations"] = track_role.max_iterations
+        if track_role is not None:
+            # what a role blueprint reads with its Ticket node
+            _ext = (queue.get(task_id) or task).ext or {}
+            work["ticket"] = {
+                "id": task_id, "title": task.title, "description": description,
+                "project": project_name, "role": track_role.name,
+                "worktree": effective_path, "branch": _ext.get("branch", ""),
+                "base": _ext.get("base", ""),
+                "checks": tracker_service.checks_of(project_name, track_role),
+            }
 
         audit = _make_audit(
             "task_run", task_id=task_id,
@@ -922,6 +1033,40 @@ def create_router(config: AcaiConfig | None = None,
             except Exception as exc:
                 log.warning("failed to clean up clone for %s: %s", tid, exc)
 
+        def _push_branch(cwd: str, tid: str) -> None:
+            """Push the task branch to the project repo, even when
+            ``_finalize_git`` found nothing to commit."""
+            if not cwd or not os.path.isdir(cwd):
+                return
+            push = _sp.run(["git", "push", "-u", "origin", "HEAD"], cwd=cwd,
+                           capture_output=True, text=True, timeout=120)
+            if push.returncode != 0:
+                log.warning("push of task %s branch failed: %s", tid, push.stderr.strip())
+
+        def _last_reply(conv: str) -> str:
+            try:
+                for m in reversed(chat.read(conv) or []):
+                    if m.get("role") == "assistant" and isinstance(m.get("content"), str) \
+                            and m["content"].strip():
+                        return m["content"].strip()
+            except Exception:
+                log.warning("no reply found for %s", conv, exc_info=True)
+            return ""
+
+        def _fail(tid: str, error: str) -> None:
+            if track_role is None:
+                queue.update(tid, status=TaskStatus.FAILED, error_log=error)
+                return
+            queue.update(tid, error_log=error)
+            if track_role.git == "branch" and clone_path != project_path:
+                _push_branch(effective_path, tid)   # keep partial work on the branch
+            else:
+                _cleanup_clone(clone_path, tid)
+            try:
+                tracker_service.finish(tid, False, error=error, agent=agent_name)
+            except Exception:
+                log.exception("tracker finish of %s failed", tid)
+
         async def task_events():
             import asyncio
 
@@ -934,8 +1079,10 @@ def create_router(config: AcaiConfig | None = None,
                 try:
                     async with transport.conversation_turn(conv_id), lb.acquire() as worker:
                         audit.record("worker.acquired", phase="server", worker=worker.url)
+                        graph_kind = _task_graph_kind(
+                            work, track_role.blueprint if track_role is not None else "")
                         graph = get_graph(
-                            "converse", worker, work,
+                            graph_kind, worker, work,
                             agent_store=agent_store,
                             chat=chat,
                             config=config,
@@ -944,13 +1091,65 @@ def create_router(config: AcaiConfig | None = None,
                             tool_registry=tool_registry,
                             audit=audit,
                         )
+                        run_errors: list[str] = []
+                        limit_hit = False
                         async for event in graph.run(work):
                             audit.observe(event)
+                            et = str(event.get("event_type", ""))
+                            if et.endswith("tool_limit"):
+                                limit_hit = True
+                            elif et == "error" and not limit_hit:
+                                run_errors.append(str((event.get("data") or {}).get("message", "error")))
                             yield event
+                        if track_role is not None and limit_hit and not run_errors:
+                            # out of tool rounds: one more turn, in the same
+                            # conversation, for the answer the role owes
+                            wrap = ("You have used all your tool calls for this run. Do not call "
+                                    "any tool. Write your final reply now from what you found, "
+                                    "following your role's instructions (what you did, how you "
+                                    "verified it, what is left open).")
+                            chat.append(conv_id, {"role": "user", "content": wrap})
+                            yield ev("info", {"message": "tool limit reached: asking for the final reply"})
+                            # the plain task graph: a role blueprint's checks
+                            # loop has no business in a wrap-up turn
+                            wrap_work = {k: v for k, v in work.items()
+                                         if k not in ("workflow_spec", "workflow_dir")}
+                            wrap_work.update(message=wrap, max_iterations=1)
+                            wrap_kind = _task_graph_kind(wrap_work)
+                            graph = get_graph(
+                                wrap_kind, worker, wrap_work,
+                                agent_store=agent_store, chat=chat, config=config,
+                                tracker=tracker, projects=projects,
+                                tool_registry=tool_registry, audit=audit,
+                            )
+                            async for event in graph.run(wrap_work):
+                                audit.observe(event)
+                                yield event
+                        if track_role is not None and run_errors:
+                            raise RuntimeError("; ".join(run_errors)[:500])
 
-                    queue.update(task_id, status=TaskStatus.COMPLETED)
-                    _cleanup_clone(clone_path, task_id)
-                    yield ev("task_status", {"task_id": task_id, "status": "completed"})
+                    if track_role is None:
+                        queue.update(task_id, status=TaskStatus.COMPLETED)
+                        _cleanup_clone(clone_path, task_id)
+                        yield ev("task_status", {"task_id": task_id, "status": "completed"})
+                    else:
+                        # the agent may have committed everything itself:
+                        # _finalize_git then had nothing to commit or push
+                        if track_role.git == "branch" and clone_path != project_path:
+                            _commit_and_push(effective_path, task_id,
+                                             f"{task.title}\n\nTask: {task_id}")
+                            _push_branch(effective_path, task_id)
+                        picked = work.get("ticket_result") or {}
+                        result = await asyncio.to_thread(
+                            tracker_service.finish, task_id, True,
+                            summary=_last_reply(conv_id), agent=agent_name,
+                            state=str(picked.get("state") or picked.get("outcome") or ""),
+                            note=str(picked.get("note") or ""))
+                        _cleanup_clone(clone_path, task_id)
+                        cur = queue.get(task_id)
+                        yield ev("task_status", {"task_id": task_id,
+                                                 "status": cur.status if cur else "",
+                                                 "tracker": result})
                 except TimeoutError:
                     audit.record("error", phase="server", error="worker timeout")
                     sha = _commit_and_push(
@@ -959,18 +1158,32 @@ def create_router(config: AcaiConfig | None = None,
                     )
                     if sha:
                         yield ev("info", {"message": f"Partial work committed: {sha}"})
-                    queue.update(task_id, status=TaskStatus.FAILED, error_log="No worker available (timeout)")
+                    _fail(task_id, "No worker available (timeout)")
                     yield ev("error", {"message": "No worker available (timeout waiting for a free worker)."})
                     yield ev("task_status", {"task_id": task_id, "status": "failed"})
                 except asyncio.CancelledError:
+                    if requeue_on_cancel and track_role is not None:
+                        # server shutdown under a dispatcher run: keep the
+                        # partial work on the branch, give the ticket back
+                        audit.record("error", phase="server", error="cancelled (shutdown)")
+                        if track_role.git == "branch" and clone_path != project_path:
+                            _commit_and_push(
+                                effective_path, task_id,
+                                f"acai: partial work for task {task_id[:8]} (interrupted)")
+                            _push_branch(effective_path, task_id)
+                        try:
+                            tracker_service.release(task_id, author="acai-dispatch",
+                                                    reason="the server stopped during the run")
+                        except Exception:
+                            log.exception("release of %s failed", task_id)
+                        raise
                     # Client went away: don't leave the task "in progress".
                     audit.record("error", phase="server", error="client disconnected")
                     _commit_and_push(
                         effective_path, task_id,
                         f"acai: partial work for task {task_id[:8]} (disconnected)",
                     )
-                    queue.update(task_id, status=TaskStatus.FAILED,
-                                 error_log="Client disconnected during the run")
+                    _fail(task_id, "Client disconnected during the run")
                     raise
                 except Exception as exc:
                     log.exception("task run error for %s", task_id)
@@ -982,7 +1195,7 @@ def create_router(config: AcaiConfig | None = None,
                     )
                     if sha:
                         yield ev("info", {"message": f"Partial work committed: {sha}"})
-                    queue.update(task_id, status=TaskStatus.FAILED, error_log=error_msg)
+                    _fail(task_id, error_msg)
                     yield ev("error", {"message": error_msg, "traceback": _tb.format_exc()})
                     yield ev("task_status", {"task_id": task_id, "status": "failed"})
             finally:
@@ -1001,13 +1214,7 @@ def create_router(config: AcaiConfig | None = None,
                 audit.finalize()
             yield ev("done", {"task_id": task_id})
 
-        return transport.stream_response(
-            task_events(), transport.negotiate(request),
-            headers={"X-Task-Id": task_id, "X-Conversation": conv_id},
-            heartbeat=transport.event("heartbeat", {
-                "task_id": task_id, "status": "in_progress",
-            }),
-        )
+        return task_events(), conv_id
 
 
     # ==================================================================
@@ -1353,6 +1560,12 @@ def create_router(config: AcaiConfig | None = None,
     router.tool_registry_ref = tool_registry  # MCP client tools are added at startup
     router.include_router(create_memory_router(_deps))
     router.include_router(create_improve_router(_deps))
+    from acai.orchestrator.routes.tracker import create_tracker_router
+    from acai.tracker.dispatch import Dispatcher
+    dispatcher = Dispatcher(tracker_service, run_ticket_in_server)
+    router.tracker_dispatcher = dispatcher   # started with the app (see _start_background_services)
+    router.include_router(create_tracker_router(tracker_service, _task_json, chat,
+                                                dispatcher=dispatcher))
 
     return router, queue, events, chat, config, tracker, _socketio_ref, lb
 
@@ -1518,6 +1731,10 @@ def routes(app, config: AcaiConfig | None = None, prefix: str = "/agent",
         _sched = getattr(router, "trigger_scheduler", None)
         if _sched is not None:
             _sched.ensure_started()
+
+        _dispatch = getattr(router, "tracker_dispatcher", None)
+        if _dispatch is not None and os.environ.get("ACAI_TRACKER_DISPATCH", "1") != "0":
+            await _dispatch.start()
 
         async def _start_mcp():
             from acai.orchestrator import mcp_client

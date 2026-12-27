@@ -631,3 +631,55 @@ def test_variable_type_follows_its_source():
     assert variable_type("msg", spec) == "message"
     pins = registry.node_pins(registry.get("get_variable"), {"name": "msg", "_node_id": "g"}, spec)
     assert [(p.id, p.pin_type, p.side) for p in pins] == [("data_value", "message", "right")]
+
+
+# ---------------------------------------------------------------------------
+# The per-call tool loop (Split → For Each → Approve → Run → Tool Round Messages)
+# ---------------------------------------------------------------------------
+
+_PER_CALL = os.path.join(os.path.dirname(__file__), "..", "..", "acai", "workflows",
+                         "per-call-tools")
+
+
+def test_per_call_tools_definition_matches_code():
+    from acai.tasks.flow_dsl import compile_code
+    with open(os.path.join(_PER_CALL, "workflow.py")) as f:
+        spec = compile_code(f.read())
+    with open(os.path.join(_PER_CALL, "definition.json")) as f:
+        assert spec == json.load(f)
+    gate = next(e for e in spec["edges"] if e["source"] == "gate" and e["target"] == "run"
+                and e["type"] == "data")  # `if (gate := ...)`: the body reads gate's outputs
+    assert gate["sourceHandle"] == "data_call_out"
+    assert not [d for d in typecheck(spec) if d.get("severity") == "error"]
+
+
+@pytest.mark.asyncio
+async def test_per_call_tools_runs_approved_and_answers_denied(graph_deps, chat_store):
+    from acai.orchestrator.input_queue import InputQueue
+
+    from .loop_helpers import FakeTools, answer_when_asked
+
+    with open(os.path.join(_PER_CALL, "definition.json")) as f:
+        spec = json.load(f)
+    conv = chat_store.create(title="per call")
+    queue = InputQueue()
+    g = make_graph(graph_deps, conversation=conv.id, input_queue=queue)
+    tools = FakeTools().install(g)
+    llm = ScriptedLLM([("checking", [tool_call("read_file", {"path": "a"}, "a"),
+                                     tool_call("shell_run", {"cmd": "rm -rf /"}, "b")]),
+                       ("all done", [])]).install(g)
+    task = asyncio.ensure_future(answer_when_asked(queue, conv.id, "no"))
+    events = await collect(g, {"workflow_spec": spec, "message": "go", "agent": "default"})
+    await task
+    assert not _errors(events), events
+    assert [c[0] for c in tools.calls] == ["read_file"]  # the denied call never ran
+    second = llm.payloads[1]["messages"]
+    assistant = next(m for m in second if m.get("tool_calls"))
+    assert [c["id"] for c in assistant["tool_calls"]] == ["a", "b"]
+    answers = [m for m in second if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in answers] == ["a", "b"]
+    assert answers[0]["content"] == "result of read_file"
+    assert answers[1]["content"].startswith("[Denied by user]")
+    rows = [m["role"] for m in chat_store.read(conv.id)]
+    assert rows == ["assistant", "tool_call", "tool_result", "tool_call", "tool_result",
+                    "assistant"]  # the text before the tools, both calls, the final reply

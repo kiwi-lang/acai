@@ -7,8 +7,8 @@
       "id": "start",
       "type": "start",
       "position": {
-        "x": -516.0427384538588,
-        "y": -103.33596420205815
+        "x": -516,
+        "y": -103
       },
       "data": {
         "label": "Start",
@@ -19,8 +19,8 @@
       "id": "n_1_mo0z1thv",
       "type": "output",
       "position": {
-        "x": 833.1914138061924,
-        "y": -403.46332336378083
+        "x": 833,
+        "y": -403
       },
       "data": {
         "label": "Output"
@@ -30,8 +30,8 @@
       "id": "n_1_mo4w60lm",
       "type": "reasoning_message",
       "position": {
-        "x": 97.7062820417042,
-        "y": -453.64198140799846
+        "x": 98,
+        "y": -454
       },
       "data": {
         "label": "Reasoning Message"
@@ -41,8 +41,8 @@
       "id": "n_3_mo4w6j75",
       "type": "append",
       "position": {
-        "x": 372.32922075585725,
-        "y": -452.40616966838115
+        "x": 372,
+        "y": -452
       },
       "data": {
         "label": "Append"
@@ -52,8 +52,8 @@
       "id": "n_1_monf1mgq",
       "type": "simple_agent",
       "position": {
-        "x": -131.65499169362684,
-        "y": -455.9163000039493
+        "x": -132,
+        "y": -456
       },
       "data": {
         "label": "Simple Agent",
@@ -65,8 +65,8 @@
       "id": "n_3_monf2e3j",
       "type": "simple_agent",
       "position": {
-        "x": 616.3441774345279,
-        "y": -394.17051701693305
+        "x": 616,
+        "y": -394
       },
       "data": {
         "label": "Simple Agent",

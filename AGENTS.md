@@ -25,7 +25,8 @@ embeddings.
 | Self-improvement | `improve/` (`traces.py` `Trace`/`iter_traces`, `score.py` `score_trace`/`summarize`/`format_report`, `__main__.py`), nodes `load_traces`/`score_traces`, `workflows/self-improve/` | Audit runs → normalised traces (runs without `outcome.json` are derived from events) → rule-based scores per (agent, model). `python -m acai.improve --dir $ACAI_WORKSPACE/.audit [--days N] [--json]` |
 | Knowledge (documents) | `knowledge/{store,db,vectors}.py`, `tools/knowledge.py` | Markdown files + SQLite tags/PMEST + FTS5 + legacy `VectorStore`. The documents memory indexes; the scribe/curator edit them |
 | Audit | `utils/audit.py` `AuditTrail` | `{audit_dir}/{request_id}/audit.json` + `payload-*.json`. This is the trace source for self-improvement |
-| Queue | `queue/work.py` | SQLAlchemy, `workspace/work.db` |
+| Queue | `queue/work.py` | SQLAlchemy, `workspace/work.db`. `TaskNote` = ticket history; `claim()` atomic |
+| Ticket tracker | `tracker/{workflow,service,forge,client,mcp_server,agent,todo}.py`, `orchestrator/routes/tracker.py`, `cli/tracker/` | Project workflows (states + roles), claims, notes, branch → PR. See "Ticket tracker" below |
 | UI | `ui/` | React + Vite + Chakra v3 + React Flow |
 | Legacy (broken) | `server/`, `models/`, `retired/` | old Flask model server: wrong imports, many empty files. Don't build on it |
 
@@ -40,6 +41,74 @@ embeddings.
   failed ("Client disconnected") with partial work committed.
 - Worker ↔ orchestrator (`/llm/complete`, `/tools/call`, sandbox proxy) is still SSE parsed by
   `orchestrator/iterator.py`. That is an internal protocol, separate from the client transport.
+
+## Ticket tracker
+
+- Workflows are flat FSMs of ticket **states** (stored in `Task.status`) and **roles** (`tracker/workflow.py`),
+  kept in a library: built-in templates `acai/tracker/workflows/<id>.yaml` (`codebase` = default, `simple`),
+  workspace templates `workspace/tracker/workflows/<id>.yaml` (override a built-in of the same id) and a
+  project's own copy `workspace/projects/<p>/workflow.yaml` (id `project`). `Project.workflow` (definition.json)
+  picks one; empty = its own copy if it has one, else `codebase`. The first UI save over a hand-written copy
+  keeps it as `workflow.yaml.orig`. `layout` holds the graph positions (`entry` / `role:<r>`).
+- Ownership: a state is taken by at most one role (validated), and a role's `working` state can't be taken
+  by another. The **agent picks the next state**: ACAI agents end their reply with `STATE: <state>`
+  (`TrackerService.picked_state`) or a run graph's Ticket Outcome names it; external roles call
+  `finish(state=...)`. No pick → the role's `next`; a failed run, failed publish or no pick without `next` →
+  the workflow's `error_state`. Agents may move a ticket to any state except working-only ones. Old files
+  with `outcomes` convert on load (`ok`/`approve` → `next`, `error` → `error_state`).
+- A role: `goal`, `runner` (`acai` = an ACAI agent, `external` = Claude Code through the MCP or a person),
+  `agent`, `takes` (states it claims from), `working`, `git` (`none` | `scratch` | `branch`), `branch` template
+  (`{id8}`, `{slug}`), `publish` (`none` | `push` | `pr` | `draft_pr`), `next` (default next state),
+  `max_iterations`, `blueprint` (the run graph: an `acai/workflows` id, edited in the Workflows editor; empty =
+  `converse`) and `checks` (empty = `Project.checks`, the project's build + test command).
+- `codebase-solve` (blueprint of the `codebase` solver, source in its `workflow.py`): agent works, then the
+  Ticket node's `checks` run in the clone (Shell node); failures go back to the agent, at most 4 rounds; still
+  failing → Ticket Outcome `state="error"` (→ `error_state`). Tracker nodes (`tasks/nodes_tracker.py`): **Ticket** reads
+  `work["ticket"]` (set by `run_task`), **Ticket Outcome** sets `work["ticket_result"]`, which `finish()` applies.
+- UI: project page → **Workflow** (`?view=workflow`, `ProjectWorkflowView.tsx`, drawn like the Workflows
+  editor with its exported `C` palette and `PinHandle`): pick / use a library workflow, inspect nodes, edit,
+  save as the project's workflow or as a template; also the project `checks` command. One **Entry** node lists
+  every ticket state as an output pin (start / on error / final pills, amber = no owner, `+ state`); wiring a
+  state pin to a role's `takes` pin assigns it (rewiring moves it: one owner per state). A state used only as
+  a role's `working` state is not a pin: it is the ⏵ badge after the role's name (set in the inspector).
+  TrackerPanel's "finish → state" picker moves a worked ticket by hand.
+- Flow: `claim(project, role)` takes the best eligible ticket (priority, then age; deps resolved) and moves
+  it to `working` (`ext.role`, `ext.claimed_from`; `git: branch` also names `ext.branch` once, kept across
+  reworks, and syncs the project repo's base branch with the forge). ACAI roles then run through
+  `POST /tasks/{id}/run`: the role's agent, `TrackerService.run_prompt` (ticket, goal, last notes, where it
+  works), a clone in `<project>/../.task-clones/` on the ticket branch (`scratch`: origin removed). On
+  success the branch is pushed to the project repo even when the agent committed everything itself, then
+  `finish()` stores the reply as a `run`/`plan` note, publishes (project repo → `origin` + `gh pr create`)
+  and moves the ticket to the picked state (publishing unless the target is `error_state`; a branch
+  without commits goes to `error_state` with a note). External roles end with `finish(state=...)` /
+  `transition(state=...)`; the ticket must be in the role's working state.
+- Dispatcher (`tracker/dispatch.py`, started with the app; `ACAI_TRACKER_DISPATCH=0` disables it): for
+  projects with `auto_run` (definition.json, project page Workflow inspector) it claims tickets for every
+  `runner: acai` role with `auto` (default true) and runs them in the server (`run_ticket_in_server` →
+  `_prepare_task_run`, the body shared with `POST /tasks/{id}/run`): one run per role, `max_runs` in all (`ACAI_TRACKER_MAX_RUNS`, default 1: one sandbox per worker), roles further down the `next` chain first (`role_depths`), a role's `takes` in listed order (`WorkQueue.claim`),
+  every 30 s and on each ticket move (`TrackerService.subscribe`). A failed run pauses the role 5 min. Claims
+  are signed `acai-dispatch:<role>`; on startup those left in a working state (server killed) are released
+  back, and a shutdown mid-run releases too. `GET /tracker/dispatch` = what it runs.
+- `POST projects/{p}/claim` takes `wait` (s, ≤ 3600): long-poll until a ticket arrives (woken by the same
+  hook). The role MCP's `wait_for_ticket(minutes)` and `acai tracker agent`'s loop use it.
+- Routes `/agent/tracker/...`: `projects/{p}/workflow` (GET; PUT `{"use": id}` or `{"workflow": {...}}`),
+  `projects/{p}/workflows` (choices), `projects/{p}/board|tasks|claim`, `workflows[/{id}]` (library; PUT/DELETE
+  workspace templates), `workflows/validate`, `tasks/{id}` (`?pr=1` adds CI checks),
+  `tasks/{id}/notes|transition|release|publish|diff`.
+- CLI: `acai tracker board|agent|import_todo|mcp`. `acai tracker agent --project P --role R [--once]` claims
+  and runs tickets for an ACAI role. `acai tracker mcp` is the stdio MCP server (registered for Claude Code
+  at user scope as `acai-tracker`; it calls the HTTP API, `ACAI_URL`).
+- Per-agent MCP: `acai tracker mcp --project P --role R` serves one role only (instructions = its goal;
+  tools `my_role`, `my_queue`, `next_ticket`, `wait_for_ticket`, `finish(task_id, state, comment)` (state ∈ the workflow's targets or `error`), `release`,
+  `ticket`, `diff`, `note`, `create_ticket`; roles that take nothing get no queue tools). Registered:
+  `lython-reviewer`, `lython-refiner`. Claims/notes are signed `claude:<role>` (`--agent` overrides).
+- lython (test project, `workspace/projects/lython/`, repo clone in `workspace/.worktrees/lython`):
+  planner (Qwen, scratch) → solver (Qwen, branch `acai/{id8}-{slug}`, PR) → reviewer (Claude). Its build
+  runs in the sandbox with `/opt/acai/workspace/tools/lython-build.sh <clone> [target]`
+  (`sandbox-venv` in the container, `lython-venv` on the host, shared `CONAN_HOME=tools/conan`; acai.yaml
+  sandbox mounts `tools/` read-only and `tools/conan` writable, memory 12G). Until arm64 is fixed upstream,
+  the script compiles through `tools/cxx-noavx` (drops `-mavx2`).
+- The sandbox proxy's 300 s cap per tool call grows with the tool's own `timeout`/`timeout_s` argument.
 
 ## Runtime
 
@@ -498,6 +567,52 @@ event-sequence parity tests.
        the calls.
      - Works with mcp 1.x (test venv) and 2.x (prod).
    - UI page `/automation` lists and edits triggers and permission rules, and shows MCP server status.
+   - Context curation (`nodes_context.py`): three nodes.
+     - **Render Transcript**: messages → numbered text.
+     - **Edit Messages**: applies an edit list by those numbers: `drop`, `replace`, `summarize` a range
+       into one message, `insert`, `messages` (rewrite everything), and `note`. Rules:
+       - `protect` (system / first / last_user / last; default system + last_user) is never touched;
+       - a tool call and its results go or stay together; a tool row left without its call is dropped;
+       - a rewrite keeps the protected messages.
+     - **Curate Context**: renders the transcript, asks a model (`instructions`, `mode` edit | rewrite,
+       `provider` / `model`, JSON-schema reply, silent) for the edits, and applies them. It emits
+       `context_curated` (tokens before/after). A failed call or unreadable answer passes the input through
+       with a warning. `min_tokens` skips small contexts.
+     - For an agent with tools as curator: Render Transcript → your agent → Edit Messages.
+     - Live (Qwen4, 2026-12-19): a 10-message debugging transcript went to 4 messages (375 → 157 tokens)
+       in edit mode, and to 4 messages in rewrite mode. Both kept the bug, the fix plan and the user's
+       requests.
+   - Event handlers (`tasks/events.py`; nodes in `nodes_hooks.py`): prologues and epilogues drawn in the
+     workflow itself.
+     - An **Event** node (`on_event`) has no exec input. It is a second entry point: when its `event`
+       happens during a run of that workflow, the chain wired from it runs. Its output pins are the event's
+       values (`EVENTS`). A **Hook Return** at the end of the chain changes the step.
+     - Events:
+       - `workflow.start` / `workflow.end`;
+       - `task.start` / `task.end` (task runs only);
+       - `tool.before` (Hook Return: allow / skip / deny / ask, or new `args`);
+       - `tool.after` (a new `result`);
+       - `llm.before` / `llm.after` (new `messages`, or new `text` / `tool_calls`);
+       - `node.error`: a node failed after its own retries. Hook Return `retry` (on `provider`, after
+         `delay` s, at most 10), `continue` or `stop`.
+     - Filters: `tool` / `path` globs (`|` separated) for tool events; `node` (id or type glob) for
+       `node.error`; `when` ok / error / any for end events and `tool.after`. `enabled: false` turns a
+       handler off.
+     - Several handlers of one event run in canvas order, each seeing the previous one's changes.
+     - Handlers read main-flow values through a child scope, write no reply text and fire no events
+       themselves. A handler that fails is a warning, never a run failure.
+     - The end handlers also run after a failed run (`ok` false), but not after a user Stop.
+     - Tool and llm handlers join every agent loop and tool call of the run (`TaskGraph._with_events`). A
+       matching `tool.before` handler turns off early start for that call.
+     - Tasks run the `converse` blueprint (`_task_graph_kind` in `server.py`; `ACAI_GRAPH_CONVERSE`
+       overrides). Its "On Task End (ok) → Git Commit & Push" (`git_commit_push`: `message`, `push`) is
+       the commit that used to be hard-coded. A workflow with no `task.end` handler keeps the built-in
+       `_finalize_git`.
+     - The task branch is still created by the server at pickup.
+     - Typecheck: `event_missing`, `event_unknown`, `event_filter_unused`. Nodes reached from an Event
+       node are not orphans.
+     - Live (Qwen4, 2026-12-19): a `tool.after` handler on `filesystem_read_file` rewrote the result, the
+       model quoted it, and `workflow.end` fired after the reply.
    - Loops with state: **Loop Start / Loop End** (`nodes_flow.py`, run by `_walk`).
      - Loop Start names the loop variables (`vars`). It takes their start values on `init_<v>` and gives
        the current values on `<v>` and `index`.
@@ -522,7 +637,35 @@ event-sequence parity tests.
        - `compile_code` interprets the AST and never runs the code. `decompile` writes structured code and
          keeps it only if it compiles back to the same graph; otherwise it returns None and the builder
          form is used (Parallel, back-edge loops: `freehand`, `parallel-review`).
-       - 15 of the 19 builtins have a code form.
+       - 17 of the 20 builtins have a code form (not `converse`, `freehand`, `parallel-review`).
+       - An input fed from both branches of an if (a For Each result from Run Tool Call or the
+         denial) is written as a variable set at the end of each branch (`message = run.message` /
+         `message = gate.message`) and read after it: the compiler gives the input both edges.
+       - The four `workflow.py` files of the builtins were regenerated with the generator
+         (2026-12-19); regenerate them the same way when the generator changes (decompile with the
+         old file as `source` keeps its docstring and comments).
+       - Readable output: nodes whose id makes a poor Python name get a code name. That covers editor ids
+         (`n_<n>_<time>`), ids that are not Python names, and ids that shadow a node function such as
+         `append`. The name comes from the label, else the type (`simple_agent_1`), and Output becomes
+         `end`. A module-level `IDS = {name: id}` keeps the real ids, and the compiler applies it
+         (`rename_nodes`), so the round trip stays exact.
+         Ids that name a Python builtin (`input`) get a code name too.
+       - Texts with a newline, or too long for their argument line, become module constants. A long
+         one-line text (and a long description, moved from the docstring to `description=`) is wrapped
+         into adjacent strings.
+       - Node calls: what feeds the node, then its settings, then `label=` last. A label equal to the
+         type's own is left out (`normalize_spec` ignores it too: the editor shows it anyway).
+       - The import line lists the node functions the code calls (no `import *`). There is no
+         boilerplate module docstring; a stored source keeps its own.
+       - The builder form uses the same names and constants, with double quotes.
+       - The generators already write what `ruff format --line-length 100` writes: a test-free check is
+         to regenerate every builtin and run ruff on it; the diff must be empty. Rules followed: one
+         argument a line with a trailing comma when a call does not fit; `if x := node(...):` without
+         parentheses; long `>>` chains as a parenthesized chain, one step a line; double quotes
+         (`dsl.prefer_double_quotes` rewrites what `ast.unparse` gives).
+       - `dsl.format_source` still runs `ruff format` (installed in both venvs) as a safety net
+         (`ACAI_DSL_RUFF=0`: off). Its output is kept only if it gives the same graph.
+       - The editor saves node positions as whole pixels (the DSL itself stays lossless).
      - **Builder form** (`dsl.py`): `wf.<type>(id, ...)`, `a >> b`, `.wire()`. Lossless for any graph.
      - REST: `POST /workflows/dsl/to-python {spec, style}`, `POST /workflows/dsl/to-graph`,
        `GET /workflows/{id}/python?style=`.

@@ -605,3 +605,432 @@ __all__ = [
     "trim_messages", "validate_transcript", "format_footer", "transcript_path",
     "write_transcript", "as_bool",
 ]
+
+
+# ===================================================================
+# Curation: a model (or any agent) inspects the context and edits it
+# ===================================================================
+#
+# Render Transcript gives the numbered view, Edit Messages applies an edit
+# list to the messages, Curate Context does both around one model call.
+# The edit list (``edits``) is JSON:
+#
+#   {"drop": [3, 4],                                  # by number
+#    "replace": [{"id": 5, "content": "shorter"}],    # new text, same role
+#    "summarize": [{"from": 1, "to": 8, "summary": "…"}],  # range → one message
+#    "insert": [{"after": 2, "role": "user", "content": "…"}],  # after: -1 = start
+#    "messages": [{"role": "…", "content": "…"}, …],  # rewrite everything
+#    "note": "why"}
+#
+# Numbers are those of the rendered transcript (0-based, the input order).
+# Protected messages (``protect``: system / first / last_user / last) are never
+# dropped, replaced or summarized away.  A tool result is removed with the
+# assistant message that called it and the other way round, so the list
+# stays valid for every provider.
+
+CURATE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "drop": {"type": "array", "items": {"type": "integer"}},
+        "replace": {"type": "array", "items": {"type": "object", "properties": {
+            "id": {"type": "integer"}, "content": {"type": "string"}},
+            "required": ["id", "content"]}},
+        "summarize": {"type": "array", "items": {"type": "object", "properties": {
+            "from": {"type": "integer"}, "to": {"type": "integer"},
+            "summary": {"type": "string"}}, "required": ["from", "to", "summary"]}},
+        "insert": {"type": "array", "items": {"type": "object", "properties": {
+            "after": {"type": "integer"}, "role": {"type": "string"},
+            "content": {"type": "string"}}, "required": ["after", "content"]}},
+        "messages": {"type": "array", "items": {"type": "object", "properties": {
+            "role": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["role", "content"]}},
+        "note": {"type": "string"},
+    },
+}
+
+CURATE_PROMPT = """You manage the context (message history) of another AI agent.
+Below is its transcript, one numbered message per block. Apply the instructions,
+then answer with ONLY a JSON object of edits (omit what you do not use):
+
+{"drop": [n, ...],
+ "replace": [{"id": n, "content": "new text"}],
+ "summarize": [{"from": a, "to": b, "summary": "one message replacing a..b"}],
+ "insert": [{"after": n, "role": "user|assistant|system", "content": "..."}],
+ "messages": [{"role": "...", "content": "..."}],
+ "note": "one line on what you changed"}
+
+"messages" rewrites the whole history and replaces everything else; use it only
+when asked to rewrite. Messages marked [protected] must stay as they are.
+Answer {} to change nothing. Keep facts, decisions, open tasks, file paths,
+errors still unresolved and the user's requests; drop chatter, dead ends and
+superseded output.
+
+Instructions: {instructions}
+
+Transcript:
+{transcript}"""
+
+PROTECT_CHOICES = ("system", "first", "last_user", "last")
+
+
+def _protected(messages: list[dict], protect: Any) -> set[int]:
+    kinds = {str(p).strip() for p in as_list(protect)} if protect not in (None, "") else \
+        {"system", "last_user"}
+    out: set[int] = set()
+    if "system" in kinds:
+        out |= {i for i, m in enumerate(messages) if m.get("role") == "system"}
+    if "first" in kinds and messages:
+        out.add(0)
+    if "last" in kinds and messages:
+        out.add(len(messages) - 1)
+    if "last_user" in kinds:
+        last = next((i for i in range(len(messages) - 1, -1, -1)
+                     if messages[i].get("role") == "user"), None)
+        if last is not None:
+            out.add(last)
+    return out
+
+
+def render_transcript(messages: list[dict], *, max_chars: int = 2000,
+                      protected: set[int] | None = None) -> str:
+    """The numbered view of *messages* a curator works on."""
+    protected = protected or set()
+    blocks = []
+    for i, m in enumerate(messages):
+        role = m.get("role", "?")
+        text = _content_text(m)
+        calls = m.get("tool_calls") or []
+        if calls:
+            names = ", ".join(str((c.get("function") or {}).get("name", "?")) for c in calls
+                              if isinstance(c, dict))
+            text = (text + "\n" if text else "") + f"(calls tools: {names})"
+        if role == "tool" and m.get("name"):
+            role = f"tool {m['name']}"
+        if max_chars > 0 and len(text) > max_chars:
+            half = max_chars // 2
+            text = f"{text[:half]}\n…[{len(text) - max_chars} chars cut]…\n{text[-half:]}"
+        mark = " [protected]" if i in protected else ""
+        blocks.append(f"[{i}] {role}{mark}:\n{text}")
+    return "\n\n".join(blocks)
+
+
+def _tool_groups(messages: list[dict]) -> list[set[int]]:
+    """Index groups that must stay or go together: an assistant tool-call
+    message and the tool results answering it."""
+    groups: list[set[int]] = []
+    owner: dict[str, set[int]] = {}
+    for i, m in enumerate(messages):
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            g = {i}
+            groups.append(g)
+            for c in m.get("tool_calls") or []:
+                if isinstance(c, dict) and c.get("id"):
+                    owner[str(c["id"])] = g
+        elif m.get("role") == "tool" and str(m.get("tool_call_id", "")) in owner:
+            owner[str(m["tool_call_id"])].add(i)
+    return groups
+
+
+def parse_edits(raw: Any) -> dict | None:
+    """An edit list from a dict, or from model text (fences, prose and the
+    usual JSON slips are repaired); None when there is none."""
+    from acai.tasks.hooks import parse_tool_args
+
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        return {"messages": raw}
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    edits, status = parse_tool_args(raw)
+    return edits if status != "invalid" else None
+
+
+def apply_edits(messages: list[dict], edits: dict, *,
+                protect: Any = None) -> tuple[list[dict], dict]:
+    """Apply *edits* to *messages* → ``(messages, report)``.
+
+    Bad numbers and edits to protected messages are skipped (listed in
+    ``report["skipped"]``); the input list is never modified."""
+    msgs = [dict(m) for m in messages]
+    n = len(msgs)
+    keep_safe = _protected(msgs, protect)
+    report: dict = {"dropped": 0, "replaced": 0, "summarized": 0, "inserted": 0,
+                    "rewritten": False, "skipped": [], "note": str(edits.get("note") or "")}
+
+    def idx(v: Any) -> int | None:
+        try:
+            i = int(v)
+        except (TypeError, ValueError):
+            return None
+        return i if 0 <= i < n else None
+
+    rewrite = edits.get("messages")
+    if isinstance(rewrite, list) and rewrite:
+        new = []
+        for m in rewrite:
+            if isinstance(m, dict) and m.get("role") in VALID_ROLES and m.get("role") != "tool" \
+                    and isinstance(m.get("content"), str):
+                new.append({"role": m["role"], "content": m["content"]})
+        if not new:
+            report["skipped"].append("rewrite: no valid messages")
+            return msgs, report
+        # Protected messages survive a rewrite, in their original order.
+        kept = [msgs[i] for i in sorted(keep_safe)
+                if not any(k.get("role") == msgs[i].get("role")
+                           and k.get("content") == msgs[i].get("content") for k in new)]
+        system = [m for m in kept if m.get("role") == "system"]
+        tail = [m for m in kept if m.get("role") != "system"]
+        out = system + [m for m in new if not (m["role"] == "system" and system)] + tail
+        report["rewritten"] = True
+        return out, report
+
+    gone: set[int] = set()
+    content: dict[int, str] = {}
+    before: dict[int, list[dict]] = {}   # messages inserted before index i (n = at the end)
+    after_: dict[int, list[dict]] = {}
+
+    for v in edits.get("drop") or []:
+        i = idx(v)
+        if i is None or i in keep_safe:
+            report["skipped"].append(f"drop {v}")
+            continue
+        gone.add(i)
+    for r in edits.get("replace") or []:
+        i = idx((r or {}).get("id")) if isinstance(r, dict) else None
+        if i is None or i in keep_safe or not isinstance(r.get("content"), str):
+            report["skipped"].append(f"replace {r}")
+            continue
+        content[i] = r["content"]
+    for s in edits.get("summarize") or []:
+        a = idx((s or {}).get("from")) if isinstance(s, dict) else None
+        b = idx((s or {}).get("to")) if isinstance(s, dict) else None
+        if a is None or b is None or a > b or not str(s.get("summary") or "").strip():
+            report["skipped"].append(f"summarize {s}")
+            continue
+        span = [i for i in range(a, b + 1) if i not in keep_safe]
+        if not span:
+            report["skipped"].append(f"summarize {a}..{b}: all protected")
+            continue
+        gone.update(span)
+        before.setdefault(span[0], []).append({
+            "role": "user", "content": f"[Summary of earlier messages]\n{s['summary'].strip()}"})
+        report["summarized"] += 1
+    for ins in edits.get("insert") or []:
+        if not isinstance(ins, dict) or not isinstance(ins.get("content"), str):
+            report["skipped"].append(f"insert {ins}")
+            continue
+        role = ins.get("role") if ins.get("role") in ("system", "user", "assistant") else "user"
+        try:
+            at = int(ins.get("after", n - 1))
+        except (TypeError, ValueError):
+            at = n - 1
+        msg = {"role": role, "content": ins["content"]}
+        if at < 0:
+            before.setdefault(0 if n else n, []).append(msg)
+        else:
+            after_.setdefault(min(at, n - 1) if n else -1, []).append(msg)
+        report["inserted"] += 1
+
+    # Keep tool calls and their results together: a group goes as a whole
+    # (unless one of its members is protected, then it all stays).
+    for g in _tool_groups(msgs):
+        if g & gone:
+            if g & keep_safe:
+                gone -= g
+                report["skipped"].append(f"drop {sorted(g)}: tool call/result pair is protected")
+            else:
+                gone |= g
+    # A tool message whose call is gone or unknown cannot stay alone.
+    known = {str(c.get("id")) for i, m in enumerate(msgs) if i not in gone
+             for c in (m.get("tool_calls") or []) if isinstance(c, dict)}
+    for i, m in enumerate(msgs):
+        if m.get("role") == "tool" and i not in gone and str(m.get("tool_call_id", "")) not in known:
+            if m.get("tool_call_id"):
+                gone.add(i)
+
+    out: list[dict] = []
+    out.extend(after_.get(-1, []))
+    for i, m in enumerate(msgs):
+        out.extend(before.get(i, []))
+        if i not in gone:
+            if i in content:
+                m = {**m, "content": content[i]}
+                report["replaced"] += 1
+            out.append(m)
+        out.extend(after_.get(i, []))
+    out.extend(before.get(n, []))
+    report["dropped"] = len(gone)  # summarized messages included
+    return out, report
+
+
+_PROTECT_PIN = Pin.data("data_protect", "protect", Colors.green, "left", pin_type="string")
+
+
+@register
+class RenderTranscriptNode(NodeType):
+    """Messages → the numbered text a curator (any agent) reads.  Pair with
+    **Edit Messages**, which takes edits by these numbers."""
+
+    type = "render_transcript"
+    label = "Render Transcript"
+    accent = CONTEXT_COLOR
+    description = "Messages → numbered transcript text for an agent to inspect"
+    category = "Context"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_messages", "messages", Colors.blue, "left", pin_type="message_list",
+                 optional=False),
+        Pin.data("data_max_chars", "max_chars", Colors.amber, "left", pin_type="int"),
+        _PROTECT_PIN,
+        Pin.data("data_text", "text", Colors.green, "right", pin_type="string"),
+        Pin.data("data_count", "count", Colors.cyan, "right", pin_type="int"),
+        Pin.data("data_tokens", "tokens", Colors.cyan, "right", pin_type="int"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        msgs = messages_in(ctx)
+        text = render_transcript(msgs, max_chars=as_int(value(ctx, "max_chars", 2000), 2000),
+                                 protected=_protected(msgs, value(ctx, "protect")))
+        yield {"type": "output", "data": {"text": text, "count": len(msgs),
+                                          "tokens": estimate_tokens(msgs)}}
+
+
+@register
+class EditMessagesNode(NodeType):
+    """Apply an edit list (drop / replace / summarize / insert / rewrite) to
+    messages by their transcript numbers.  ``edits`` may be the JSON text an
+    agent wrote; unreadable edits leave the messages as they are."""
+
+    type = "edit_messages"
+    label = "Edit Messages"
+    accent = CONTEXT_COLOR
+    description = "Apply drop / replace / summarize / insert / rewrite edits"
+    category = "Context"
+    pins = _msg_pins() + [
+        Pin.data("data_edits", "edits", Colors.amber, "left", pin_type="json"),
+        _PROTECT_PIN,
+        Pin.data("data_report", "report", Colors.amber, "right", pin_type="json"),
+        Pin.data("data_changed", "changed", Colors.red, "right", pin_type="bool"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        msgs = messages_in(ctx)
+        edits = parse_edits(ctx.inputs.get("edits", ctx.data.get("edits")))
+        if edits is None:
+            yield {"type": "warning", "data": {"node_id": ctx.node_id,
+                                               "message": "Edit Messages: no readable edits"}}
+            yield {"type": "output", "data": {"messages_out": msgs, "report": {},
+                                              "changed": False}}
+            return
+        out, report = apply_edits(msgs, edits, protect=value(ctx, "protect"))
+        yield {"type": "output", "data": {"messages_out": out, "report": report,
+                                          "changed": out != msgs}}
+
+
+@register
+class CurateContextNode(NodeType):
+    """A model reads the numbered transcript and edits it under your
+    ``instructions``: drop, shorten, summarize ranges, insert notes, or
+    (``mode`` rewrite) write the whole history anew.
+
+    Runs silently (nothing reaches the reply).  Uses ``provider`` /
+    ``model`` when set, else the node's run-settings provider, else the
+    active one.  A failed call or unreadable answer passes the messages
+    through with a warning.  ``min_tokens`` skips the call while the context
+    is small."""
+
+    type = "curate_context"
+    label = "Curate Context"
+    accent = CONTEXT_COLOR
+    description = "An LLM inspects the context and drops / rewrites / summarizes messages"
+    category = "Context"
+    pins = _msg_pins() + [
+        Pin.data("data_instructions", "instructions", Colors.green, "left", pin_type="string"),
+        Pin.data("data_mode", "mode", Colors.green, "left", pin_type="string",
+                 choices=("edit", "rewrite")),
+        Pin.data("data_min_tokens", "min_tokens", Colors.amber, "left", pin_type="int"),
+        Pin.data("data_max_chars", "max_chars", Colors.amber, "left", pin_type="int"),
+        _PROTECT_PIN,
+        Pin.data("data_provider", "provider", Colors.cyan, "left", pin_type="string"),
+        Pin.data("data_model", "model", Colors.cyan, "left", pin_type="string"),
+        Pin.data("data_report", "report", Colors.amber, "right", pin_type="json"),
+        Pin.data("data_changed", "changed", Colors.red, "right", pin_type="bool"),
+        Pin.data("data_note", "note", Colors.green, "right", pin_type="string"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        msgs = messages_in(ctx)
+        passthrough = {"messages_out": msgs, "report": {}, "changed": False, "note": ""}
+        if not msgs:
+            yield {"type": "output", "data": passthrough}
+            return
+        tokens = estimate_tokens(msgs)
+        if tokens < as_int(value(ctx, "min_tokens", 0)):
+            yield {"type": "output", "data": {**passthrough, "note": "under min_tokens"}}
+            return
+        protect = value(ctx, "protect")
+        mode = str(value(ctx, "mode", "edit") or "edit")
+        instructions = str(value(ctx, "instructions", "") or "").strip() or (
+            "Remove what is no longer needed to continue the task.")
+        if mode == "rewrite":
+            instructions += ("\nRewrite the whole history as a short list of messages in "
+                             "\"messages\" (roles user / assistant / system).")
+        prompt = CURATE_PROMPT.replace("{instructions}", instructions).replace(
+            "{transcript}", render_transcript(
+                msgs, max_chars=as_int(value(ctx, "max_chars", 2000), 2000),
+                protected=_protected(msgs, protect)))
+        payload: dict = {
+            "task_id": ctx.work.get("task_id", ""), "kind": "llm_complete",
+            "messages": [{"role": "user", "content": prompt}],
+            "conversation": getattr(ctx.graph, "conversation", "") or "", "agent": "",
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "context_edits", "strict": False, "schema": CURATE_SCHEMA}},
+        }
+        provider = str(value(ctx, "provider", "") or "")
+        model = str(value(ctx, "model", "") or "")
+        override = ctx.work.get("provider_override") if isinstance(
+            ctx.work.get("provider_override"), dict) else None
+        if provider or model:
+            if not provider:
+                try:
+                    provider = ctx.graph.config.active_provider().name
+                except Exception:  # noqa: BLE001
+                    provider = ""
+            if provider:
+                payload["provider"] = {"name": provider, "model": model}
+        elif override:
+            payload["provider"] = dict(override)
+
+        from acai.tasks.graph import Acc
+
+        try:
+            acc = Acc(ctx.graph.dispatch(payload, stream_mode="silent"))
+            async for ev in acc:
+                if ev.get("event_type") == "error":
+                    raise RuntimeError((ev.get("data") or {}).get("message", "model error"))
+        except Exception as exc:  # noqa: BLE001 — curation never breaks the run
+            yield {"type": "warning", "data": {"node_id": ctx.node_id,
+                                               "message": f"Curate Context: {exc}; unchanged"}}
+            yield {"type": "output", "data": passthrough}
+            return
+        edits = parse_edits(acc.text)
+        if edits is None:
+            yield {"type": "warning", "data": {"node_id": ctx.node_id, "message":
+                   "Curate Context: the model's answer was not an edit list; unchanged"}}
+            yield {"type": "output", "data": {**passthrough, "report": {"raw": acc.text[:2000]}}}
+            return
+        if mode != "rewrite":
+            edits.pop("messages", None)
+        out, report = apply_edits(msgs, edits, protect=protect)
+        report["tokens_before"], report["tokens_after"] = tokens, estimate_tokens(out)
+        ctx.graph.audit.record("context.curated", phase="node", node_id=ctx.node_id,
+                               before=len(msgs), after=len(out),
+                               tokens_before=tokens, tokens_after=report["tokens_after"])
+        yield {"type": "event", "data": {"event_type": "context_curated", "data": {
+            "node_id": ctx.node_id, "before": len(msgs), "after": len(out),
+            "tokens_before": tokens, "tokens_after": report["tokens_after"],
+            "note": report.get("note", "")}}}
+        yield {"type": "output", "data": {"messages_out": out, "report": report,
+                                          "changed": out != msgs, "note": report.get("note", "")}}

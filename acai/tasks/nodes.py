@@ -1031,7 +1031,8 @@ class StreamTransformNode(NodeType):
 
 
 def _max_iterations(ctx: "NodeContext", agent_name: str = "") -> int:
-    """Tool-round cap for a node: node data > agent definition > default."""
+    """Tool-round cap for a node: node data > run (``work["max_iterations"]``)
+    > agent definition > default."""
     from acai.tasks.graph import _MAX_TOOL_ROUNDS
 
     raw = ctx.data.get("max_iterations")
@@ -1040,6 +1041,12 @@ def _max_iterations(ctx: "NodeContext", agent_name: str = "") -> int:
             return max(1, int(raw))
     except (TypeError, ValueError):
         pass
+    try:   # a task run's cap (workflow role max_iterations) beats the agent's
+        run_cap = int((getattr(ctx, "work", None) or {}).get("max_iterations") or 0)
+    except (TypeError, ValueError):
+        run_cap = 0
+    if run_cap > 0:
+        return run_cap
     if agent_name:
         try:
             agent_def = ctx.graph.agent(agent_name)
@@ -2676,5 +2683,6 @@ class ReadReplyNode(NodeType):
 # More node families (registered on import)
 # ===================================================================
 
-from acai.tasks import nodes_agent, nodes_context, nodes_hitl, nodes_hooks  # noqa: E402,F401
+from acai.tasks import nodes_agent, nodes_context, nodes_hitl, nodes_hooks, nodes_tracker  # noqa: E402,F401
+from acai.tasks import nodes_llm  # noqa: E402,F401
 from acai.tasks import nodes_flow  # noqa: E402,F401

@@ -48,6 +48,7 @@ from __future__ import annotations
 import ast
 import json
 import keyword
+import os
 import re
 from typing import Any
 
@@ -377,10 +378,13 @@ _RESERVED = {"wf", "Workflow"} | set(dir(Workflow)) | set(keyword.kwlist) | {
 
 
 def _var_names(nodes: list[dict]) -> dict[str, str]:
+    from acai.tasks.flow_dsl import readable_names
+
+    nicer = readable_names({"nodes": nodes})
     names: dict[str, str] = {}
     used: set[str] = set()
     for n in nodes:
-        base = re.sub(r"\W", "_", str(n["id"])).strip("_") or "node"
+        base = nicer.get(n["id"]) or re.sub(r"\W", "_", str(n["id"])).strip("_") or "node"
         if base[0].isdigit():
             base = f"n_{base}"
         if base in _RESERVED or keyword.iskeyword(base):
@@ -413,6 +417,31 @@ def _str_repr(text: str) -> str:
     if r.startswith("'") and '"' not in text:
         r = '"' + r[1:-1].replace("\\'", "'") + '"'
     return r
+
+
+def prefer_double_quotes(source: str) -> str:
+    """*source* with its plain single-quoted strings in double quotes, as
+    ruff writes them (``ast.unparse`` always picks single quotes)."""
+    import io
+    import tokenize
+
+    lines = source.splitlines(keepends=True)
+    edits: list[tuple[int, int, int, str]] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            text = tok.string
+            if (tok.type != tokenize.STRING or not text.startswith("'")
+                    or text.startswith("'''") or tok.start[0] != tok.end[0]):
+                continue
+            value = ast.literal_eval(text)
+            if isinstance(value, str) and '"' not in value:
+                edits.append((tok.start[0], tok.start[1], tok.end[1], _str_repr(value)))
+    except (tokenize.TokenError, SyntaxError, ValueError):
+        return source
+    for row, start, end, new in reversed(edits):
+        line = lines[row - 1]
+        lines[row - 1] = line[:start] + new + line[end:]
+    return "".join(lines)
 
 
 def _container_repr(value: Any) -> str:
@@ -476,11 +505,52 @@ def to_python(spec: dict, style: str = "auto") -> str:
     if style in ("auto", "code"):
         source = decompile(spec)
         if source is not None:
-            return source
+            return format_source(source, spec)
         if style == "code":
             raise DSLError("this graph has no code form (Parallel nodes, or exec edges "
                            "that jump back); use the builder form")
-    return to_builder_python(spec)
+    return format_source(to_builder_python(spec), spec)
+
+
+def _ruff_command() -> list[str] | None:
+    import importlib.util
+    import shutil
+    import sys
+
+    if os.environ.get("ACAI_DSL_RUFF", "1") in ("0", "false", "no", "off"):
+        return None
+    exe = shutil.which("ruff")
+    if exe:
+        return [exe]
+    if importlib.util.find_spec("ruff") is not None:
+        return [sys.executable, "-m", "ruff"]
+    return None
+
+
+def format_source(source: str, spec: dict | None = None) -> str:
+    """*source* through ``ruff format`` (line length 100) when ruff is
+    installed (``ACAI_DSL_RUFF=0`` turns it off).  The formatted text is
+    kept only if it still gives the same graph as *spec*."""
+    import subprocess
+
+    cmd = _ruff_command()
+    if cmd is None:
+        return source
+    try:
+        res = subprocess.run([*cmd, "format", "--line-length", "100", "--quiet", "-"],
+                             input=source, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return source
+    out = res.stdout
+    if res.returncode != 0 or not out.strip() or out == source:
+        return source
+    if spec is not None:
+        try:
+            if normalize_spec(parse_python(out)) != normalize_spec(parse_python(source)):
+                return source
+        except (DSLError, SyntaxError, ValueError):
+            return source
+    return out
 
 
 def to_builder_python(spec: dict) -> str:
@@ -489,11 +559,29 @@ def to_builder_python(spec: dict) -> str:
     names = _var_names(nodes)
     edges = list(spec.get("edges") or [])
     lines = ["from acai.tasks.dsl import Workflow", ""]
+    consts: dict[str, str] = {}
 
-    meta_args = [repr(spec.get("id", "untitled"))]
+    def lit(value: Any, hint: str, key: str = "") -> str:
+        """A literal; a multi-line text, or one too long for its argument
+        line (``    key=value,``), becomes a module constant."""
+        if not (isinstance(value, str)
+                and ("\n" in value or len(_literal(value, 4)) + len(key) + 6 > 100)):
+            return _literal(value, 4)
+        for name, text in consts.items():
+            if text == value:
+                return name
+        base = re.sub(r"\W", "_", hint).upper().strip("_") or "TEXT"
+        name, i = base, 1
+        while name in consts or name in names.values() or name in ("Workflow", "wf"):
+            i += 1
+            name = f"{base}_{i}"
+        consts[name] = value
+        return name
+
+    meta_args = [_str_repr(str(spec.get("id", "untitled")))]
     for k in _META_KEYS:
         if k in spec:
-            meta_args.append(f"{k}={_literal(spec[k], 4)}")
+            meta_args.append(f"{k}={lit(spec[k], k, k)}")
     for k, v in spec.items():
         if k not in ("id", "nodes", "edges", *_META_KEYS):
             meta_args.append(f"{k}={_literal(v, 4)}" if k.isidentifier()
@@ -511,7 +599,7 @@ def to_builder_python(spec: dict) -> str:
     for n in nodes:
         var = names[n["id"]]
         ntype = n.get("type", "")
-        args: list[str] = [repr(n["id"])]
+        args: list[str] = [_str_repr(str(n["id"]))]
         data = dict(n.get("data") or {})
         wired_keys: set[str] = set()
         kw_inline: list[str] = []
@@ -526,13 +614,18 @@ def to_builder_python(spec: dict) -> str:
             else:
                 pending_data.append(e)
         extra: dict[str, Any] = {}
+        data = without_default_label(ntype, data)
+        if "label" in data:  # the label reads best last
+            data = {**{k: v for k, v in data.items() if k != "label"}, "label": data["label"]}
+        settings: list[str] = []
         for key, value in data.items():
             if (key.isidentifier() and not keyword.iskeyword(key)
                     and key not in ("pos", "data", "id") and key not in wired_keys):
-                args.append(f"{key}={_literal(value, 4)}")
+                settings.append(f"{key}={lit(value, f'{var}_{key}', key)}")
             else:
                 extra[key] = value
-        args.extend(kw_inline)
+        args.extend(kw_inline)  # what feeds it, then how it is set up, then its label
+        args.extend(settings)
         if extra:
             args.append(f"data={_literal(extra, 4)}")
         pos = n.get("position")
@@ -543,7 +636,7 @@ def to_builder_python(spec: dict) -> str:
             head = f"{var} = wf.{ntype}"
         else:
             head = f"{var} = wf.node"
-            args.insert(0, repr(ntype))
+            args.insert(0, _str_repr(ntype))
         lines.append(_call(head, args, 0))
         defined.add(n["id"])
 
@@ -556,18 +649,25 @@ def to_builder_python(spec: dict) -> str:
                 continue
             key = _attr_of(e.get("targetHandle", ""))
             out = (f"{src}.{_attr_of(e['sourceHandle'])}" if _out_attr_ok(e)
-                   else f"{src}.pin({e['sourceHandle']!r})")
+                   else f"{src}.pin({_str_repr(e['sourceHandle'])})")
             if key.isidentifier() and not keyword.iskeyword(key):
                 lines.append(f"{tgt}.wire({key}={out})")
             else:
-                lines.append(f"wf.connect({out}, {tgt}.pin({e['targetHandle']!r}))")
+                lines.append(f"wf.connect({out}, {tgt}.pin({_str_repr(e['targetHandle'])}))")
 
     # exec edges, as chains
     exec_edges = [e for e in edges if e.get("type") == "exec"]
     if exec_edges:
         lines.append("")
         lines.extend(_exec_chains(nodes, exec_edges, names))
-    return "\n".join(lines) + "\n"
+    if consts:
+        from acai.tasks.flow_dsl import _text_literal
+
+        block = []
+        for name, text in consts.items():
+            block += [f"{name} = {_text_literal(text, len(name) + 3)}", ""]
+        lines[2:2] = block
+    return prefer_double_quotes("\n".join(lines) + "\n")
 
 
 def _out_attr_ok(e: dict) -> bool:
@@ -585,12 +685,12 @@ def _exec_chains(nodes: list[dict], exec_edges: list[dict], names: dict) -> list
         sh = e.get("sourceHandle", "exec_out")
         src = names[e["source"]]
         return src if sh == "exec_out" else (
-            f"{src}.{sh}" if sh.isidentifier() else f"{src}.pin({sh!r})")
+            f"{src}.{sh}" if sh.isidentifier() else f"{src}.pin({_str_repr(sh)})")
 
     def target(e: dict) -> str:
         th = e.get("targetHandle", "exec_in")
         tgt = names[e["target"]]
-        return tgt if th == "exec_in" else f"{tgt}.pin({th!r})"
+        return tgt if th == "exec_in" else f"{tgt}.pin({_str_repr(th)})"
 
     remaining.sort(key=lambda e: order.get(e["source"], 1e9))  # stable: keeps handle order
     used = [False] * len(remaining)
@@ -613,7 +713,10 @@ def _exec_chains(nodes: list[dict], exec_edges: list[dict], names: dict) -> list
             used[nxt[0]] = True
             chain.append(target(f))
             cur = f
-        lines.append(" >> ".join(chain))
+        one = " >> ".join(chain)
+        # a long chain: one step a line, in parentheses, as ruff lays it out
+        lines.append(one if len(one) <= 100
+                     else "(\n    " + "\n    >> ".join(chain) + "\n)")
     return lines
 
 
@@ -828,6 +931,22 @@ def _parse_builder(source: str) -> dict:
 # Comparison
 # ----------------------------------------------------------------------
 
+def default_label(ntype: Any) -> str | None:
+    """The label a node of *ntype* shows when its data has none."""
+    from acai.tasks.nodes import get
+
+    nt = get(str(ntype or ""))
+    return getattr(nt, "label", None) if nt is not None else None
+
+
+def without_default_label(ntype: Any, data: dict) -> dict:
+    """*data* without a ``label`` equal to the type's own: the editor shows
+    that label anyway, so the two graphs are the same."""
+    if "label" in data and data["label"] == default_label(ntype):
+        return {k: v for k, v in data.items() if k != "label"}
+    return data
+
+
 def normalize_spec(spec: dict) -> dict:
     """A spec with edge ids dropped and lists sorted (for comparing two specs)."""
     def pos(p: Any) -> Any:
@@ -836,7 +955,8 @@ def normalize_spec(spec: dict) -> dict:
         return {"x": _num(p.get("x", 0)), "y": _num(p.get("y", 0))}
 
     nodes = sorted(({"id": n["id"], "type": n.get("type"), "position": pos(n.get("position")),
-                     "data": n.get("data") or {}} for n in spec.get("nodes") or []),
+                     "data": without_default_label(n.get("type"), n.get("data") or {})}
+                    for n in spec.get("nodes") or []),
                    key=lambda n: n["id"])
     edges = sorted((e.get("source"), e.get("sourceHandle"), e.get("target"),
                     e.get("targetHandle"), e.get("type")) for e in spec.get("edges") or [])

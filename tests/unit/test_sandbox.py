@@ -926,6 +926,29 @@ class TestSandboxProxyLifecycle:
         mock_sb.stop.assert_not_called()
         mock_sb.start.assert_not_called()
 
+    def test_ensure_started_recycles_when_dir_recreated(self, tmp_path):
+        # a task clone deleted and cloned again at the same path: the old
+        # container's bind mount shows the deleted directory
+        clone = tmp_path / "task-clone"
+        clone.mkdir()
+        proxy = SandboxProxy(default_config=SandboxConfig(type="podman"))
+        first = MagicMock()
+        first.running = True
+        with patch("acai.worker.sandbox.create_sandbox", return_value=first):
+            proxy._ensure_started({"project_path": str(clone)})
+            proxy._ensure_started({"project_path": str(clone)})
+        first.start.assert_called_once()
+        first.stop.assert_not_called()
+
+        clone.rmdir()
+        (tmp_path / "keep-inode-busy").mkdir()   # don't hand the old inode straight back
+        clone.mkdir()
+        second = MagicMock()
+        with patch("acai.worker.sandbox.create_sandbox", return_value=second):
+            proxy._ensure_started({"project_path": str(clone)})
+        first.stop.assert_called_once()
+        second.start.assert_called_once()
+
 
 # ======================================================================
 # SandboxProxy — proxy_call

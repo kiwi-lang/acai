@@ -9,6 +9,7 @@ import pytest
 from acai.orchestrator.input_queue import InputQueue
 from acai.tasks import nodes as registry
 from acai.tasks.nodes_agent import (
+    ApproveToolCallNode,
     AssistantMessageNode,
     GrammarNode,
     HasToolCallsNode,
@@ -20,6 +21,7 @@ from acai.tasks.nodes_agent import (
     ShellNode,
     SplitToolCallsNode,
     ToolResultNode,
+    ToolRoundMessagesNode,
     as_bool,
     as_int,
     as_list,
@@ -260,6 +262,28 @@ class TestToolSteps:
         r = await run_node(ToolResultNode(), make_graph(graph_deps), inputs={"call": tool_call("t")})
         assert r["out"]["message"]["content"] == "[Skipped]"
 
+    async def test_split_saves_text_before_the_calls(self, graph_deps, chat_store):
+        conv = chat_store.create(title="split")
+        g = make_graph(graph_deps, conversation=conv.id)
+        r = await run_node(SplitToolCallsNode(), g, inputs={
+            "tool_calls": [tool_call("t")], "text": "let me look"})
+        assert r["out"]["_final_reset"] is True
+        assert [m["content"] for m in chat_store.read(conv.id)] == ["let me look"]
+        r = await run_node(SplitToolCallsNode(), g, inputs={"tool_calls": [], "text": "x"})
+        assert "_final_reset" not in r["out"]  # no calls: the text is the final reply
+
+    async def test_run_one_with_approval(self, graph_deps, chat_store):
+        conv = chat_store.create(title="approve one")
+        queue = InputQueue()
+        g = make_graph(graph_deps, conversation=conv.id, input_queue=queue)
+        tools = FakeTools().install(g)
+        task = answer_when_asked(queue, conv.id, "no")
+        r = await run_node(RunToolCallNode(), g, inputs={"call": tool_call("shell_run")},
+                           data={"approval": "risky"})
+        await task
+        assert r["out"]["decision"] == "denied" and tools.calls == []
+        assert r["out"]["message"]["content"].startswith("[Denied by user]")
+
     async def test_loop_guard(self, graph_deps):
         g = make_graph(graph_deps)
         work: dict = {}
@@ -311,9 +335,97 @@ class TestShellNode:
             assert d.call_args.kwargs["context"]["uses_sandbox"] is True
 
 
+@pytest.mark.asyncio
+class TestApproveToolCall:
+    async def test_safe_tool_runs_without_asking(self, graph_deps):
+        r = await run_node(ApproveToolCallNode(), make_graph(graph_deps),
+                           inputs={"call": tool_call("read_file", call_id="a")})
+        assert r["out"]["_exec"] == "exec_run" and r["out"]["decision"] == "allowed"
+        assert r["out"]["call_out"]["id"] == "a" and r["out"]["message"] is None
+
+    async def test_none_never_asks(self, graph_deps):
+        r = await run_node(ApproveToolCallNode(), make_graph(graph_deps),
+                           inputs={"call": tool_call("shell_run")}, data={"approval": "none"})
+        assert r["out"]["approved"] is True
+
+    async def test_split_item_and_user_approves(self, graph_deps, chat_store):
+        conv = chat_store.create(title="gate")
+        queue = InputQueue()
+        g = make_graph(graph_deps, conversation=conv.id, input_queue=queue)
+        task = answer_when_asked(queue, conv.id, "yes")
+        item = {"id": "b", "name": "shell_run", "args": {"cmd": "ls"},
+                "call": tool_call("shell_run", {"cmd": "ls"}, "b")}
+        r = await run_node(ApproveToolCallNode(), g, inputs={"call": item})
+        await task
+        assert r["out"]["decision"] == "approved" and r["out"]["_exec"] == "exec_run"
+        assert any(e.get("event_type") == "interaction" for e in r["events"])
+        assert chat_store.read(conv.id) == []  # nothing saved: Run Tool Call does that
+
+    async def test_user_denies(self, graph_deps, chat_store):
+        conv = chat_store.create(title="gate no")
+        queue = InputQueue()
+        g = make_graph(graph_deps, conversation=conv.id, input_queue=queue)
+        task = answer_when_asked(queue, conv.id, "not now")
+        r = await run_node(ApproveToolCallNode(), g,
+                           inputs={"call": tool_call("shell_run", call_id="b")})
+        await task
+        out = r["out"]
+        assert out["_exec"] == "exec_skip" and out["approved"] is False
+        assert out["message"] == {"role": "tool", "tool_call_id": "b",
+                                  "content": "[Denied by user] not now"}
+        assert [m["role"] for m in chat_store.read(conv.id)] == ["tool_call", "tool_result"]
+
+    async def test_headless(self, graph_deps):
+        g = make_graph(graph_deps)
+        r = await run_node(ApproveToolCallNode(), g, inputs={"call": tool_call("shell_run")},
+                           data={"headless": "deny"})
+        assert r["out"]["decision"] == "denied"
+        r = await run_node(ApproveToolCallNode(), g, inputs={"call": tool_call("shell_run")},
+                           data={"headless": "approve"})
+        assert r["out"]["decision"] == "approved"
+
+    async def test_no_call(self, graph_deps):
+        r = await run_node(ApproveToolCallNode(), make_graph(graph_deps), inputs={"call": None})
+        assert r["warnings"] and r["out"]["_exec"] == "exec_skip"
+
+
+@pytest.mark.asyncio
+class TestToolRoundMessages:
+    CALLS = [tool_call("t", call_id="a"), tool_call("u", call_id="b"), tool_call("v", call_id="c")]
+
+    async def test_orders_answers_and_fills_missing(self, graph_deps):
+        results = [
+            {"message": {"role": "tool", "tool_call_id": "c", "content": "C"}},  # Run Tool Call out
+            None,  # a branch that set nothing
+            [{"role": "tool", "tool_call_id": "a", "content": "A"}],
+            {"role": "tool", "tool_call_id": "a", "content": "late"},  # second answer: dropped
+            {"role": "tool", "tool_call_id": "zz", "content": "stray"},  # not a call of the round
+        ]
+        r = await run_node(ToolRoundMessagesNode(), make_graph(graph_deps), inputs={
+            "messages": [{"role": "user", "content": "go"}], "text": "ok",
+            "tool_calls": self.CALLS, "results": results})
+        msgs = r["out"]["messages_out"]
+        assert [m["role"] for m in msgs] == ["user", "assistant", "tool", "tool", "tool"]
+        assert msgs[1]["content"] == "ok" and len(msgs[1]["tool_calls"]) == 3
+        assert [m["content"] for m in msgs[2:]] == ["A", "[Skipped] u was not run", "C"]
+        assert r["out"]["missing_count"] == 1 and len(r["out"]["added"]) == 4
+
+    async def test_drop_missing_and_no_assistant(self, graph_deps):
+        r = await run_node(ToolRoundMessagesNode(), make_graph(graph_deps), inputs={
+            "tool_calls": self.CALLS,
+            "results": [{"role": "tool", "tool_call_id": "b", "content": "B"}]},
+            data={"drop_missing": True, "missing": "unused"})
+        msgs = r["out"]["messages_out"]
+        assert [c["id"] for c in msgs[0]["tool_calls"]] == ["b"] and msgs[1]["content"] == "B"
+        r = await run_node(ToolRoundMessagesNode(), make_graph(graph_deps), inputs={
+            "tool_calls": self.CALLS[:1]}, data={"include_assistant": False, "missing": "no: {tool}"})
+        assert r["out"]["messages_out"] == [{"role": "tool", "tool_call_id": "a",
+                                             "content": "no: t"}]
+
+
 def test_all_new_nodes_registered():
     for t in ("sampling_options", "grammar", "lora", "has_tool_calls", "assistant_message",
               "run_tool_calls", "split_tool_calls", "run_tool_call", "tool_result", "loop_guard",
-              "shell"):
+              "shell", "approve_tool_call", "tool_round_messages"):
         nt = registry.get(t)
         assert nt is not None and nt.to_dict()["pins"]

@@ -155,9 +155,12 @@ def test_odd_ids_and_keys():
                    "targetHandle": "exec_in", "type": "exec"},
                   {"id": "e2", "source": "2-notify", "target": "wf", "sourceHandle": "exec_out",
                    "targetHandle": "exec_in", "type": "exec"}]}
-    code = to_python(spec)
-    assert "n_2_notify = wf.notify" in code and "wf_ = wf.notify" in code
+    code = to_python(spec)  # code form: readable names, the ids kept in IDS
+    assert "notify_1 = notify(" in code and '"notify_1": "2-notify"' in code
     assert normalize_spec(parse_python(code)) == normalize_spec(spec)
+    builder = to_python(spec, style="builder")
+    assert 'notify_1 = wf.notify(\n    "2-notify"' in builder and "wf_ = wf.notify" in builder
+    assert normalize_spec(parse_python(builder)) == normalize_spec(spec)
 
 
 def test_subscripts_of_literals():

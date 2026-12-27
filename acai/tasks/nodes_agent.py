@@ -12,6 +12,9 @@ packaged *Agent + Tools* node::
 * **Tool steps** run the model's tool calls through
   :meth:`TaskGraph.execute_tool_call`, the same code the packaged loop uses
   (sub-agents, interaction tools, scope checks, truncation, audit).
+  *Run Tool Calls* does a whole round in one node; for per-call control use
+  *Split Tool Calls* → *For Each* → *Approve Tool Call* → *Run Tool Call* /
+  *Tool Result* → *Tool Round Messages*.
 * **Loop Guard** caps a loop; **Shell** runs a command in the agent sandbox.
 """
 
@@ -320,6 +323,10 @@ class AssistantMessageNode(NodeType):
         }}
 
 
+#: ``approval`` choices: when to ask before a tool runs (see ApprovalHook).
+APPROVAL_MODES = ("none", "risky", "execute", "write", "all")
+
+
 def _approval_hooks(mode: str):
     if not mode or mode == "none":
         return None
@@ -356,7 +363,7 @@ class RunToolCallsNode(NodeType):
         Pin.data("data_persist", "persist", Colors.pink, "left", pin_type="bool"),
         Pin.data("data_parallel", "parallel", Colors.pink, "left", pin_type="bool"),
         Pin.data("data_approval", "approval", Colors.pink, "left", pin_type="string",
-                 choices=("none", "risky", "execute", "write", "all")),
+                 choices=APPROVAL_MODES),
         Pin.data("data_include_assistant", "include_assistant", Colors.pink, "left",
                  pin_type="bool"),
         Pin.data("data_messages_out", "messages", Colors.blue, "right", pin_type="message_list"),
@@ -413,7 +420,14 @@ class RunToolCallsNode(NodeType):
 
 @register
 class SplitToolCallsNode(NodeType):
-    """Tool calls as a list of ``{id, name, args, call}`` items, for *For Each*."""
+    """Tool calls as a list of ``{id, name, args, call}`` items, for *For Each*.
+
+    The start of a hand-built tool round (Split → For Each → *Approve Tool
+    Call* / *Run Tool Call* → *Tool Round Messages*).  Wire the reply's
+    ``text`` too: with ``persist`` (default on) it is saved to the
+    conversation before the calls run, as *Run Tool Calls* does, so the
+    chat shows it above the tool rows.
+    """
 
     type = "split_tool_calls"
     label = "Split Tool Calls"
@@ -424,6 +438,8 @@ class SplitToolCallsNode(NodeType):
         Pin.exec_in(),
         Pin.exec_out(),
         Pin.data("data_tool_calls", "tool_calls", Colors.amber, "left", pin_type="json"),
+        Pin.data("data_text", "text", Colors.green, "left", pin_type="string"),
+        Pin.data("data_persist", "persist", Colors.pink, "left", pin_type="bool"),
         Pin.data("data_calls", "calls", Colors.amber, "right", pin_type="json"),
         Pin.data("data_count", "count", Colors.amber, "right", pin_type="int"),
     ]
@@ -436,12 +452,24 @@ class SplitToolCallsNode(NodeType):
             name, args = tool_call_parts(call)
             items.append({"id": call.get("id") or f"call_{i}", "name": name, "args": args,
                           "call": call})
-        yield {"type": "output", "data": {"calls": items, "count": len(items)}}
+        out: dict = {"calls": items, "count": len(items)}
+        text = value(ctx, "text", "")
+        if text and items and as_bool(value(ctx, "persist", True), True) \
+                and getattr(ctx.graph, "conversation", "") and ctx.graph.chat:
+            ctx.graph.chat.append(ctx.graph.conversation, {"role": "assistant", "content": text})
+            out["_final_reset"] = True  # the text before the tools is saved already
+        yield {"type": "output", "data": out}
 
 
 @register
 class RunToolCallNode(NodeType):
-    """Run one tool call (a call dict or a *Split Tool Calls* item)."""
+    """Run one tool call (a call dict or a *Split Tool Calls* item).
+
+    ``approval`` (default ``none``) asks the user first, as in *Run Tool
+    Calls*; put an *Approve Tool Call* in front instead to branch on the
+    answer.  ``decision`` is ``approved`` / ``denied`` / ``skipped`` when a
+    hook decided, else empty.
+    """
 
     type = "run_tool_call"
     label = "Run Tool Call"
@@ -453,10 +481,13 @@ class RunToolCallNode(NodeType):
         Pin.exec_out(),
         Pin.data("data_call", "call", Colors.amber, "left", pin_type="any", optional=False),
         Pin.data("data_persist", "persist", Colors.pink, "left", pin_type="bool"),
+        Pin.data("data_approval", "approval", Colors.pink, "left", pin_type="string",
+                 choices=APPROVAL_MODES),
         Pin.data("data_message", "message", Colors.blue, "right", pin_type="message"),
         Pin.data("data_result", "result", Colors.green, "right", pin_type="string"),
         Pin.data("data_tool", "tool", Colors.cyan, "right", pin_type="string"),
         Pin.data("data_is_error", "is_error", Colors.red, "right", pin_type="bool"),
+        Pin.data("data_decision", "decision", Colors.pink, "right", pin_type="string"),
     ]
 
     async def execute(self, ctx: NodeContext):
@@ -468,16 +499,17 @@ class RunToolCallNode(NodeType):
             yield {"type": "warning", "data": {"node_id": ctx.node_id,
                                                "message": "Run Tool Call got no call"}}
             yield {"type": "output", "data": {"message": None, "result": "", "tool": "",
-                                              "is_error": True}}
+                                              "is_error": True, "decision": ""}}
             return
         out = ToolCallOutcome()
         async for ev in ctx.graph.execute_tool_call(
             call, out=out, persist=as_bool(value(ctx, "persist", True), True),
+            hooks=_approval_hooks(str(value(ctx, "approval", "none"))),
         ):
             yield {"type": "event", "data": _tag_node(ev, ctx.node_id)}
         yield {"type": "output", "data": {
             "message": out.tool_msg, "result": out.result, "tool": out.tool_name,
-            "is_error": out.is_error,
+            "is_error": out.is_error, "decision": out.decision or "",
         }}
 
 
@@ -504,6 +536,209 @@ class ToolResultNode(NodeType):
         yield {"type": "output", "data": {"message": {
             "role": "tool", "tool_call_id": call.get("id", ""), "content": text,
         }}}
+
+
+@register
+class ApproveToolCallNode(NodeType):
+    """Decide whether one tool call runs, and branch: ``run`` / ``skip``.
+
+    The check behind *Run Tool Calls*' ``approval``, as its own node so a
+    workflow can choose what happens to each call.  The saved permission
+    rules decide first (allow / deny); otherwise ``approval`` says when to
+    ask: ``risky`` (default: execute or write tools), ``execute``,
+    ``write``, ``all`` or ``none`` (never ask).  The question offers
+    *Always allow*, saved as a rule.  ``question`` replaces the default text.
+    ``headless`` applies when nobody is connected: ``park`` (default: wait on
+    the Approvals page), ``deny`` or ``approve``.
+
+    ``call`` passes the call on: wire it into *Run Tool Call*.  On ``skip``,
+    ``message`` is the ``tool`` message answering the call (``[Denied] …``),
+    ready for *Tool Round Messages*; with ``persist`` (default on) the
+    denied call is saved to the conversation like a call that ran.
+    """
+
+    type = "approve_tool_call"
+    label = "Approve Tool Call"
+    accent = "#ed8936"
+    description = "Branch: run / skip one tool call (rules, then ask the user)"
+    category = "Tools"
+    pauses = True
+    pins = [
+        Pin.exec_in(),
+        Pin.exec("exec_run", "run", Colors.green, "right"),
+        Pin.exec("exec_skip", "skip", Colors.red, "right"),
+        Pin.data("data_call", "call", Colors.amber, "left", pin_type="any", optional=False),
+        Pin.data("data_approval", "approval", Colors.pink, "left", pin_type="string",
+                 choices=APPROVAL_MODES),
+        Pin.data("data_question", "question", Colors.green, "left", pin_type="string"),
+        Pin.data("data_headless", "headless", Colors.pink, "left", pin_type="string",
+                 choices=("park", "deny", "approve")),
+        Pin.data("data_persist", "persist", Colors.pink, "left", pin_type="bool"),
+        Pin.data("data_call_out", "call", Colors.amber, "right", pin_type="json"),
+        Pin.data("data_approved", "approved", Colors.pink, "right", pin_type="bool"),
+        Pin.data("data_decision", "decision", Colors.pink, "right", pin_type="string"),
+        Pin.data("data_message", "message", Colors.blue, "right", pin_type="message"),
+    ]
+
+    async def execute(self, ctx: NodeContext):  # noqa: C901
+        from acai.orchestrator.permissions import answer_kind
+        from acai.tasks.graph import approval_element, is_affirmative
+        from acai.tasks.hooks import ApprovalHook, HookContext, tool_call_parts
+
+        graph = ctx.graph
+        call = normalize_call(ctx.inputs.get("call"))
+        name, args = tool_call_parts(call) if call else ("", {})
+        call_id = str(call.get("id", "")) if call else ""
+        mode = str(value(ctx, "approval", "risky") or "risky")
+        conversation = getattr(graph, "conversation", "") or ""
+
+        decision, reason = "allowed", ""
+        if not name:
+            decision, reason = "denied", "[Tool error] no tool call to approve"
+            yield {"type": "warning", "data": {"node_id": ctx.node_id,
+                                               "message": "Approve Tool Call got no call"}}
+        elif mode != "none":
+            hook = ApprovalHook({"mode": mode})
+            d = await hook.before_tool_execution(
+                HookContext(graph=graph, conversation=conversation), call)
+            if d is not None and d.action in ("skip", "deny"):
+                decision = "denied"
+                reason = d.result or f"[Denied] {name} was not run"
+            elif d is not None and d.action == "ask":
+                rid = f"approve-{ctx.node_id}-{call_id or name}"
+                headless = str(value(ctx, "headless", "park") or "park")
+                no_user = not (getattr(graph, "input_queue", None) and conversation)
+                preset = graph.take_preset_answer(rid)
+                if preset is not None:
+                    answer = preset
+                elif no_user and headless in ("deny", "approve"):
+                    answer = "yes" if headless == "approve" else "no user connected"
+                else:
+                    ui = approval_element(name, args, call_id,
+                                          str(value(ctx, "question", "") or d.question),
+                                          d.options)
+                    ui["id"] = rid
+                    box: dict = {}
+                    async for ev in graph.ask_user(ui, out=box, request_id=rid, park=True):
+                        yield {"type": "event", "data": ev}
+                    answer = box.get("answer", "")
+                    if callable(d.remember):
+                        try:
+                            d.remember(answer)
+                        except Exception:  # noqa: BLE001 - saving a rule must not fail the call
+                            log.exception("could not save the permission rule")
+                if is_affirmative(answer) or answer_kind(answer) == "always":
+                    decision = "approved"
+                else:
+                    decision = "denied"
+                    reason = f"[Denied by user] {answer}".rstrip()
+
+        ok = decision != "denied"
+        graph.audit.record("tool.approved" if ok else "tool.denied", phase="node",
+                           node_id=ctx.node_id, tool=name, decision=decision)
+        message = None
+        if not ok:
+            message = {"role": "tool", "tool_call_id": call_id, "content": reason}
+            if name and conversation and as_bool(value(ctx, "persist", True), True) \
+                    and getattr(graph, "chat", None):
+                graph.chat.append(conversation, {
+                    "role": "tool_call", "name": name,
+                    "content": json.dumps({"tool": name, "args": args}, ensure_ascii=False)})
+                graph.chat.append(conversation, {"role": "tool_result", "content": reason,
+                                                 "name": name})
+        yield {"type": "output", "data": {
+            "call_out": call, "approved": ok, "decision": decision, "message": message,
+            "_exec": "exec_run" if ok else "exec_skip",
+        }}
+
+
+def tool_messages_in(raw: Any) -> list[dict]:
+    """``tool`` messages from a list of messages, *Run Tool Call* outputs
+    (``{"message": …}``) or nested lists; anything else is dropped."""
+    out: list[dict] = []
+    for item in raw if isinstance(raw, list) else [raw]:
+        if isinstance(item, list):
+            out.extend(tool_messages_in(item))
+        elif isinstance(item, dict):
+            msg = item.get("message") if isinstance(item.get("message"), dict) else item
+            if msg.get("role") == "tool":
+                out.append(msg)
+    return out
+
+
+@register
+class ToolRoundMessagesNode(NodeType):
+    """Append a tool round to the messages: the assistant message, then one
+    ``tool`` message per call, in call order.
+
+    The end of a hand-built tool round: ``results`` takes the ``tool``
+    messages the round made (from *Run Tool Call*, *Approve Tool Call*'s
+    ``skip`` message or *Tool Result*, e.g. collected by *For Each*).  A call
+    left without an answer gets ``missing`` (default ``[Skipped] <tool> was not
+    run``), or with ``drop_missing`` is taken out of the assistant message, so
+    the history always pairs every call with one answer.  Answers to calls
+    that are not in ``tool_calls`` are dropped.  ``include_assistant``
+    (default on) as in *Run Tool Calls*.
+    """
+
+    type = "tool_round_messages"
+    label = "Tool Round Messages"
+    accent = Colors.blue
+    description = "Messages + assistant call + tool answers → next messages"
+    category = "Tools"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_messages", "messages", Colors.blue, "left", pin_type="message_list"),
+        Pin.data("data_text", "text", Colors.green, "left", pin_type="string"),
+        Pin.data("data_tool_calls", "tool_calls", Colors.amber, "left", pin_type="json"),
+        Pin.data("data_results", "results", Colors.blue, "left", pin_type="any"),
+        Pin.data("data_missing", "missing", Colors.green, "left", pin_type="string"),
+        Pin.data("data_drop_missing", "drop_missing", Colors.pink, "left", pin_type="bool"),
+        Pin.data("data_include_assistant", "include_assistant", Colors.pink, "left",
+                 pin_type="bool"),
+        Pin.data("data_messages_out", "messages", Colors.blue, "right", pin_type="message_list"),
+        Pin.data("data_added", "added", Colors.blue, "right", pin_type="message_list"),
+        Pin.data("data_missing_count", "missing_count", Colors.red, "right", pin_type="int"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        from acai.tasks.hooks import tool_call_parts
+
+        history = ctx.inputs.get("messages")
+        history = [m for m in history if isinstance(m, dict)] if isinstance(history, list) else []
+        calls = [dict(c, id=c.get("id") or f"call_{i}")
+                 for i, c in enumerate(tool_calls_in(ctx))]
+        answers: dict[str, dict] = {}
+        for msg in tool_messages_in(ctx.inputs.get("results")):
+            cid = str(msg.get("tool_call_id") or "")
+            answers.setdefault(cid, msg)  # the first answer to a call wins
+
+        drop = as_bool(value(ctx, "drop_missing", False))
+        template = str(value(ctx, "missing", "") or "[Skipped] {tool} was not run")
+        kept: list[dict] = []
+        tool_msgs: list[dict] = []
+        missing = 0
+        for call in calls:
+            msg = answers.get(call["id"])
+            if msg is None:
+                missing += 1
+                if drop:
+                    continue
+                name, _ = tool_call_parts(call)
+                msg = {"role": "tool", "tool_call_id": call["id"],
+                       "content": template.replace("{tool}", name or "the tool")}
+            kept.append(call)
+            tool_msgs.append(msg)
+
+        added: list[dict] = []
+        text = value(ctx, "text", "")
+        if as_bool(value(ctx, "include_assistant", True), True) and (kept or text):
+            added.append(assistant_message(text, kept))
+        added.extend(tool_msgs)
+        yield {"type": "output", "data": {
+            "messages_out": history + added, "added": added, "missing_count": missing,
+        }}
 
 
 @register

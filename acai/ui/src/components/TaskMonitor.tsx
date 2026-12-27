@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Box, VStack, HStack, Text, Badge, IconButton, Spinner } from '@chakra-ui/react';
-import { runTask, type SSEStream } from '../services/api';
+import { runTask, getTicketConversation, watchStream, type SSEStream } from '../services/api';
 import type { Task } from '../services/types';
 import Markdown from './Markdown';
 
@@ -133,6 +133,45 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
 
         try {
             const { stream } = await runTask(task.id);
+            attach(stream);
+        } catch (err) {
+            push({ ts: Date.now(), kind: 'error', text: `Failed to start: ${err}` });
+            setStatus('failed');
+            onStatusChange?.('failed');
+            setRunning(false);
+        }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [task.id, push, onStatusChange, onDone]);
+
+    /* ── watch: the ticket's conversation so far, then its live events ── */
+    const [watchInfo, setWatchInfo] = useState('');
+    const watch = useCallback(async (run = 0) => {
+        setLogs([]);
+        try {
+            const conv = await getTicketConversation(task.id, run);
+            setWatchInfo(conv.live ? `live run ${conv.run}` : conv.runs ? `run ${conv.run} of ${conv.runs}` : 'no run yet');
+            for (const m of conv.messages) {
+                const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+                if (m.role === 'user') push({ ts: Date.now(), kind: 'info', text: text.length > 600 ? text.slice(0, 600) + '…' : text });
+                else if (m.role === 'assistant') {
+                    if (m.reasoning) push({ ts: Date.now(), kind: 'reasoning', text: m.reasoning });
+                    if (text && text !== 'null') push({ ts: Date.now(), kind: 'token', text });
+                } else if (m.role === 'tool_call') push({ ts: Date.now(), kind: 'tool_start', text: m.name || '?', detail: typeof m.content === 'string' ? m.content.slice(0, 200) : truncateArgs(m.content || {}, 200) });
+                else if (m.role === 'tool_result') push({ ts: Date.now(), kind: 'tool_end', text: m.name || '?', detail: text.slice(0, 200) });
+            }
+            if (conv.live && conv.conversation) {
+                push({ ts: Date.now(), kind: 'info', text: 'Following the live run…' });
+                setRunning(true);
+                attach(await watchStream(conv.conversation));
+            }
+        } catch (err) {
+            push({ ts: Date.now(), kind: 'error', text: `Cannot load the conversation: ${err}` });
+        }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [task.id, push]);
+
+    const attach = (stream: SSEStream) => {
+        {
             streamRef.current = stream;
 
             let flushTimer = setInterval(() => {
@@ -251,13 +290,8 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
                 setRunning(false);
             };
 
-        } catch (err) {
-            push({ ts: Date.now(), kind: 'error', text: `Failed to start: ${err}` });
-            setStatus('failed');
-            onStatusChange?.('failed');
-            setRunning(false);
         }
-    }, [task.id, push, onStatusChange, onDone]);
+    };
 
     const stopRun = useCallback(() => {
         streamRef.current?.close();
@@ -266,10 +300,12 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
         push({ ts: Date.now(), kind: 'info', text: 'Stopped by user.' });
     }, [push]);
 
-    /* ── auto-start ── */
+    /* ── auto-start, else watch the ticket's conversation ── */
     useEffect(() => {
         if (autoStart && !running && logs.length === 0) {
             startRun();
+        } else if (!autoStart) {
+            watch();
         }
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [autoStart]);
@@ -390,7 +426,7 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
                     </Text>
                     <Badge colorScheme={STATUS_COLORS[status] || 'gray'} fontSize="2xs">{status}</Badge>
                     {elapsedStr && (
-                        <Text fontSize="2xs" color="var(--text-muted)" fontFamily="mono" flexShrink={0}>{elapsedStr}</Text>
+                        <Text fontSize="2xs" color="var(--text-muted)" fontFamily="mono" flexShrink={0}>{elapsedStr || watchInfo}</Text>
                     )}
                     {running && <Spinner size="xs" color="var(--accent)" />}
                 </HStack>

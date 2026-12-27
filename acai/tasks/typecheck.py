@@ -198,6 +198,7 @@ def typecheck(
 
     # ── 2c. variables: set once, read only what is set ───────────
     diags.extend(_variable_diags(spec, nodes_list, edges_list))
+    diags.extend(_event_diags(nodes_list))
 
     # ── 3. type mismatches on data edges ─────────────────────────
     for edge in edges_list:
@@ -311,7 +312,7 @@ def typecheck(
 
     # ── 6. orphan detection (BFS from start nodes) ───────────────
     start_ids = {
-        n["id"] for n in nodes_list if n.get("type") == "start"
+        n["id"] for n in nodes_list if n.get("type") in ("start", "on_event")
     }
     reachable: set[str] = set(start_ids)
     frontier = list(start_ids)
@@ -500,4 +501,35 @@ def _variable_diags(spec: dict, nodes: list[dict], edges: list[dict]) -> list[di
         if name and len(ids) == 1 and name in reads(ids[0], set()) - set():
             # reads(ids[0]) includes the name only through a Get of it
             diag(by_id[ids[0]], "variable_cycle", f"variable '{name}' is computed from itself")
+    return out
+
+
+def _event_diags(nodes: list[dict]) -> list[dict]:
+    """Event nodes: a known event, filters that apply to it."""
+    from acai.tasks.events import EVENTS
+
+    out: list[dict] = []
+    for node in nodes:
+        if node.get("type") != "on_event":
+            continue
+        d = node.get("data") or {}
+        event = str(d.get("event") or "")
+        nid = node["id"]
+        if not event:
+            out.append({"severity": "error", "code": "event_missing", "node_id": nid,
+                        "message": f"{_node_label(node)}: choose the event it handles"})
+            continue
+        if event not in EVENTS:
+            out.append({"severity": "error", "code": "event_unknown", "node_id": nid,
+                        "message": f"{_node_label(node)}: unknown event {event!r} "
+                                   f"(one of {', '.join(EVENTS)})"})
+            continue
+        if (d.get("tool") or d.get("path")) and not event.startswith("tool."):
+            out.append({"severity": "warning", "code": "event_filter_unused", "node_id": nid,
+                        "message": f"{_node_label(node)}: tool / path filters only apply "
+                                   f"to tool events"})
+        if d.get("node") and event != "node.error":
+            out.append({"severity": "warning", "code": "event_filter_unused", "node_id": nid,
+                        "message": f"{_node_label(node)}: the node filter only applies "
+                                   f"to node.error"})
     return out

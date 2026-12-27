@@ -249,6 +249,148 @@ export async function updateTask(id: string, fields: Partial<Task>): Promise<Tas
     });
 }
 
+// Ticket tracker (project workflows)
+export interface WorkflowRole {
+    goal: string; runner: 'acai' | 'external'; agent: string; model: string;
+    takes: string[]; working: string; git: string; branch: string; publish: string;
+    /** the state a ticket goes to when the agent names none */
+    next: string;
+    max_iterations: number;
+    /** run graph of an ACAI role (Workflows editor id); '' = converse */
+    blueprint: string;
+    /** command checking the work (build + tests); '' = the project's */
+    checks: string;
+    /** run by the server when the project's auto_run is on (default true) */
+    auto?: boolean;
+}
+export interface ProjectWorkflow {
+    id?: string; source?: string;
+    name: string; description: string; default_state: string; base_branch: string; path: string;
+    /** where a ticket goes when a run (or its publishing) fails */
+    error_state: string;
+    states: Record<string, { description: string; terminal: boolean }>;
+    roles: Record<string, WorkflowRole>;
+    /** states an agent may move a ticket to -> the role taking each ('' = none) */
+    targets?: Record<string, string>;
+    /** graph positions: 'state:<name>' / 'role:<name>' -> {x, y} */
+    layout?: Record<string, { x: number; y: number }>;
+    /** ticket statuses of the project this workflow has no state for */
+    stray_states?: Record<string, number>;
+}
+export interface TrackerWorkflowSummary {
+    id: string; source: string; name: string; description: string; states: string[];
+    roles: Record<string, { runner: string; agent: string; model: string }>;
+}
+export interface ProjectWorkflowChoices {
+    project: string; selected: string; used: string; has_project_copy: boolean;
+    project_copy_error: string; choices: TrackerWorkflowSummary[];
+}
+export interface TaskNote {
+    id: number; task_id: string; author: string; role: string; kind: string;
+    body: string; data: any; created_at: string;
+}
+export interface PrCheck { name: string; status: string; conclusion: string; url: string }
+export interface TrackerTaskView {
+    task: Task & { branch: string; pr_url: string; role: string; labels: string[] };
+    notes: TaskNote[];
+    next_roles?: string[];
+    /** states the ticket can go to -> the role taking each */
+    targets?: Record<string, string>;
+    /** the working role's default next state */
+    next?: string;
+    pr?: { number: number; url: string; state: string; isDraft: boolean; reviewDecision: string;
+           mergeable: string; checks: PrCheck[] } | null;
+    pr_error?: string;
+}
+
+export interface TrackerDispatch {
+    enabled: boolean;
+    max_runs?: number;
+    roles: string[];          // "project/role" the server runs
+    runs: { project: string; role: string; task_id: string; title: string; since: number }[];
+    held: { project: string; role: string; until: number; why: string }[];
+}
+
+export async function getTrackerDispatch(): Promise<TrackerDispatch> {
+    return request<TrackerDispatch>('/tracker/dispatch');
+}
+
+export async function getProjectWorkflow(project: string): Promise<ProjectWorkflow> {
+    return request<ProjectWorkflow>(`/tracker/projects/${encodeURIComponent(project)}/workflow`);
+}
+
+export async function getProjectWorkflowChoices(project: string): Promise<ProjectWorkflowChoices> {
+    return request<ProjectWorkflowChoices>(`/tracker/projects/${encodeURIComponent(project)}/workflows`);
+}
+
+/** Use library workflow `id` ('project': the project's own copy, '': default rule). */
+export async function selectProjectWorkflow(project: string, id: string): Promise<ProjectWorkflow> {
+    return request<ProjectWorkflow>(`/tracker/projects/${encodeURIComponent(project)}/workflow`, {
+        method: 'PUT', body: JSON.stringify({ use: id }),
+    });
+}
+
+/** Save `workflow` as the project's own copy and use it. */
+export async function saveProjectWorkflow(project: string, workflow: ProjectWorkflow): Promise<ProjectWorkflow> {
+    return request<ProjectWorkflow>(`/tracker/projects/${encodeURIComponent(project)}/workflow`, {
+        method: 'PUT', body: JSON.stringify({ workflow }),
+    });
+}
+
+export async function getTrackerTemplate(id: string): Promise<ProjectWorkflow> {
+    return request<ProjectWorkflow>(`/tracker/workflows/${encodeURIComponent(id)}`);
+}
+
+export async function saveTrackerTemplate(id: string, workflow: ProjectWorkflow): Promise<ProjectWorkflow> {
+    return request<ProjectWorkflow>(`/tracker/workflows/${encodeURIComponent(id)}`, {
+        method: 'PUT', body: JSON.stringify({ workflow }),
+    });
+}
+
+export async function validateTrackerWorkflow(workflow: ProjectWorkflow): Promise<{ ok: boolean; error?: string; warnings?: string[] }> {
+    return request(`/tracker/workflows/validate`, { method: 'POST', body: JSON.stringify({ workflow }) });
+}
+
+export async function createTicket(project: string, title: string, description = ''): Promise<Task> {
+    return request<Task>(`/tracker/projects/${encodeURIComponent(project)}/tasks`, {
+        method: 'POST', body: JSON.stringify({ title, description, author: 'ui' }),
+    });
+}
+
+export async function getTrackerTask(id: string, pr = false): Promise<TrackerTaskView> {
+    return request<TrackerTaskView>(`/tracker/tasks/${id}${pr ? '?pr=1' : ''}`);
+}
+
+export async function claimTask(project: string, role: string, taskId: string, agent = 'ui'): Promise<Task> {
+    return request<Task>(`/tracker/projects/${encodeURIComponent(project)}/claim`, {
+        method: 'POST', body: JSON.stringify({ role, agent, task_id: taskId }),
+    });
+}
+
+export async function transitionTask(id: string, body: { outcome?: string; to?: string; comment?: string; author?: string }): Promise<Task> {
+    return request<Task>(`/tracker/tasks/${id}/transition`, { method: 'POST', body: JSON.stringify({ author: 'ui', ...body }) });
+}
+
+export async function addTaskNote(id: string, text: string, kind = 'comment'): Promise<TaskNote> {
+    return request<TaskNote>(`/tracker/tasks/${id}/notes`, { method: 'POST', body: JSON.stringify({ body: text, kind, author: 'ui' }) });
+}
+
+export interface TicketConversation {
+    live: boolean; conversation: string; runs: number; run: number;
+    messages: Array<{ role: string; content: any; name?: string; reasoning?: string; tool_calls?: any[] }>;
+}
+
+export async function getTicketConversation(id: string, run = 0): Promise<TicketConversation> {
+    return request<TicketConversation>(`/tracker/tasks/${id}/conversation${run ? `?run=${run}` : ''}`);
+}
+
+/** Follow a running conversation's live events (GET /stream/{id}). */
+export async function watchStream(streamId: string): Promise<SSEStream> {
+    const response = await fetch(`${API_BASE}/stream/${encodeURIComponent(streamId)}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return new SSEStream(response);
+}
+
 export async function runTask(id: string): Promise<{ stream: SSEStream }> {
     const response = await fetch(`${API_BASE}/tasks/${id}/run`, {
         method: 'POST',

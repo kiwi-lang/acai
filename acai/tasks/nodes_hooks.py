@@ -79,24 +79,27 @@ class HookReturnNode(NodeType):
     type = "hook_return"
     label = "Hook Return"
     accent = HOOK_COLOR
-    description = "Return values of a hook workflow"
+    description = "What a hook workflow or an Event handler changes"
     category = "Hooks"
     pins = [
         Pin.exec_in(),
         Pin.exec_out(),
         Pin.data("data_action", "action", Colors.red, "left", pin_type="string",
-                 choices=("", "allow", "skip", "deny", "ask")),
+                 choices=("", "allow", "skip", "deny", "ask", "retry", "continue", "stop")),
         Pin.data("data_messages", "messages", Colors.blue, "left", pin_type="message_list"),
         Pin.data("data_payload", "payload", Colors.blue, "left", pin_type="json"),
         Pin.data("data_args", "args", Colors.amber, "left", pin_type="json"),
         Pin.data("data_result", "result", Colors.green, "left", pin_type="string"),
         Pin.data("data_text", "text", Colors.green, "left", pin_type="string"),
         Pin.data("data_tool_calls", "tool_calls", Colors.amber, "left", pin_type="json"),
+        Pin.data("data_provider", "provider", Colors.cyan, "left", pin_type="string"),
+        Pin.data("data_delay", "delay", Colors.amber, "left", pin_type="float"),
     ]
 
     async def execute(self, ctx: NodeContext):
         out: dict[str, Any] = {}
-        for key in ("action", "messages", "payload", "args", "result", "text", "tool_calls"):
+        for key in ("action", "messages", "payload", "args", "result", "text", "tool_calls",
+                    "provider", "delay"):
             v = value(ctx, key)
             if v is None or v == "":
                 continue
@@ -164,3 +167,76 @@ async def run_hook_workflow(ctx, wf_id: str, point: str, inputs: dict) -> dict:
             ctx.events.append(ev)
     parent.usage = {k: parent.usage.get(k, 0) + child.usage.get(k, 0) for k in parent.usage}
     return dict(work.get(HOOK_RETURN_KEY) or {})
+
+
+# ---------------------------------------------------------------------------
+# Events: second entry points of a workflow (see acai.tasks.events)
+# ---------------------------------------------------------------------------
+
+_EVENT_PIN_COLORS = {"string": Colors.green, "bool": Colors.red, "int": Colors.cyan,
+                     "json": Colors.amber, "message_list": Colors.blue}
+
+
+@register
+class OnEventNode(NodeType):
+    """Runs the chain wired from it when its event happens during the run
+    (a prologue / epilogue of a step).  A Hook Return in the chain changes
+    the step; see :mod:`acai.tasks.events`."""
+
+    type = "on_event"
+    label = "Event"
+    accent = "#dd6b20"
+    description = "Entry point run on an event: task start/end, tool before/after, node error…"
+    category = "Events"
+    pins = [Pin.exec_out()]
+
+    @classmethod
+    def dynamic_pins(cls, data: dict, spec: dict | None = None, **ctx: Any) -> list[Pin]:
+        from acai.tasks.events import EVENTS
+
+        fields = EVENTS.get(str(data.get("event") or ""), ({}, ""))[0]
+        return [Pin.data(f"data_{name}", name, _EVENT_PIN_COLORS.get(t, Colors.white), "right",
+                         pin_type=t) for name, t in fields.items()]
+
+    async def execute(self, ctx: NodeContext):
+        from acai.tasks.events import EVENT_KEY, EVENTS
+
+        payload = dict(ctx.work.get(EVENT_KEY) or {})
+        fields = EVENTS.get(str(payload.get("event") or ctx.data.get("event") or ""), ({}, ""))[0]
+        yield {"type": "output", "data": {k: payload.get(k) for k in fields}}
+
+
+@register
+class GitCommitPushNode(NodeType):
+    """Commit everything changed in the task's worktree and push its branch
+    (what task runs did by themselves before Event handlers)."""
+
+    type = "git_commit_push"
+    label = "Git Commit & Push"
+    accent = "#f05033"
+    description = "Commit the worktree's changes and push the branch"
+    category = "Events"
+    pins = [
+        Pin.exec_in(),
+        Pin.exec_out(),
+        Pin.data("data_worktree", "worktree", Colors.green, "left", pin_type="string"),
+        Pin.data("data_message", "message", Colors.green, "left", pin_type="string"),
+        Pin.data("data_push", "push", Colors.red, "left", pin_type="bool"),
+        Pin.data("data_commit", "commit", Colors.green, "right", pin_type="string"),
+        Pin.data("data_branch", "branch", Colors.green, "right", pin_type="string"),
+        Pin.data("data_pushed", "pushed", Colors.red, "right", pin_type="bool"),
+    ]
+
+    async def execute(self, ctx: NodeContext):
+        work = dict(ctx.work)
+        wt = value(ctx, "worktree", "") or work.get("worktree", "")
+        message = value(ctx, "message", "")
+        push = value(ctx, "push", True)
+        push = push is not False and str(push).lower() not in ("false", "0", "no", "off")
+        git = await ctx.graph._finalize_git({**work, "worktree": wt}, message=str(message or ""),
+                                            push=push)
+        if git:
+            ctx.graph._git_result = git
+        yield {"type": "output", "data": {
+            "commit": (git or {}).get("commit", ""), "branch": (git or {}).get("branch", ""),
+            "pushed": bool((git or {}).get("pushed"))}}

@@ -3,47 +3,232 @@
   "name": "Converse",
   "description": "Default conversation turn as a blueprint: compress history near the context limit, retrieve relevant memory, then run the agent with its full tool loop. Copy it to tweak the harness.",
   "nodes": [
-    {"id": "start", "type": "start", "position": {"x": -600, "y": 0},
-     "data": {"label": "Start"}},
-    {"id": "compress", "type": "compress_context", "position": {"x": -300, "y": 0},
-     "data": {"label": "Compress Context", "persist": true}},
-    {"id": "remember", "type": "remember_summary", "position": {"x": -300, "y": 170},
-     "data": {"label": "Remember Summary"}},
-    {"id": "turn", "type": "append", "position": {"x": -50, "y": 0},
-     "data": {"label": "Append Message"}},
-    {"id": "memory", "type": "retrieve_memory", "position": {"x": 250, "y": 0},
-     "data": {"label": "Retrieve Memory", "limit": "5"}},
-    {"id": "agent", "type": "agent_loop", "position": {"x": 550, "y": 0},
-     "data": {"label": "Agent + Tools", "persist": true}},
-    {"id": "output", "type": "output", "position": {"x": 850, "y": 0},
-     "data": {"label": "Output"}}
+    {
+      "id": "start",
+      "type": "start",
+      "position": {
+        "x": -600,
+        "y": 0
+      },
+      "data": {
+        "label": "Start"
+      }
+    },
+    {
+      "id": "compress",
+      "type": "compress_context",
+      "position": {
+        "x": -300,
+        "y": 0
+      },
+      "data": {
+        "label": "Compress Context",
+        "persist": true
+      }
+    },
+    {
+      "id": "remember",
+      "type": "remember_summary",
+      "position": {
+        "x": -300,
+        "y": 170
+      },
+      "data": {
+        "label": "Remember Summary"
+      }
+    },
+    {
+      "id": "turn",
+      "type": "append",
+      "position": {
+        "x": -50,
+        "y": 0
+      },
+      "data": {
+        "label": "Append Message"
+      }
+    },
+    {
+      "id": "memory",
+      "type": "retrieve_memory",
+      "position": {
+        "x": 250,
+        "y": 0
+      },
+      "data": {
+        "label": "Retrieve Memory",
+        "limit": "5"
+      }
+    },
+    {
+      "id": "agent",
+      "type": "agent_loop",
+      "position": {
+        "x": 550,
+        "y": 0
+      },
+      "data": {
+        "label": "Agent + Tools",
+        "persist": true
+      }
+    },
+    {
+      "id": "output",
+      "type": "output",
+      "position": {
+        "x": 850,
+        "y": 0
+      },
+      "data": {
+        "label": "Output"
+      }
+    },
+    {
+      "id": "on_task_end",
+      "type": "on_event",
+      "position": {
+        "x": -600,
+        "y": 320
+      },
+      "data": {
+        "label": "On Task End",
+        "event": "task.end",
+        "when": "ok"
+      }
+    },
+    {
+      "id": "commit",
+      "type": "git_commit_push",
+      "position": {
+        "x": -300,
+        "y": 320
+      },
+      "data": {
+        "label": "Commit & Push",
+        "push": true
+      }
+    }
   ],
   "edges": [
-    {"id": "e-start-compress", "source": "start", "target": "compress",
-     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
-    {"id": "e-compress-remember", "source": "compress", "target": "remember",
-     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
-    {"id": "e-remember-turn", "source": "remember", "target": "turn",
-     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
-    {"id": "e-memory-agent", "source": "memory", "target": "agent",
-     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
-    {"id": "e-agent-output", "source": "agent", "target": "output",
-     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
-    {"id": "e-turn-memory", "source": "turn", "target": "memory",
-     "sourceHandle": "exec_out", "targetHandle": "exec_in", "type": "exec"},
-    {"id": "d-start-agent", "source": "start", "target": "agent",
-     "sourceHandle": "data_agent", "targetHandle": "data_agent", "type": "data"},
-    {"id": "d-memory-agent", "source": "memory", "target": "agent",
-     "sourceHandle": "data_knowledge_context", "targetHandle": "data_knowledge_context", "type": "data"},
-    {"id": "d-start-compress", "source": "start", "target": "compress",
-     "sourceHandle": "data_history", "targetHandle": "data_conversation", "type": "data"},
-    {"id": "d-compress-remember", "source": "compress", "target": "remember",
-     "sourceHandle": "data_summary", "targetHandle": "data_summary", "type": "data"},
-    {"id": "d-compress-turn", "source": "compress", "target": "turn",
-     "sourceHandle": "data_context", "targetHandle": "data_a", "type": "data"},
-    {"id": "d-start-turn", "source": "start", "target": "turn",
-     "sourceHandle": "data_message", "targetHandle": "data_b", "type": "data"},
-    {"id": "d-turn-agent", "source": "turn", "target": "agent",
-     "sourceHandle": "data_result", "targetHandle": "data_history", "type": "data"}
+    {
+      "id": "e-start-compress",
+      "source": "start",
+      "target": "compress",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-compress-remember",
+      "source": "compress",
+      "target": "remember",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-remember-turn",
+      "source": "remember",
+      "target": "turn",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-memory-agent",
+      "source": "memory",
+      "target": "agent",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-agent-output",
+      "source": "agent",
+      "target": "output",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-turn-memory",
+      "source": "turn",
+      "target": "memory",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "d-start-agent",
+      "source": "start",
+      "target": "agent",
+      "sourceHandle": "data_agent",
+      "targetHandle": "data_agent",
+      "type": "data"
+    },
+    {
+      "id": "d-memory-agent",
+      "source": "memory",
+      "target": "agent",
+      "sourceHandle": "data_knowledge_context",
+      "targetHandle": "data_knowledge_context",
+      "type": "data"
+    },
+    {
+      "id": "d-start-compress",
+      "source": "start",
+      "target": "compress",
+      "sourceHandle": "data_history",
+      "targetHandle": "data_conversation",
+      "type": "data"
+    },
+    {
+      "id": "d-compress-remember",
+      "source": "compress",
+      "target": "remember",
+      "sourceHandle": "data_summary",
+      "targetHandle": "data_summary",
+      "type": "data"
+    },
+    {
+      "id": "d-compress-turn",
+      "source": "compress",
+      "target": "turn",
+      "sourceHandle": "data_context",
+      "targetHandle": "data_a",
+      "type": "data"
+    },
+    {
+      "id": "d-start-turn",
+      "source": "start",
+      "target": "turn",
+      "sourceHandle": "data_message",
+      "targetHandle": "data_b",
+      "type": "data"
+    },
+    {
+      "id": "d-turn-agent",
+      "source": "turn",
+      "target": "agent",
+      "sourceHandle": "data_result",
+      "targetHandle": "data_history",
+      "type": "data"
+    },
+    {
+      "id": "e-task-end-commit",
+      "source": "on_task_end",
+      "target": "commit",
+      "sourceHandle": "exec_out",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-task-end-worktree",
+      "source": "on_task_end",
+      "target": "commit",
+      "sourceHandle": "data_worktree",
+      "targetHandle": "data_worktree",
+      "type": "data"
+    }
   ]
 }

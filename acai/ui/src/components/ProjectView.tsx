@@ -5,7 +5,9 @@ import {
     Box, VStack, HStack, Text, Heading, Badge, IconButton, Spinner,
     Input, Button, NativeSelect, Textarea,
 } from '@chakra-ui/react';
-import { getProject, listTasks, createTask, getTaskTree, getTask, listAgents, updateProject, updateTask } from '../services/api';
+import { getProject, listTasks, createTicket, getTaskTree, getTask, listAgents, updateProject, updateTask, getProjectWorkflow, type ProjectWorkflow } from '../services/api';
+import TrackerPanel from './TrackerPanel';
+import ProjectWorkflowView from './ProjectWorkflowView';
 import { useAgentSocket } from '../contexts/WebSocketContext';
 import type { Project, Task, AgentDef } from '../services/types';
 import ChatPanel from './ChatPanel';
@@ -215,6 +217,12 @@ const STATUS_COLORS: Record<string, string> = {
     completed: 'green',
     failed: 'red',
     review: 'purple',
+    backlog: 'gray',
+    planning: 'orange',
+    reviewing: 'pink',
+    changes_requested: 'orange',
+    blocked: 'red',
+    done: 'green',
 };
 
 const COLUMNS = [
@@ -264,6 +272,16 @@ const KanbanCard = ({ task, onClick }: { task: Task; onClick?: () => void }) => 
                     <Badge colorScheme="red" fontSize="2xs" variant="outline">GPU</Badge>
                 )}
                 <Text fontSize="2xs" color="var(--text-muted)">P{task.priority}</Text>
+                {task.ext?.role && (
+                    <Badge colorScheme="cyan" fontSize="2xs" variant="subtle" title={task.ext?.claimed_by || ''}>
+                        {task.ext.role}
+                    </Badge>
+                )}
+                {task.ext?.pr_url && (
+                    <a href={task.ext.pr_url} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>
+                        <Badge colorScheme="green" fontSize="2xs" variant="outline">PR #{task.ext.pr_number}</Badge>
+                    </a>
+                )}
                 {task.retries > 0 && (
                     <Text fontSize="2xs" color="var(--text-secondary)">
                         retry {task.retries}/{task.max_retries}
@@ -320,6 +338,7 @@ interface TaskModalProps {
     agents: AgentDef[];
     project?: string;
     refinerAgent?: string;
+    workflow?: ProjectWorkflow | null;
     onUpdate: (id: string, patch: Partial<Task>) => Promise<void>;
     onClose: () => void;
 }
@@ -327,7 +346,8 @@ interface TaskModalProps {
 type EditingField = null | 'title' | 'status' | 'priority' | 'kind' | 'gpu'
     | 'description' | 'agent' | 'assigned_to' | 'max_retries' | 'depends_on' | 'spec';
 
-const TaskModal = ({ task, taskTree, agents, project, refinerAgent, onUpdate, onClose }: TaskModalProps) => {
+const TaskModal = ({ task, taskTree, agents, project, refinerAgent, workflow, onUpdate, onClose }: TaskModalProps) => {
+    const statusOptions = workflow ? Object.keys(workflow.states) : [...TASK_STATUSES];
     const [form, setForm] = useState({
         title: task.title,
         description: task.description || '',
@@ -347,6 +367,9 @@ const TaskModal = ({ task, taskTree, agents, project, refinerAgent, onUpdate, on
     const [taskConvId, setTaskConvId] = useState<string | null>(null);
     const [monitoring, setMonitoring] = useState(false);
     const [monitorAutoStart, setMonitorAutoStart] = useState(false);
+    // right panel: refine chat, or the conversation of the agent working the ticket
+    const [rightTab, setRightTab] = useState<'refine' | 'work'>(task.ext?.role ? 'work' : 'refine');
+    const [workViewKey, setWorkViewKey] = useState(0);
 
     useEffect(() => {
         setForm({
@@ -546,7 +569,7 @@ const TaskModal = ({ task, taskTree, agents, project, refinerAgent, onUpdate, on
                                             <NativeSelect.Field value={form.status}
                                                 onChange={e => { set('status', e.target.value); }}
                                                 onBlur={() => commit('status')} autoFocus {...inputStyle}>
-                                                {TASK_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
+                                                {statusOptions.map(s => <option key={s} value={s}>{s}</option>)}
                                             </NativeSelect.Field>
                                         </NativeSelect.Root>
                                     ) : (
@@ -707,6 +730,10 @@ const TaskModal = ({ task, taskTree, agents, project, refinerAgent, onUpdate, on
                                 </Box>
                             )}
 
+                            {workflow && project && (
+                                <TrackerPanel task={task} project={project} workflow={workflow} onRunRole={handleRun} onWatch={handleViewLogs} />
+                            )}
+
                             {/* Spec */}
                             <Field label="Spec">
                                 {editing === 'spec' ? (
@@ -794,27 +821,57 @@ const TaskModal = ({ task, taskTree, agents, project, refinerAgent, onUpdate, on
                     display="flex" flexDirection="column"
                     bg="var(--bg-page)"
                 >
-                    <Box px={4} py={4} borderBottom="1px solid" borderColor="var(--border-primary)">
-                        <Text fontSize="sm" fontWeight="semibold" color="var(--text-heading)">Refine Task</Text>
+                    <Box px={4} py={3} borderBottom="1px solid" borderColor="var(--border-primary)">
+                        <HStack gap={1}>
+                            <Button size="xs" variant={rightTab === 'refine' ? 'solid' : 'ghost'}
+                                onClick={() => setRightTab('refine')}>Refine Task</Button>
+                            <Button size="xs" variant={rightTab === 'work' ? 'solid' : 'ghost'}
+                                colorScheme={task.ext?.role ? 'cyan' : undefined}
+                                onClick={() => { setRightTab('work'); setWorkViewKey(k => k + 1); }}
+                                title="The conversation of the agent working this ticket (live while it runs)">
+                                {task.ext?.role ? `● ${task.ext.role} (live)` : 'Agent run'}
+                            </Button>
+                        </HStack>
                         <Text fontSize="2xs" color="var(--text-muted)" mt={1}>
-                            Chat with AI to refine this task. The current task info is shared as context.
+                            {rightTab === 'refine'
+                                ? 'Chat with AI to refine this task. The current task info is shared as context.'
+                                : 'What the agent working this ticket does: its conversation, followed live while a run is going (else the last run).'}
                         </Text>
                     </Box>
-                    <ChatPanel
-                        conversationId={taskConvId}
-                        onConversationCreated={setTaskConvId}
-                        project={project}
-                        taskId={task.id}
-                        refinerAgent={refinerAgent}
-                        compact
-                        placeholder={`Refine task "${form.title}"… (task context is included)`}
-                    />
+                    {rightTab === 'refine' ? (
+                        <ChatPanel
+                            conversationId={taskConvId}
+                            onConversationCreated={setTaskConvId}
+                            project={project}
+                            taskId={task.id}
+                            refinerAgent={refinerAgent}
+                            compact
+                            placeholder={`Refine task "${form.title}"… (task context is included)`}
+                        />
+                    ) : (
+                        <Box flex={1} minH={0} display="flex" flexDirection="column">
+                            <TaskMonitor key={`work-${workViewKey}`} task={task} initialStatus={task.status} autoStart={false} />
+                        </Box>
+                    )}
                 </Box>
             </HStack>
         </Box>,
         document.body,
     );
 };
+
+/* Board / Workflow switch of the project page */
+const ViewSwitch = ({ view, setView, workflowName }: {
+    view: 'board' | 'workflow'; setView: (v: 'board' | 'workflow') => void; workflowName?: string;
+}) => (
+    <HStack gap={0} mr={2} border="1px solid" borderColor="var(--border-secondary)" borderRadius="md" overflow="hidden">
+        <Button size="xs" borderRadius={0} variant={view === 'board' ? 'solid' : 'ghost'} onClick={() => setView('board')}>Board</Button>
+        <Button size="xs" borderRadius={0} variant={view === 'workflow' ? 'solid' : 'ghost'} onClick={() => setView('workflow')}
+            title="How agents work on this project's tickets">
+            Workflow{workflowName ? `: ${workflowName}` : ''}
+        </Button>
+    </HStack>
+);
 
 const ProjectView = () => {
     const { name } = useParams<{ name: string }>();
@@ -831,6 +888,17 @@ const ProjectView = () => {
     const [convId, setConvId] = useState<string | null>(null);
     const [editModalOpen, setEditModalOpen] = useState(false);
     const [agentChoices, setAgentChoices] = useState<AgentDef[]>([]);
+    const [workflow, setWorkflow] = useState<ProjectWorkflow | null>(null);
+    const view: 'board' | 'workflow' = searchParams.get('view') === 'workflow' ? 'workflow' : 'board';
+    const setView = (v: 'board' | 'workflow') => setSearchParams(prev => {
+        if (v === 'board') prev.delete('view'); else prev.set('view', v);
+        return prev;
+    }, { replace: true });
+
+    useEffect(() => {
+        if (!name) return;
+        getProjectWorkflow(name).then(setWorkflow).catch(() => setWorkflow(null));
+    }, [name]);
 
     useEffect(() => {
         if (!name) return;
@@ -865,11 +933,25 @@ const ProjectView = () => {
         }
     }, [wsTasks, isConnected, name]);
 
+    // Columns: the project workflow's states (in order), then any other status in use
+    const boardColumns = (() => {
+        if (!workflow) return COLUMNS;
+        const cols = Object.keys(workflow.states).map(k => ({
+            key: k, label: k.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()),
+        }));
+        const known = new Set(cols.map(c => c.key));
+        for (const t of tasks) {
+            if (!known.has(t.status)) { known.add(t.status); cols.push({ key: t.status, label: t.status }); }
+        }
+        return cols;
+    })();
+
     const handleCreateTask = async () => {
         const title = newTaskTitle.trim();
         if (!title || !name) return;
         try {
-            const task = await createTask(title, '', 0, name);
+            // a ticket of the project workflow: it starts in the workflow's start state
+            const task = await createTicket(name, title);
             setTasks(prev => [task, ...prev]);
             setNewTaskTitle('');
             setShowNewTask(false);
@@ -963,6 +1045,7 @@ const ProjectView = () => {
                     agents={agentChoices}
                     project={name}
                     refinerAgent={project.refiner || 'refiner'}
+                    workflow={workflow}
                     onUpdate={handleUpdateTask}
                     onClose={() => {
                         setSelectedTask(null);
@@ -974,9 +1057,24 @@ const ProjectView = () => {
 
             {/* Main: Kanban + Chat */}
             <HStack flex={1} minH={0} align="stretch" gap={0}>
-                {/* Kanban Board */}
+                {view === 'workflow' ? (
+                    <Box flex={1} minW={0} display="flex" flexDirection="column">
+                        <HStack px={4} pt={3} pb={2} gap={2}>
+                            <ViewSwitch view={view} setView={setView} workflowName={workflow?.name} />
+                        </HStack>
+                        <ProjectWorkflowView
+                            project={project}
+                            tasks={tasks}
+                            agents={agentChoices}
+                            onWorkflowChanged={setWorkflow}
+                            onProjectChanged={() => { if (name) getProject(name).then(setProject).catch(() => {}); }}
+                        />
+                    </Box>
+                ) : (
+                /* Kanban Board */
                 <Box flex={1} overflowX="auto" overflowY="hidden" display="flex" flexDirection="column">
                     <HStack px={4} pt={3} pb={1} gap={2}>
+                        <ViewSwitch view={view} setView={setView} workflowName={workflow?.name} />
                         {!showNewTask ? (
                             <Button size="xs" colorScheme="green" variant="outline" onClick={() => setShowNewTask(true)}>
                                 + New Task
@@ -1001,7 +1099,7 @@ const ProjectView = () => {
                     </HStack>
                     <Box flex={1} overflowX="auto" overflowY="hidden" p={4} pt={2}>
                         <HStack gap={3} align="flex-start" h="100%" minW="min-content">
-                            {COLUMNS.map(col => (
+                            {boardColumns.map(col => (
                                 <KanbanColumn
                                     key={col.key}
                                     label={col.label}
@@ -1013,6 +1111,7 @@ const ProjectView = () => {
                         </HStack>
                     </Box>
                 </Box>
+                )}
 
                 {/* Chat Panel */}
                 <Box

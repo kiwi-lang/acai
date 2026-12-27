@@ -87,10 +87,13 @@ def create_projects_router(deps: RouterDeps) -> APIRouter:
             return JSONResponse({"error": "not found"}, status_code=404)
         data = await _json_body(request)
         _STR_FIELDS = ("language", "template", "repo_url", "provider",
-                        "python_version", "venv_path", "refiner", "path")
+                        "python_version", "venv_path", "refiner", "path", "workflow",
+                       "checks")
         for key in _STR_FIELDS:
             if key in data:
                 setattr(proj, key, str(data[key] or "").strip())
+        if "auto_run" in data:
+            proj.auto_run = bool(data["auto_run"])
         projects.save(proj)
         return _project_json(proj)
 

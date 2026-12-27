@@ -110,6 +110,7 @@ export interface Task {
     agent: string;
     parent_task: string;
     root_task: string;
+    ext?: Record<string, any>;
 }
 
 export interface AgentEvent {
@@ -179,6 +180,12 @@ export interface Project {
     venv_path: string;
     /** Default agent slug for project chat (task refinement, etc.). */
     refiner?: string;
+    /** tracker workflow id ('project' = its own copy, '' = default rule) */
+    workflow?: string;
+    /** command that checks work in a clone (build + tests) */
+    checks?: string;
+    /** the server runs this project's ACAI roles by itself */
+    auto_run?: boolean;
     created_at: string;
 }
 

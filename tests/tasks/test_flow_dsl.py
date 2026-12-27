@@ -190,7 +190,7 @@ def test_detection_and_entry_points():
     spec = parse_python(src)
     assert to_python(spec) == src  # the stored source, as written
     spec.pop("source")
-    assert to_python(spec).startswith('"""Workflow in code form')
+    assert to_python(spec).startswith("from acai.tasks.flow import output, workflow\n")
 
 
 def test_parallel_falls_back_to_builder():
@@ -214,7 +214,7 @@ def test_goal_loop_source_matches_definition():
     assert not _errors(spec)
     code = decompile(saved)
     assert code is not None and "for rounds in loop(history" in code
-    assert "if 'DONE' in judge.text[:40]:\n            break" in code
+    assert "if \"DONE\" in judge.text[:40]:\n            break" in code
 
 
 # ---------------------------------------------------------------------------

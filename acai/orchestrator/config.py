@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextvars
 import os
+import re
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
@@ -251,7 +252,15 @@ class SandboxConfig:
             base_val = getattr(base, f.name)
             etype = type(base_val)
             if etype is list:
-                kwargs[f.name] = base_val
+                # lists (readonly_paths, writable_paths): the YAML list, or the
+                # env var ACAI_SANDBOX_<FIELD> split on commas / os.pathsep
+                raw = os.getenv(as_env_var(f"{prefix}.{f.name}"))
+                if raw is not None:
+                    kwargs[f.name] = [p for p in re.split(r"[,%s]" % re.escape(os.pathsep), raw) if p]
+                    continue
+                section = (config_global.get() or {}).get(prefix) or {}
+                val = section.get(f.name) if isinstance(section, dict) else None
+                kwargs[f.name] = list(val) if isinstance(val, (list, tuple)) else base_val
                 continue
             val = option(f"{prefix}.{f.name}", etype, base_val)
             kwargs[f.name] = val if val is not None else base_val

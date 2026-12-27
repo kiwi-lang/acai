@@ -1,0 +1,100 @@
+# Default workflow for work on a code base (a flat state machine: each state is
+# taken by at most one role, and the role's agent picks the next state).
+# An ACAI planner plans a ticket, an
+# ACAI solver implements it on a branch (build + tests checked by the project's
+# `checks` command, see the codebase-solve blueprint) and opens a pull request,
+# an outside reviewer (Claude Code through the tracker MCP, or a person in the
+# UI) approves or asks for changes.  Merging the PR stays with the maintainer.
+name: codebase
+description: Plan, implement on a branch with build and test checks, open a PR, review.
+default_state: backlog
+error_state: blocked
+states:
+  backlog:
+    description: New ticket, not planned yet
+  planning:
+    description: A planner is reading the code and writing the plan
+  ready:
+    description: Planned and actionable, waiting for a solver
+  in_progress:
+    description: A solver is implementing it on the ticket branch
+  review:
+    description: Pull request open, waiting for a reviewer
+  reviewing:
+    description: A reviewer is reading the pull request
+  changes_requested:
+    description: The review asked for changes, back to a solver
+  blocked:
+    description: Needs a person, a role failed or the ticket is not actionable
+  done:
+    description: Review approved, the maintainer merges the pull request
+    terminal: true
+  closed:
+    description: Will not be done
+    terminal: true
+roles:
+  refiner:
+    runner: external
+    takes: []
+    goal: |
+      Find pain points and areas of concern in the code base (crashes, missing tests,
+      portability, slow paths) and file them as backlog tickets (create_ticket), with
+      where the problem is and how to see it.
+  planner:
+    runner: acai
+    agent: planner
+    takes: [backlog]
+    working: planning
+    git: scratch
+    max_iterations: 60
+    goal: |
+      Decide how to make this ticket happen; do not implement it. Read the code the ticket
+      names (search first, then targeted reads) and reply with a plan another engineer can
+      follow: the files and functions to change, the approach, the tests to add or run,
+      and the risks. If the ticket is too big for one pull request, say how to split it
+      and plan the first part only. Then move it to ready; if it cannot be done (unclear,
+      or already fixed), say so plainly and move it to blocked.
+    next: ready
+  solver:
+    runner: acai
+    agent: coder
+    takes: [changes_requested, ready]   # reworks first
+    working: in_progress
+    git: branch
+    branch: acai/{id8}-{slug}
+    publish: pr
+    blueprint: codebase-solve
+    max_iterations: 150
+    goal: |
+      Implement the ticket, following the plan and the review notes in its history (the
+      latest review matters most). Keep the change focused on this ticket, add a test for
+      the behavior you change, and build and run the tests near your change before you
+      finish. Commit with a message that says what and why; never commit build output.
+      Move it to review when it is done, to blocked when you cannot finish it.
+    next: review
+  reviewer:
+    runner: external
+    model: claude
+    takes: [review]
+    working: reviewing
+    goal: |
+      Review the ticket's pull request: read its diff and the ticket with its history and
+      CI checks. Check that it does what the ticket asks, is tested, and breaks nothing.
+      Approve (done), or request changes (changes_requested) with specific, actionable
+      notes (file, line, what to change). Send it to blocked only when the approach is
+      wrong; say why.
+  triage:
+    runner: external
+    takes: [blocked]
+    working: blocked
+    goal: |
+      Decide what happens to a blocked ticket: read its history, then retry it (ready),
+      send it back to planning with a note on what was unclear (backlog), or close it
+      (closed).
+layout:
+  entry: {x: 0, y: 40}
+  role:planner: {x: 380, y: 0}
+  role:solver: {x: 380, y: 190}
+  role:reviewer: {x: 380, y: 380}
+  role:triage: {x: 380, y: 570}
+  role:refiner: {x: 380, y: 760}

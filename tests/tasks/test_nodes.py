@@ -893,11 +893,12 @@ def _loop_graph(graph=None):
                  "_hooked_llm_call", "ask_user", "run_tool_round",
                  "_parallel_calls", "parallel_safe", "take_steering", "_run_batches",
                  "plan_tool_batches", "file_targets", "_tool_def", "start_early",
-                 "_take_early", "cancel_early", "_hook_ctx"):
+                 "_take_early", "cancel_early", "_hook_ctx", "_with_events"):
         setattr(graph, name, types.MethodType(getattr(TaskGraph, name), graph))
     graph._agent_hooks = None
     graph._early = {}
     graph._early_hooks = None
+    graph._event_hook = None
     graph.tool_registry = None
     graph._error_event = types.MethodType(TaskGraph._error_event, graph)
     graph.conversation = ""

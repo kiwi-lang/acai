@@ -1,0 +1,35 @@
+# One ACAI coder solves ready tickets on a branch and pushes it; someone reviews.
+name: simple
+description: An ACAI coder solves ready tickets on a branch; someone reviews.
+default_state: pending
+error_state: failed
+states:
+  pending:
+    description: New ticket
+  ready:
+    description: Ready to be worked on
+  in_progress: {}
+  review:
+    description: Work done, waiting for a review
+  changes_requested: {}
+  completed:
+    terminal: true
+  failed:
+    terminal: true
+roles:
+  solver:
+    runner: acai
+    agent: coder
+    takes: [changes_requested, ready]   # reworks first
+    working: in_progress
+    git: branch
+    publish: push
+    goal: Implement the ticket and commit the change, then move it to review.
+    next: review
+  reviewer:
+    runner: external
+    takes: [review]
+    working: review
+    goal: |
+      Review the branch of the ticket: move it to completed, to changes_requested with
+      notes, or to failed.

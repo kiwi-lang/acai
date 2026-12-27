@@ -71,12 +71,13 @@ import type { AgentDef, Provider } from '../services/types';
 import AgentEditModal, { agentDefToForm, emptyForm as agentEmptyForm, DEFAULT_TEMPLATE } from './AgentEditModal';
 import SkillEditModal, { type SkillFormData } from './SkillEditModal';
 import ChatPanel from './ChatPanel';
+import CodeEditor from './CodeEditor';
 
 /* ================================================================== */
 /*  Palette — Blender-inspired industrial colors                       */
 /* ================================================================== */
 
-const C = {
+export const C = {
   bg:        '#1d1d1d',
   node:      '#2d2d2d',
   header:    '#333',
@@ -259,8 +260,8 @@ const edgeTypes: EdgeTypes = {
 /*  Shared NodeShell — two-column layout (Inputs | Outputs)            */
 /* ================================================================== */
 
-const HEADER_H = 22;
-const EXEC_ROW_H = 22;
+export const HEADER_H = 22;
+export const EXEC_ROW_H = 22;
 const DATA_ROW_H = 22;
 const DATA_FIELD_ROW_H = 44;
 
@@ -504,8 +505,10 @@ function NodeShell({ def, selected, connectedHandles, data, onUpdate, pinWidgets
   const leftW = hasLeft ? colWidth(leftPins, leftHasField) : 0;
   const rightW = hasRight ? colWidth(rightPins, rightHasWidget) : 0;
   const varName = String(data.name || '');
+  const eventName = String(data.event || '');
   const title = def.type === 'set_variable' ? `Set ${varName || 'variable'}`
-    : def.type === 'get_variable' ? (varName || 'Get variable') : def.label;
+    : def.type === 'get_variable' ? (varName || 'Get variable')
+    : def.type === 'on_event' ? `On ${eventName || 'event'}` : def.label;
   const headerW = title.length * 6.5 + 20;
   const totalW = Math.max(leftW + rightW + (hasBothCols ? 1 : 0), headerW);
 
@@ -661,7 +664,7 @@ function NodeShell({ def, selected, connectedHandles, data, onUpdate, pinWidgets
 /*  PinHandle — handle + visual shape at node edge                     */
 /* ================================================================== */
 
-function PinHandle({ pin, side, top, isConnected }: {
+export function PinHandle({ pin, side, top, isConnected }: {
   pin: PinDef; side: 'left' | 'right'; top: number; isConnected: boolean;
 }) {
   const isExec = pin.kind === 'exec';
@@ -819,6 +822,55 @@ function GenericNode(typeName: string) {
   };
   Comp.displayName = typeName;
   return Comp;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Loop Start — add / remove loop variables on the node itself        */
+/* ------------------------------------------------------------------ */
+
+function LoopVarsEditor({ data, onUpdate }: { data: Record<string, unknown>; onUpdate: NodeDataUpdater }) {
+  const vars = loopVarList(data.vars);
+  const [draft, setDraft] = useState('');
+  const name = draft.trim();
+  const invalid = !!name && (loopVarList([name]).length === 0 || vars.includes(name));
+  const add = () => {
+    if (!name || invalid) return;
+    onUpdate?.({ ...data, vars: [...vars, name] });
+    setDraft('');
+  };
+  return (
+    <div className="nodrag" style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center', maxWidth: 260 }}>
+      {vars.map(v => (
+        <span key={v} style={{
+          display: 'inline-flex', alignItems: 'center', gap: 3, padding: '1px 2px 1px 6px', fontSize: 10,
+          fontFamily: 'monospace', color: C.text, background: '#2a2a2a', border: `1px solid ${C.border}`, borderRadius: 3,
+        }}>
+          {v}
+          <button type="button" title={`Remove ${v} (its wires too)`}
+            onClick={() => onUpdate?.({ ...data, vars: vars.filter(x => x !== v) })}
+            style={{ background: 'none', border: 'none', color: C.muted, cursor: 'pointer', padding: '0 3px', fontSize: 11 }}>
+            ×
+          </button>
+        </span>
+      ))}
+      <input value={draft} placeholder="+ variable" spellCheck={false}
+        title={invalid ? 'A new Python name (not index, iterations or continue)' : 'Enter adds it here and on the Loop End'}
+        onChange={e => setDraft(e.target.value)} onBlur={add}
+        onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); add(); } if (e.key === 'Escape') setDraft(''); }}
+        style={{ ...outputFieldStyle, width: 90, fontFamily: 'monospace', borderColor: invalid ? C.red : C.border }} />
+    </div>
+  );
+}
+
+function LoopStartNode({ data, selected }: NodeProps) {
+  const def = _nodeDefMap['loop_start'];
+  if (!def) return null;
+  const props = nodeProps(data);
+  return (
+    <NodeShell def={def} selected={selected} {...props}>
+      <LoopVarsEditor data={data} onUpdate={props.onUpdate} />
+    </NodeShell>
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -1065,6 +1117,7 @@ function buildNodeTypes(): NodeTypes {
     simple_agent: AgentNodeComponent('simple_agent'),
     background_agent: AgentNodeComponent('background_agent'),
     reply_type: ReplyTypeNodeComponent,
+    loop_start: LoopStartNode,
     read_reply: ReadReplyNodeComponent,
     skill_call: ToolNodeComponent('skill_call'),
     tool_call: ToolNodeComponent('tool_call'),
@@ -1259,6 +1312,35 @@ function expressionNames(expr: string): string[] {
   return out;
 }
 
+const JINJA_WORDS = new Set(['if', 'elif', 'else', 'endif', 'for', 'endfor', 'in', 'not', 'and', 'or', 'is',
+  'set', 'endset', 'with', 'endwith', 'macro', 'endmacro', 'call', 'endcall', 'filter', 'endfilter', 'raw',
+  'endraw', 'block', 'endblock', 'include', 'import', 'from', 'as', 'recursive', 'true', 'false', 'none',
+  'True', 'False', 'None', 'loop', 'range', 'dict', 'lipsum', 'cycler', 'joiner', 'namespace']);
+/** Names the Template node's own pins use: they cannot be variables. */
+const TEMPLATE_RESERVED = new Set(['text', 'message', 'role', 'template']);
+
+/* Variables a Jinja template reads (its input pins); the server has the exact rule. */
+function templateNames(src: string): string[] {
+  const blocks = Array.from(String(src || '').matchAll(/\{\{([\s\S]*?)\}\}|\{%([\s\S]*?)%\}/g))
+    .map(m => (m[1] ?? m[2] ?? '').replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g, '""'));
+  const local = new Set<string>();
+  for (const b of blocks) {
+    const set = b.match(/^\s*-?\s*set\s+([A-Za-z_]\w*)/);
+    if (set) local.add(set[1]);
+    const loop = b.match(/^\s*-?\s*for\s+([\w\s,]+?)\s+in\b/);
+    if (loop) loop[1].split(',').forEach(x => local.add(x.trim()));
+  }
+  const out: string[] = [];
+  for (const b of blocks) {
+    for (const m of b.matchAll(/([.|]\s*)?\b([A-Za-z_]\w*)\b(\s*=(?!=))?/g)) {
+      const name = m[2];
+      if (m[1] || m[3] || JINJA_WORDS.has(name) || local.has(name) || out.includes(name)) continue;
+      out.push(name);
+    }
+  }
+  return out.filter(n => !TEMPLATE_RESERVED.has(n));
+}
+
 function loopVarList(v: unknown): string[] {
   return (Array.isArray(v) ? v.map(String) : String(v || '').split(/[\s,]+/))
     .map(x => x.trim()).filter(x => /^[A-Za-z_]\w*$/.test(x) && !['index', 'iterations', 'continue'].includes(x));
@@ -1315,6 +1397,20 @@ const PropPanel: FC<PropPanelProps> = ({ node, onUpdate, onDelete }) => {
           {field('Prompt Template', 'prompt_template', { placeholder: '{{context}}', rows: 4 })}
         </>
       )}
+      {ntype === 'template' && (
+        <div style={{ marginBottom: 8 }}>
+          <div style={{ fontSize: 14, color: C.muted, marginBottom: 2 }}>Template (Jinja)</div>
+          <Box h="220px" border={`1px solid ${C.border}`} borderRadius="3px" overflow="hidden">
+            <CodeEditor value={String((data as any).template || '')} language="jinja" theme="acai-dark"
+              minHeight="220px" onChange={v => onUpdate(node.id, { ...data, template: v })} />
+          </Box>
+          <Text fontSize="13px" color={C.muted} mt={1}>
+            Each variable becomes an input pin: {'{{ name }}'}, {'{% for m in history %}'}…,
+            {' {{ history | transcript }}'} (messages as text), {'{{ data | json }}'}.
+            text, message, role and template are the node's own pins.
+          </Text>
+        </div>
+      )}
       {ntype === 'tool' && (
         <>
           {field('Tool Name', 'tool', { placeholder: 'e.g. web.search' })}
@@ -1359,6 +1455,33 @@ const PropPanel: FC<PropPanelProps> = ({ node, onUpdate, onDelete }) => {
           </Text>
         </>
       )}
+      {ntype === 'on_event' && (() => {
+        const ev = String((data as any).event || '');
+        const sel = (label: string, key: string, options: string[], fallback = '') => (
+          <div style={{ marginBottom: 8 }}>
+            <div style={{ fontSize: 14, color: C.muted, marginBottom: 2 }}>{label}</div>
+            <select value={String((data as any)[key] || fallback)}
+              onChange={e => onUpdate(node.id, { ...data, [key]: e.target.value })}
+              style={{ width: '100%', background: '#222', color: '#ddd', border: `1px solid ${C.border}`, borderRadius: 4, padding: '4px 6px', fontSize: 12 }}>
+              {options.map(o => <option key={o} value={o}>{o || '(choose)'}</option>)}
+            </select>
+          </div>
+        );
+        return (
+          <>
+            {sel('Event', 'event', ['', ...Object.keys(EVENTS)])}
+            {ev && <Text fontSize="13px" color={C.muted} mb={2}>{EVENTS[ev]?.help}</Text>}
+            {ev.startsWith('tool.') && field('Tools (globs, | separated)', 'tool', { placeholder: 'filesystem_write_*|filesystem_edit_*', mono: true })}
+            {ev.startsWith('tool.') && field('Paths (globs)', 'path', { placeholder: '*.py|*.ts', mono: true })}
+            {ev === 'node.error' && field('Nodes (id or type globs)', 'node', { placeholder: 'agent_loop|agent', mono: true })}
+            {(ev.endsWith('.end') || ev === 'tool.after') && sel('When', 'when', ['any', 'ok', 'error'], 'any')}
+            <Text fontSize="13px" color={C.muted}>
+              A second entry point: the chain wired from here runs each time the event happens during this workflow's run.
+              End it with a Hook Return to change the step. Handlers fire no events themselves.
+            </Text>
+          </>
+        );
+      })()}
       {(ntype === 'set_variable' || ntype === 'get_variable') && (
         <>
           {field('Variable name', 'name', { placeholder: 'history', mono: true })}
@@ -1378,7 +1501,8 @@ const PropPanel: FC<PropPanelProps> = ({ node, onUpdate, onDelete }) => {
           {field('Max iterations', 'max_iterations', { placeholder: '10' })}
           <Text fontSize="13px" color={C.muted}>
             Each variable has a start value (left) and its current value (right). Its Loop End sets the next
-            values; while continue is true the body runs again.
+            values; while continue is true the body runs again. Add or remove variables here or on the node;
+            the Loop End follows.
           </Text>
         </>
       )}
@@ -1444,7 +1568,20 @@ function settingsPins(data: Record<string, unknown>): PinDef[] {
 
 /** Nodes the run settings do not apply to (run by the executor itself). */
 const NO_RUN_SETTINGS = new Set(['start', 'output', 'for_each', 'parallel', 'parallel_for_each',
-  'loop_start', 'loop_end', 'expression', 'set_variable', 'get_variable']);
+  'loop_start', 'loop_end', 'expression', 'set_variable', 'get_variable', 'on_event']);
+
+/** Events an Event node handles: its output pins (mirrors acai/tasks/events.py EVENTS). */
+const EVENTS: Record<string, { pins: [string, string][]; help: string }> = {
+  'workflow.start': { pins: [['message', 'string']], help: 'Before the first node' },
+  'workflow.end': { pins: [['text', 'string'], ['ok', 'bool'], ['error', 'string']], help: 'After the last node (ok is false when the run failed)' },
+  'task.start': { pins: [['task_id', 'string'], ['title', 'string'], ['project', 'string'], ['worktree', 'string'], ['branch', 'string']], help: 'Before the first node of a task run' },
+  'task.end': { pins: [['task_id', 'string'], ['title', 'string'], ['project', 'string'], ['worktree', 'string'], ['branch', 'string'], ['text', 'string'], ['ok', 'bool'], ['error', 'string']], help: 'After a task run. Having one replaces the built-in commit & push' },
+  'tool.before': { pins: [['tool', 'string'], ['args', 'json'], ['path', 'string'], ['call', 'json']], help: 'Before a tool runs. A Hook Return can allow / skip / deny / ask, or give new args' },
+  'tool.after': { pins: [['tool', 'string'], ['args', 'json'], ['path', 'string'], ['call', 'json'], ['result', 'string'], ['ok', 'bool']], help: 'After a tool ran. A Hook Return can give a new result' },
+  'llm.before': { pins: [['messages', 'message_list'], ['payload', 'json']], help: 'Before a model call. A Hook Return can give new messages' },
+  'llm.after': { pins: [['text', 'string'], ['tool_calls', 'json']], help: 'After a model reply. A Hook Return can change text / tool_calls' },
+  'node.error': { pins: [['node_id', 'string'], ['node_type', 'string'], ['error', 'string'], ['attempt', 'int']], help: "A node failed after its own retries. A Hook Return can retry (on provider, after delay s), continue or stop" },
+};
 
 /* ================================================================== */
 /*  Connection validation                                              */
@@ -1679,10 +1816,30 @@ const WorkflowEditor: FC = () => {
 
   const updateNodeData = useCallback(
     (id: string, data: Record<string, unknown>) => {
-      setNodes(nds => nds.map(n => (n.id === id ? { ...n, data } : n)));
+      setNodes(nds => {
+        // A loop variable removed from a Loop Start: drop the wires on its pins,
+        // on the start and on its Loop End(s).
+        const prev = nds.find(n => n.id === id);
+        if (prev?.type === 'loop_start') {
+          const keep = new Set(loopVarList(data.vars));
+          const gone = loopVarList((prev.data as any)?.vars).filter(v => !keep.has(v));
+          if (gone.length) {
+            const starts = nds.filter(x => x.type === 'loop_start');
+            const ends = new Set(nds.filter(x => x.type === 'loop_end' && (
+              String((x.data as any)?.loop || '') === id
+              || (!(x.data as any)?.loop && starts.length === 1))).map(x => x.id));
+            const own = (nodeId: string) => nodeId === id || ends.has(nodeId);
+            const handles = new Set(gone.flatMap(v => [`data_init_${v}`, `data_${v}`, `data_next_${v}`]));
+            setEdges(eds => eds.filter(e => !(
+              (own(e.source) && handles.has(String(e.sourceHandle || '')))
+              || (own(e.target) && handles.has(String(e.targetHandle || ''))))));
+          }
+        }
+        return nds.map(n => (n.id === id ? { ...n, data } : n));
+      });
       setSelectedNode(prev => (prev && prev.id === id ? { ...prev, data } : prev));
     },
-    [setNodes],
+    [setNodes, setEdges],
   );
 
   const nodeTimings = useMemo(() => {
@@ -1824,6 +1981,9 @@ const WorkflowEditor: FC = () => {
         dataPin(`data_next_${v}`, `${v} (next)`, 'left', types[v]),
         dataPin(`data_${v}`, v, 'right', types[v])]);
     }
+    if (type === 'on_event') {
+      return (EVENTS[String(data.event || '')]?.pins || []).map(([n, t]) => dataPin(`data_${n}`, n, 'right', t));
+    }
     if (type === 'set_variable' || type === 'get_variable') {
       const name = String(data.name || '');
       const t = name ? variableType(name, depth) : 'any';
@@ -1831,6 +1991,9 @@ const WorkflowEditor: FC = () => {
     }
     if (type === 'expression') {
       return expressionNames(String(data.expression || '')).map(v => dataPin(`data_${v}`, v, 'left'));
+    }
+    if (type === 'template') {
+      return templateNames(String(data.template || '')).map(v => dataPin(`data_${v}`, v, 'left'));
     }
     if (type === 'parallel') {
       let count = Number(data.branches) || 2;
@@ -2060,6 +2223,7 @@ const WorkflowEditor: FC = () => {
     if (type === 'agent' || type === 'agent_call' || type === 'simple_agent' || type === 'background_agent') defaultData.agent = 'default';
     if (type === 'condition') defaultData.expression = 'True';
     if (type === 'expression') defaultData.expression = '';
+    if (type === 'template') defaultData.template = 'Answer {{ question }}';
     if (type === 'loop_start') {
       // a Loop Start comes with its Loop End
       const startId = nid();
@@ -2107,7 +2271,9 @@ const WorkflowEditor: FC = () => {
     name: workflowName,
     description: workflowDesc,
     nodes: nodes.map(n => ({
-      id: n.id, type: n.type || 'agent', position: n.position,
+      // whole pixels: sub-pixel drag positions mean nothing and clutter the Python form
+      id: n.id, type: n.type || 'agent',
+      position: n.position ? { x: Math.round(n.position.x), y: Math.round(n.position.y) } : n.position,
       data: Object.fromEntries(Object.entries(n.data || {}).filter(([k]) => !k.startsWith('_'))),
     })),
     edges: edges.map(e => ({
@@ -2650,28 +2816,17 @@ const WorkflowEditor: FC = () => {
                 {codeError && (
                   <Text fontSize="12px" color={C.red} mb={1} whiteSpace="pre-wrap">{codeError}</Text>
                 )}
-                <textarea
-                  value={codeText}
-                  spellCheck={false}
-                  onChange={e => { setCodeText(e.target.value); setCodeDirty(true); }}
-                  onKeyDown={e => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); applyCode(); }
-                    if (e.key === 'Tab') {
-                      e.preventDefault();
-                      const t = e.currentTarget;
-                      const { selectionStart: a, selectionEnd: b } = t;
-                      const v = t.value.slice(0, a) + '    ' + t.value.slice(b);
-                      setCodeText(v); setCodeDirty(true);
-                      requestAnimationFrame(() => { t.selectionStart = t.selectionEnd = a + 4; });
-                    }
-                  }}
-                  style={{
-                    flex: 1, width: '100%', resize: 'none', background: '#141414', color: C.text,
-                    border: `1px solid ${C.border}`, borderRadius: 3, padding: 8,
-                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12,
-                    lineHeight: 1.45, whiteSpace: 'pre', overflow: 'auto', outline: 'none',
-                  }}
-                />
+                <Box flex={1} minH={0} border={`1px solid ${C.border}`} borderRadius="3px" overflow="hidden"
+                  className="nodrag nowheel nopan">
+                  <CodeEditor
+                    value={codeText}
+                    language="python"
+                    theme="acai-dark"
+                    minHeight="100%"
+                    onChange={v => { setCodeText(v); setCodeDirty(true); }}
+                    onSubmit={applyCode}
+                  />
+                </Box>
                 <Text fontSize="11px" color={C.muted} mt={1}>
                   Ctrl+Enter applies. Export / import files: acai workflow export|import.
                 </Text>

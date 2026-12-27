@@ -444,6 +444,11 @@ class TaskGraph:
         self._early: dict[str, tuple[str, str, asyncio.Task]] = {}
         #: (hooks, hook context) consulted before an early start; None: no early starts
         self._early_hooks: tuple | None = None
+        #: the running workflow's Event handlers (:mod:`acai.tasks.events`) and
+        #: their tool / llm hook, added to every agent loop and tool call
+        self._events: Any = None
+        self._event_hook: LoopHooks | None = None
+        self._git_result: dict | None = None
         #: Token / cost totals of this graph's LLM calls (for status footers, budgets).
         self.usage: dict = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
         #: Answers given while the run was parked, by question id (``"*"``: the
@@ -633,8 +638,10 @@ class TaskGraph:
             self._agent_uses_sandbox = bool(
                 agent_def and agent_def.uses_sandbox
             )
+            # a task run may raise the agent's cap (workflow role max_iterations)
             self._agent_max_iterations = (
-                getattr(agent_def, "max_iterations", 0) or _MAX_TOOL_ROUNDS
+                int((work or {}).get("max_iterations") or 0)
+                or getattr(agent_def, "max_iterations", 0) or _MAX_TOOL_ROUNDS
             )
 
             self._agent_scope = (agent_def.scope if agent_def else "global") or "global"
@@ -1120,8 +1127,10 @@ class TaskGraph:
             self.tracker.push(self.stream_id, ev)
         return ev
 
-    async def _finalize_git(self, work: dict) -> dict | None:
-        """Auto-commit and push when the task has a worktree.
+    async def _finalize_git(self, work: dict, *, message: str = "",
+                            push: bool = True) -> dict | None:
+        """Auto-commit (and push, unless *push* is false) when the task has a
+        worktree.  *message* replaces the default ``<title>\n\nTask: <id>``.
 
         Returns a summary dict on success, ``None`` when skipped.
         Errors are logged but never propagated — git failures must
@@ -1148,7 +1157,7 @@ class TaskGraph:
 
             title = work.get("title", "agent work")
             task_id = work.get("task_id", "")
-            msg = f"{title}\n\nTask: {task_id}" if task_id else title
+            msg = message or (f"{title}\n\nTask: {task_id}" if task_id else title)
 
             commit = subprocess.run(
                 ["git", "commit", "-m", msg],
@@ -1165,18 +1174,26 @@ class TaskGraph:
                 cwd=wt, capture_output=True, text=True, timeout=5,
             )
             branch_name = branch.stdout.strip()
+            head = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=wt, capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
 
-            push = subprocess.run(
-                ["git", "push", "-u", "origin", branch_name],
-                cwd=wt, capture_output=True, text=True, timeout=60,
-            )
-            if push.returncode != 0:
-                log.warning("git push failed: %s", push.stderr.strip())
+            pushed = False
+            if push:
+                pushed_run = subprocess.run(
+                    ["git", "push", "-u", "origin", branch_name],
+                    cwd=wt, capture_output=True, text=True, timeout=60,
+                )
+                pushed = pushed_run.returncode == 0
+                if not pushed:
+                    log.warning("git push failed: %s", pushed_run.stderr.strip())
 
             result = {
                 "committed": True,
                 "branch": branch_name,
-                "pushed": push.returncode == 0,
+                "commit": head,
+                "pushed": pushed,
             }
             self.audit.record("git.finalize", phase="finalize", **result)
             return result
@@ -1691,7 +1708,7 @@ class TaskGraph:
             hooks = getattr(self, "_agent_hooks", None)
         if not isinstance(hooks, LoopHooks):
             hooks = None
-        hooks = with_loop_guard(hooks)
+        hooks = self._with_events(with_loop_guard(hooks))
         hctx = HookContext(graph=self, agent=str(payload.get("agent", "")),
                            conversation=self.conversation)
         if hooks:
@@ -1720,6 +1737,18 @@ class TaskGraph:
             await hooks.after_agent_loop(hctx, result)
             for ev in self._drain_hook_events(hctx, persist):
                 yield ev
+
+    def _with_events(self, hooks: LoopHooks | None) -> LoopHooks | None:
+        """*hooks* plus the running workflow's tool / llm Event handlers (once)."""
+        eh = getattr(self, "_event_hook", None)
+        if eh is None:
+            return hooks
+        if hooks is None:
+            return HookChain([eh])
+        members = list(hooks.hooks) if isinstance(hooks, HookChain) else [hooks]
+        if eh in members:
+            return hooks
+        return HookChain([*members, eh])
 
     def _drain_hook_events(self, hctx: HookContext, persist: bool = True) -> list[dict]:
         """Take the events hooks queued on *hctx* (pushed to the tracker when persisting)."""
@@ -2002,6 +2031,7 @@ class TaskGraph:
         alone, in order.  *on_done(outcome)* is called in call order once a
         call (or its batch) finished.  *kwargs* go to :meth:`execute_tool_call`.
         """
+        kwargs["hooks"] = self._with_events(kwargs.get("hooks"))
         batches = (self.plan_tool_batches(calls, kwargs.get("hooks"), kwargs.get("hook_ctx"))
                    if parallel is not False else [[c] for c in calls])
         try:
@@ -2210,6 +2240,7 @@ class TaskGraph:
         user (so a disconnect can resume).
         """
         conversation = self.conversation if persist else ""
+        hooks = self._with_events(hooks)
 
         def _name(base: str) -> str:
             return f"{event_prefix}_{base}" if event_prefix else base

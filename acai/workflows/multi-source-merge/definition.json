@@ -56,7 +56,7 @@
       "id": "research_msg",
       "type": "append",
       "position": {
-        "x": 655.0,
+        "x": 655,
         "y": 420
       },
       "data": {

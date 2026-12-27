@@ -43,7 +43,7 @@
       "id": "plan_msg",
       "type": "append",
       "position": {
-        "x": 625.0,
+        "x": 625,
         "y": 220
       },
       "data": {
@@ -67,7 +67,7 @@
       "id": "code_msg",
       "type": "append",
       "position": {
-        "x": 855.0,
+        "x": 855,
         "y": 220
       },
       "data": {

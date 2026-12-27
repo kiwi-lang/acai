@@ -1,0 +1,427 @@
+{
+  "id": "per-call-tools",
+  "name": "Per-Call Tool Loop",
+  "description": "An agent loop that decides about every tool call: Split Tool Calls → For Each call → Approve Tool Call (saved rules, then ask before risky tools) → Run Tool Call, or the denial as the answer → Tool Round Messages builds the next round's messages. Change the body of the For Each to skip, replace or reroute calls.",
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start",
+      "position": {
+        "x": 50,
+        "y": 100
+      },
+      "data": {
+        "max_steps": 800
+      }
+    },
+    {
+      "id": "turn",
+      "type": "append",
+      "position": {
+        "x": 330,
+        "y": 100
+      },
+      "data": {
+        "label": "Append Message"
+      }
+    },
+    {
+      "id": "rounds",
+      "type": "loop_start",
+      "position": {
+        "x": 610,
+        "y": 100
+      },
+      "data": {
+        "vars": [
+          "messages"
+        ],
+        "max_iterations": 20,
+        "label": "Agent Loop (at most 20 rounds)"
+      }
+    },
+    {
+      "id": "rounds_end",
+      "type": "loop_end",
+      "position": {
+        "x": 3410,
+        "y": 100
+      },
+      "data": {
+        "loop": "rounds",
+        "label": "Next Round"
+      }
+    },
+    {
+      "id": "trim",
+      "type": "trim_context",
+      "position": {
+        "x": 890,
+        "y": 300
+      },
+      "data": {
+        "keep_last": 60
+      }
+    },
+    {
+      "id": "call",
+      "type": "agent_call",
+      "position": {
+        "x": 1170,
+        "y": 300
+      },
+      "data": {}
+    },
+    {
+      "id": "acc",
+      "type": "accumulate",
+      "position": {
+        "x": 1450,
+        "y": 300
+      },
+      "data": {}
+    },
+    {
+      "id": "has",
+      "type": "has_tool_calls",
+      "position": {
+        "x": 1730,
+        "y": 300
+      },
+      "data": {}
+    },
+    {
+      "id": "split",
+      "type": "split_tool_calls",
+      "position": {
+        "x": 2010,
+        "y": 300
+      },
+      "data": {}
+    },
+    {
+      "id": "item",
+      "type": "for_each",
+      "position": {
+        "x": 2290,
+        "y": 300
+      },
+      "data": {
+        "label": "For Each Call"
+      }
+    },
+    {
+      "id": "gate",
+      "type": "approve_tool_call",
+      "position": {
+        "x": 2570,
+        "y": 500
+      },
+      "data": {
+        "approval": "risky"
+      }
+    },
+    {
+      "id": "run",
+      "type": "run_tool_call",
+      "position": {
+        "x": 2850,
+        "y": 500
+      },
+      "data": {}
+    },
+    {
+      "id": "tools",
+      "type": "tool_round_messages",
+      "position": {
+        "x": 3130,
+        "y": 300
+      },
+      "data": {}
+    },
+    {
+      "id": "output",
+      "type": "output",
+      "position": {
+        "x": 3690,
+        "y": 100
+      },
+      "data": {}
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-start.data_history-turn.data_a",
+      "source": "start",
+      "sourceHandle": "data_history",
+      "target": "turn",
+      "targetHandle": "data_a",
+      "type": "data"
+    },
+    {
+      "id": "e-start.data_message-turn.data_b",
+      "source": "start",
+      "sourceHandle": "data_message",
+      "target": "turn",
+      "targetHandle": "data_b",
+      "type": "data"
+    },
+    {
+      "id": "e-start.exec_out-turn.exec_in",
+      "source": "start",
+      "sourceHandle": "exec_out",
+      "target": "turn",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-turn.data_result-rounds.data_init_messages",
+      "source": "turn",
+      "sourceHandle": "data_result",
+      "target": "rounds",
+      "targetHandle": "data_init_messages",
+      "type": "data"
+    },
+    {
+      "id": "e-turn.exec_out-rounds.exec_in",
+      "source": "turn",
+      "sourceHandle": "exec_out",
+      "target": "rounds",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-rounds.data_messages-trim.data_messages",
+      "source": "rounds",
+      "sourceHandle": "data_messages",
+      "target": "trim",
+      "targetHandle": "data_messages",
+      "type": "data"
+    },
+    {
+      "id": "e-rounds.exec_body-trim.exec_in",
+      "source": "rounds",
+      "sourceHandle": "exec_body",
+      "target": "trim",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-start.data_agent-call.data_agent",
+      "source": "start",
+      "sourceHandle": "data_agent",
+      "target": "call",
+      "targetHandle": "data_agent",
+      "type": "data"
+    },
+    {
+      "id": "e-trim.data_messages_out-call.data_context",
+      "source": "trim",
+      "sourceHandle": "data_messages_out",
+      "target": "call",
+      "targetHandle": "data_context",
+      "type": "data"
+    },
+    {
+      "id": "e-trim.exec_out-call.exec_in",
+      "source": "trim",
+      "sourceHandle": "exec_out",
+      "target": "call",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-call.data_stream-acc.data_stream",
+      "source": "call",
+      "sourceHandle": "data_stream",
+      "target": "acc",
+      "targetHandle": "data_stream",
+      "type": "data"
+    },
+    {
+      "id": "e-call.exec_out-acc.exec_in",
+      "source": "call",
+      "sourceHandle": "exec_out",
+      "target": "acc",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-acc.data_tool_calls-has.data_tool_calls",
+      "source": "acc",
+      "sourceHandle": "data_tool_calls",
+      "target": "has",
+      "targetHandle": "data_tool_calls",
+      "type": "data"
+    },
+    {
+      "id": "e-acc.exec_out-has.exec_in",
+      "source": "acc",
+      "sourceHandle": "exec_out",
+      "target": "has",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-acc.data_tool_calls-split.data_tool_calls",
+      "source": "acc",
+      "sourceHandle": "data_tool_calls",
+      "target": "split",
+      "targetHandle": "data_tool_calls",
+      "type": "data"
+    },
+    {
+      "id": "e-acc.data_text-split.data_text",
+      "source": "acc",
+      "sourceHandle": "data_text",
+      "target": "split",
+      "targetHandle": "data_text",
+      "type": "data"
+    },
+    {
+      "id": "e-has.exec_yes-split.exec_in",
+      "source": "has",
+      "sourceHandle": "exec_yes",
+      "target": "split",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-split.data_calls-item.data_array",
+      "source": "split",
+      "sourceHandle": "data_calls",
+      "target": "item",
+      "targetHandle": "data_array",
+      "type": "data"
+    },
+    {
+      "id": "e-split.exec_out-item.exec_in",
+      "source": "split",
+      "sourceHandle": "exec_out",
+      "target": "item",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-item.data_item-gate.data_call",
+      "source": "item",
+      "sourceHandle": "data_item",
+      "target": "gate",
+      "targetHandle": "data_call",
+      "type": "data"
+    },
+    {
+      "id": "e-item.exec_body-gate.exec_in",
+      "source": "item",
+      "sourceHandle": "exec_body",
+      "target": "gate",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-gate.data_call_out-run.data_call",
+      "source": "gate",
+      "sourceHandle": "data_call_out",
+      "target": "run",
+      "targetHandle": "data_call",
+      "type": "data"
+    },
+    {
+      "id": "e-gate.exec_run-run.exec_in",
+      "source": "gate",
+      "sourceHandle": "exec_run",
+      "target": "run",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-run.data_message-item.data_result",
+      "source": "run",
+      "sourceHandle": "data_message",
+      "target": "item",
+      "targetHandle": "data_result",
+      "type": "data"
+    },
+    {
+      "id": "e-gate.data_message-item.data_result",
+      "source": "gate",
+      "sourceHandle": "data_message",
+      "target": "item",
+      "targetHandle": "data_result",
+      "type": "data"
+    },
+    {
+      "id": "e-trim.data_messages_out-tools.data_messages",
+      "source": "trim",
+      "sourceHandle": "data_messages_out",
+      "target": "tools",
+      "targetHandle": "data_messages",
+      "type": "data"
+    },
+    {
+      "id": "e-acc.data_text-tools.data_text",
+      "source": "acc",
+      "sourceHandle": "data_text",
+      "target": "tools",
+      "targetHandle": "data_text",
+      "type": "data"
+    },
+    {
+      "id": "e-acc.data_tool_calls-tools.data_tool_calls",
+      "source": "acc",
+      "sourceHandle": "data_tool_calls",
+      "target": "tools",
+      "targetHandle": "data_tool_calls",
+      "type": "data"
+    },
+    {
+      "id": "e-item.data_results-tools.data_results",
+      "source": "item",
+      "sourceHandle": "data_results",
+      "target": "tools",
+      "targetHandle": "data_results",
+      "type": "data"
+    },
+    {
+      "id": "e-item.exec_then-tools.exec_in",
+      "source": "item",
+      "sourceHandle": "exec_then",
+      "target": "tools",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-tools.data_messages_out-rounds_end.data_next_messages",
+      "source": "tools",
+      "sourceHandle": "data_messages_out",
+      "target": "rounds_end",
+      "targetHandle": "data_next_messages",
+      "type": "data"
+    },
+    {
+      "id": "e-tools.exec_out-rounds_end.exec_in",
+      "source": "tools",
+      "sourceHandle": "exec_out",
+      "target": "rounds_end",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e-has.exec_no-rounds_end.exec_break",
+      "source": "has",
+      "sourceHandle": "exec_no",
+      "target": "rounds_end",
+      "targetHandle": "exec_break",
+      "type": "exec"
+    },
+    {
+      "id": "e-rounds_end.exec_out-output.exec_in",
+      "source": "rounds_end",
+      "sourceHandle": "exec_out",
+      "target": "output",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    }
+  ],
+  "source": "\"\"\"Per-call tool loop: the Custom Agent Loop with each tool call handled on its own.\n\nThe source of definition.json, in code form (see acai.tasks.flow_dsl).\nRegenerate the graph with ``acai workflow import --file workflow.py --id per-call-tools``\n(run from /opt/acai).\n\"\"\"\n\nfrom acai.tasks.flow import (\n    accumulate,\n    agent_call,\n    append,\n    approve_tool_call,\n    collect,\n    each,\n    has_tool_calls,\n    loop,\n    output,\n    run_tool_call,\n    split_tool_calls,\n    tool_round_messages,\n    trim_context,\n    workflow,\n)\n\nDESCRIPTION = (\n    \"An agent loop that decides about every tool call: Split Tool Calls → For \"\n    \"Each call → Approve Tool Call (saved rules, then ask before risky tools) → \"\n    \"Run Tool Call, or the denial as the answer → Tool Round Messages builds the \"\n    \"next round's messages. Change the body of the For Each to skip, replace or \"\n    \"reroute calls.\"\n)\n\n\n@workflow(\n    \"per-call-tools\",\n    name=\"Per-Call Tool Loop\",\n    description=DESCRIPTION,\n    start={\"max_steps\": 800},\n)\ndef per_call_tools(start):\n    turn = append(a=start.history, b=start.message, label=\"Append Message\")\n    messages = turn.result\n    for rounds in loop(\n        messages,\n        max_iterations=20,\n        label=\"Agent Loop (at most 20 rounds)\",\n        end_label=\"Next Round\",\n    ):\n        trim = trim_context(messages=messages, keep_last=60)\n        call = agent_call(agent=start.agent, context=trim.messages_out)\n        acc = accumulate(stream=call.stream)\n        if has := has_tool_calls(tool_calls=acc.tool_calls):\n            split = split_tool_calls(tool_calls=acc.tool_calls, text=acc.text)\n            for item in each(split.calls, label=\"For Each Call\"):\n                if gate := approve_tool_call(call=item, approval=\"risky\"):\n                    run = run_tool_call(call=gate.call_out)\n                    message = run.message\n                else:\n                    message = gate.message\n                collect(message)\n            tools = tool_round_messages(\n                messages=trim.messages_out,\n                text=acc.text,\n                tool_calls=acc.tool_calls,\n                results=item.results,\n            )\n            messages = tools.messages_out\n            continue\n        break\n    end = output()\n\n\nLAYOUT = {\n    \"start\": (50, 100),\n    \"turn\": (330, 100),\n    \"rounds\": (610, 100),\n    \"trim\": (890, 300),\n    \"call\": (1170, 300),\n    \"acc\": (1450, 300),\n    \"has\": (1730, 300),\n    \"split\": (2010, 300),\n    \"item\": (2290, 300),\n    \"gate\": (2570, 500),\n    \"run\": (2850, 500),\n    \"tools\": (3130, 300),\n    \"end\": (3690, 100),\n    \"rounds_end\": (3410, 100),\n}\n\n\n# node ids in the graph (the editor's), by name in this code\nIDS = {\n    \"end\": \"output\",\n}\n"
+}

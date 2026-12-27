@@ -28,6 +28,14 @@ class Project:
     python_version: str = "3.12"
     venv_path: str = ".venv"
     refiner: str = "refiner"
+    #: tracker workflow: a library id, "project" (its own workflow.yaml) or ""
+    #: (its own when it has one, else "codebase"); see acai/tracker/workflow.py
+    workflow: str = ""
+    #: command that checks work in a clone (build + tests), for workflow roles
+    checks: str = ""
+    #: the server claims and runs tickets for this project's ACAI roles
+    #: (acai/tracker/dispatch.py); off: only ``acai tracker agent`` runs them
+    auto_run: bool = False
     created_at: str = ""
 
     def __post_init__(self):

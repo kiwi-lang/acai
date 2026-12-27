@@ -37,6 +37,16 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def _dir_identity(path: str) -> tuple[int, int] | None:
+    """(device, inode) of *path*: tells a recreated directory from the one
+    a sandbox mounted, at the same path."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 class SandboxProxy:
     """Manages a sandbox and proxies qualifying tool calls to it.
 
@@ -63,6 +73,7 @@ class SandboxProxy:
         self._sandbox: Sandbox | None = None
         self._effective_config: SandboxConfig | None = None
         self._active_project: str | None = None
+        self._active_ident: tuple[int, int] | None = None
 
     @property
     def running(self) -> bool:
@@ -98,9 +109,16 @@ class SandboxProxy:
             return
 
         project_path = self._resolve_project_path(ctx)
+        ident = _dir_identity(project_path)
 
         if self.running and self._active_project == project_path:
-            return
+            if self._active_ident is None or ident is None or ident == self._active_ident:
+                return
+            # same path, new directory (a task clone deleted and cloned
+            # again): the container's bind mount still shows the old,
+            # deleted one, so every write would fail
+            log.info("project dir %s was recreated, recycling sandbox", project_path)
+            self.stop()
 
         if self.running and self._active_project != project_path:
             log.info(
@@ -126,6 +144,7 @@ class SandboxProxy:
             agent_name=agent_name,
         )
         self._active_project = project_path
+        self._active_ident = ident
 
     def stop(self) -> None:
         if self._sandbox is not None:
@@ -133,6 +152,7 @@ class SandboxProxy:
             self._sandbox = None
             self._effective_config = None
             self._active_project = None
+            self._active_ident = None
 
     def should_proxy(self, tool_name: str, ctx: dict | None = None) -> bool:
         """True when the tool should be forwarded to a sandbox.
@@ -192,11 +212,18 @@ class SandboxProxy:
                 payload["context"] = fwd_ctx
 
         log.info("proxying %s → sandbox at %s", tool_name, ep)
+        # a tool's own timeout (shell run/bash) may exceed the default cap
+        total = 300.0
+        for key in ("timeout", "timeout_s"):
+            try:
+                total = max(total, float((args or {}).get(key) or 0) + 30)
+            except (TypeError, ValueError):
+                pass
 
         async def _relay():
             try:
                 async with aiohttp.ClientSession() as session:
-                    async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=300)) as resp:
+                    async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=total)) as resp:
                         if resp.status != 200:
                             body = await resp.text()
                             log.error("sandbox returned %s for %s: %s", resp.status, tool_name, body[:500])

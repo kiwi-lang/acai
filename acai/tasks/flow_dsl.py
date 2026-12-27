@@ -168,6 +168,7 @@ class _Compiler:
         self.edges: list[dict] = []
         self.consts: dict[str, Any] = {}
         self.layout: dict[str, Any] = {}
+        self.ids: dict[str, str] = {}
         self.meta: dict[str, Any] = {}
         self.ifs = 0
         self.loops: list[_LoopCtx] = []
@@ -232,6 +233,11 @@ class _Compiler:
                     if not isinstance(value, dict):
                         raise self.fail(s, "LAYOUT must be a dict {node: (x, y)}")
                     self.layout = value
+                elif name == "IDS":
+                    if not (isinstance(value, dict) and all(
+                            isinstance(k, str) and isinstance(v, str) for k, v in value.items())):
+                        raise self.fail(s, "IDS must be a dict {name: node id}")
+                    self.ids = value
                 else:
                     self.consts[name] = value
                 continue
@@ -240,7 +246,7 @@ class _Compiler:
                     raise self.fail(s, "one @workflow function per file")
                 fn = s
                 continue
-            raise self.fail(s, "at module level only imports, constants, LAYOUT and the "
+            raise self.fail(s, "at module level only imports, constants, LAYOUT, IDS and the "
                                "@workflow function are allowed")
         if fn is None:
             raise CodeError("no @workflow function")
@@ -444,6 +450,9 @@ class _Compiler:
                 raise self.fail(where, f"{self.nodes[nid]['type']} has no input {key!r}; "
                                        f"inputs: {names}")
             handle = f"data_{key}"
+            if any(p.id == handle for p in pins):  # an output of the node, not an input
+                raise self.fail(where, f"{key!r} is an output of {self.nodes[nid]['type']}, "
+                                       "not an input: rename the variable")
         v = self.value(expr, env, f"{nid}_{key}")
         self.wire_value(v, nid, handle, key, where)
 
@@ -592,6 +601,8 @@ class _Compiler:
                 and registry.get(test.func.id) is not None:
             nid = self.new_id(name or test.func.id)
             self.node_call_branching(nid, test, env)
+            if name is not None:  # its outputs: ``if (g := node(...)): run(x=g.out)``
+                env[name] = _NodeVal(nid, test.func.id)
         else:
             if name is None:
                 self.ifs += 1
@@ -830,9 +841,40 @@ def compile_code(source: str, base: dict | None = None) -> dict:
         raise CodeError(f"syntax error: {exc.msg}", exc.lineno) from None
     c = _Compiler()
     spec = c.module(tree)
-    reuse_base(spec, base, set(c.layout))
+    ids = getattr(c, "ids", None) or {}
+    laid_out = set(c.layout)
+    if ids:
+        spec = rename_nodes(spec, ids)
+        laid_out = {ids.get(n, n) for n in laid_out}
+    reuse_base(spec, base, laid_out)
     spec["source"] = source
     return spec
+
+
+def rename_nodes(spec: dict, names: dict[str, str]) -> dict:
+    """*spec* with node ids renamed (``names``: old -> new) in nodes, edges
+    and the node references in node data (a Loop End's ``loop``)."""
+    if not names:
+        return spec
+    out = dict(spec)
+    nodes = []
+    for n in spec.get("nodes") or []:
+        n = {**n, "id": names.get(n["id"], n["id"])}
+        data = n.get("data")
+        if isinstance(data, dict) and isinstance(data.get("loop"), str) and data["loop"] in names:
+            n["data"] = {**data, "loop": names[data["loop"]]}
+        nodes.append(n)
+    out["nodes"] = nodes
+    edges = []
+    for e in spec.get("edges") or []:
+        src, tgt = e.get("source"), e.get("target")
+        new = {**e, "source": names.get(src, src), "target": names.get(tgt, tgt)}
+        sh, th = e.get("sourceHandle"), e.get("targetHandle")
+        if e.get("id") == f"e-{src}.{sh}-{tgt}.{th}":  # an id made from the ends: follow them
+            new["id"] = f"e-{new['source']}.{sh}-{new['target']}.{th}"
+        edges.append(new)
+    out["edges"] = edges
+    return out
 
 
 # ----------------------------------------------------------------------
@@ -872,6 +914,7 @@ class _Decompiler:
         self.consts: dict[str, str] = {}
         self.hints = _Hints()
         self.ifs = 0
+        self._phis: dict[tuple[str, str], tuple[str, list[tuple[str, str]]]] | None = None
         self.loop_stack: list[dict] = []
         self.ends_of: dict[str, str] = {}
         for n in self.nodes.values():
@@ -1045,6 +1088,10 @@ class _Decompiler:
             name = _short(e.get("targetHandle", ""))
             if name in skip_pins:
                 continue
+            phi = self.phis.get((nid, e.get("targetHandle", "")))
+            if phi is not None:
+                wired[name] = ast.Name(phi[0])
+                continue
             if name in wired or not name.isidentifier() or keyword.iskeyword(name) or name == "data":
                 raise _Unstructured(f"input {name} of {nid}")
             wired[name] = self.render_ref(e["source"], e.get("sourceHandle", ""), out, indent, nid, name)
@@ -1055,9 +1102,14 @@ class _Decompiler:
         order = [_short(p.id) for p in self.pins(nid) if p.kind == "data" and p.side == "left"]
         for name in sorted(wired, key=lambda x: order.index(x) if x in order else 999):
             args.append(f"{name}={ast.unparse(wired[name])}")
+        from acai.tasks.dsl import without_default_label
+
+        data = without_default_label(n.get("type"), {k: v for k, v in data.items()
+                                                     if k not in odd})
+        if "label" in data:  # the label reads best last
+            data = {**{k: v for k, v in data.items() if k != "label"}, "label": data["label"]}
         for k, v in data.items():
-            if k not in odd:
-                args.append(f"{k}={self.lit(v, indent, f'{nid}_{k}')}")
+            args.append(f"{k}={self.lit(v, indent, f'{nid}_{k}')}")
         if odd:
             args.append(f"data={_lit(odd, indent)}")
         return args
@@ -1066,7 +1118,7 @@ class _Decompiler:
         """A literal; a long text becomes a module constant named after *hint*
         (or the name the stored source gave it)."""
         known = self.hints.consts.get(value) if isinstance(value, str) else None
-        if not known and not (isinstance(value, str) and (len(value) > 160 or value.count("\n") > 2)):
+        if not known and not (isinstance(value, str) and (len(value) > 90 or "\n" in value)):
             return _lit(value, indent)
         for name, text in self.consts.items():
             if text == value:
@@ -1081,6 +1133,50 @@ class _Decompiler:
             name = f"{base}_{i}"
         self.consts[name] = value
         return name
+
+    # -- merged values ----------------------------------------------
+    @property
+    def phis(self) -> dict[tuple[str, str], tuple[str, list[tuple[str, str]]]]:
+        """Inputs fed from several places (one per branch of an if): a
+        variable each branch sets, ``(target, pin) -> (name, sources)``.
+        ``x = a.out`` in one branch and ``x = b.out`` in the other give the
+        input both edges when it reads ``x``."""
+        if self._phis is None:
+            self._phis = {}
+            used = set(self.nodes)
+            for tgt, edges in self.data_in.items():
+                by_pin: dict[str, list[tuple[str, str]]] = {}
+                for e in edges:
+                    by_pin.setdefault(e.get("targetHandle", ""), []).append(
+                        (e["source"], e.get("sourceHandle", "")))
+                for pin, srcs in by_pin.items():
+                    if len(srcs) < 2:
+                        continue
+                    outs = {_short(h) for _, h in srcs}
+                    base = outs.pop() if len(outs) == 1 else _short(pin)
+                    name, i = base, 1
+                    while name in used or _bad_name(name) or name in self.consts:
+                        i += 1
+                        name = f"{base}_{i}"
+                    used.add(name)
+                    self._phis[(tgt, pin)] = (name, srcs)
+        return self._phis
+
+    def phi_sets(self, nid: str, branches: list[tuple[list, set, str]], sub: str) -> None:
+        """End each branch of the if *nid* that goes on past it with the
+        merged values it provides (see :attr:`phis`)."""
+        for name, srcs in self.phis.values():
+            picks = []
+            for _body, seen, status in branches:
+                mine = [(s, h) for s, h in srcs if s in seen]
+                if not mine:
+                    mine = [(s, h) for s, h in srcs if s == nid]
+                picks.append(mine if status != "term" else [])
+            if len({m[0] for m in picks if len(m) == 1}) < 2:
+                continue  # not merged here (an inner if did it, or no branch has one)
+            for (body, _seen, _status), mine in zip(branches, picks):
+                if len(mine) == 1 and _short(mine[0][1]).isidentifier():
+                    body.append(f"{sub}{name} = {mine[0][0]}.{_short(mine[0][1])}")
 
     # -- statements ---------------------------------------------------
     def node_stmt(self, nid: str, out: list, indent: str) -> None:
@@ -1209,6 +1305,8 @@ class _Decompiler:
         inner_tail = "return" if join else tail
         plain = (n.get("type") == "condition" and data.get("expression") == "value"
                  and set(data) <= {"expression"} and nid == f"if_{self.ifs + 1}")
+        walrus: tuple[str, list[str]] | None = None
+        negate = False
         if plain:
             self.ifs += 1
             vals = [e for e in self.data_in.get(nid, []) if e.get("targetHandle") == "data_value"]
@@ -1216,19 +1314,31 @@ class _Decompiler:
                 raise _Unstructured("condition value")
             test = ast.unparse(self.render_ref(vals[0]["source"], vals[0].get("sourceHandle", ""),
                                                out, indent, nid, "value"))
-        elif n.get("type") == "condition":
-            test = f"({nid} := {_call_line('check', self.call_args(nid, out, indent), indent).strip()})"
-        else:
-            test = f"({nid} := {_call_line(n['type'], self.call_args(nid, out, indent), indent).strip()})"
+        else:  # ``if name := node(...):``, laid out once the line is known
+            fn = "check" if n.get("type") == "condition" else n["type"]
+            walrus = (f"{nid} := {fn}", self.call_args(nid, out, indent))
+            test = ""
         body_y: list[str] = []
         body_n: list[str] = []
         sub = indent + "    "
+        seen0 = set(self.visited)
         st_y = self.seq(y_t, y_h, body_y, sub, inner_stops, inner_tail)
+        seen1 = set(self.visited)
         st_n = self.seq(n_t, n_h, body_n, sub, inner_stops, inner_tail)
+        if self.phis:
+            self.phi_sets(nid, [(body_y, seen1 - seen0, st_y),
+                                (body_n, set(self.visited) - seen1, st_n)], sub)
         if not body_y and body_n:
-            test = test[4:] if plain and test.startswith("not ") else f"not {test}"
+            negate = True
             body_y, body_n, st_y, st_n = body_n, body_y, st_n, st_y
-        out.append(f"{indent}if {test}:")
+        if walrus is not None:
+            head, args = walrus
+            out.append(_call_line(f"{indent}if not ({head}" if negate else f"{indent}if {head}",
+                                  args, indent, "):" if negate else ":"))
+        else:
+            if negate:
+                test = test[4:] if plain and test.startswith("not ") else f"not {test}"
+            out.append(f"{indent}if {test}:")
         out.extend(body_y or [f"{sub}pass"])
         if body_n and st_y == "term" and join is None:
             # the body leaves (break / continue / return): the rest follows unindented
@@ -1298,7 +1408,7 @@ class _Decompiler:
             th = e.get("targetHandle", "")
             if not (th.startswith("data_next_") and th[10:] in vars_):
                 raise _Unstructured(f"Loop End input {th}")
-        out.append(_call_line(f"{indent}for {sid} in loop", args, indent) + ":")
+        out.append(_call_line(f"{indent}for {sid} in loop", args, indent, ":"))
         body: list[str] = []
         sub = indent + "    "
         L = {"start": sid, "end": eid, "vars": vars_}
@@ -1320,7 +1430,9 @@ class _Decompiler:
         data = dict(n.get("data") or {})
         arr = [e for e in self.data_in.get(nid, []) if e.get("targetHandle") == "data_array"]
         res = [e for e in self.data_in.get(nid, []) if e.get("targetHandle") == "data_result"]
-        if len(arr) > 1 or len(res) > 1 or len(self.data_in.get(nid, [])) != len(arr) + len(res):
+        merged = self.phis.get((nid, "data_result")) if len(res) > 1 else None
+        if len(arr) > 1 or (len(res) > 1 and merged is None) \
+                or len(self.data_in.get(nid, [])) != len(arr) + len(res):
             raise _Unstructured("for each inputs")
         if arr:
             args.append(ast.unparse(self.render_ref(arr[0]["source"], arr[0].get("sourceHandle", ""),
@@ -1329,14 +1441,16 @@ class _Decompiler:
             if not k.isidentifier() or k == "data":
                 raise _Unstructured("for each data")
             args.append(f"{k}={_lit(v, indent)}")
-        out.append(_call_line(f"{indent}for {nid} in each", args, indent) + ":")
+        out.append(_call_line(f"{indent}for {nid} in each", args, indent, ":"))
         body: list[str] = []
         sub = indent + "    "
         b_t, b_h = self.next_of(nid, "exec_body")
         self.loop_stack.append({"start": nid, "end": "", "vars": []})
         try:
             self.seq(b_t, b_h, body, sub, set(), "end")
-            if res:
+            if merged is not None:
+                body.append(f"{sub}collect({merged[0]})")
+            elif res:
                 val = self.render_ref(res[0]["source"], res[0].get("sourceHandle", ""), body, sub,
                                       nid, "result")
                 body.append(f"{sub}collect({ast.unparse(val)})")
@@ -1382,18 +1496,25 @@ class _Decompiler:
             if not k.isidentifier() or k in ("start",):
                 raise _Unstructured("odd meta")
             meta_args.append(f"{k}={_lit(v, '')}")
-        sdata = starts[0].get("data") or {}
+        desc = self.spec.get("description") or ""
+        # a long one-line description reads better wrapped, as a constant
+        long_desc = bool(desc) and "\n" not in desc and len(desc) > 88
+        if long_desc:
+            meta_args.append(f"description={self.lit(desc, '', 'DESCRIPTION')}")
+        from acai.tasks.dsl import without_default_label
+
+        sdata = without_default_label("start", starts[0].get("data") or {})
         if sdata:
             meta_args.append(f"start={_lit(sdata, '')}")
-        doc = self.hints.doc if self.hints.doc is not None else "Workflow in code form (see acai.tasks.flow_dsl)."
-        lines = [_docstring(doc), "from acai.tasks.flow import *"]
+        lines = [_IMPORTS_MARK]
+        if self.hints.doc is not None:  # the stored source's module docstring
+            lines = [_docstring(self.hints.doc), "", _IMPORTS_MARK]
         for name, text in self.consts.items():
-            lines += ["", f"{name} = {_text_literal(text)}"]
+            lines += ["", f"{name} = {_text_literal(text, len(name) + 3)}"]
         lines += ["", ""]
         lines.append(_call_line("@workflow", meta_args, ""))
         lines.append(f"def {_fn_name(self.spec.get('id', 'workflow'))}({sid}):")
-        desc = self.spec.get("description") or ""
-        if desc:
+        if desc and not long_desc:
             lines.append(f"    {_docstring(desc)}")
         lines.extend(body or ["    pass"])
         # in code order (Start, then as the statements use them)
@@ -1407,7 +1528,27 @@ class _Decompiler:
             for nid, p in layout.items():
                 lines.append(f"    {_lit(nid, '')}: ({_num(p.get('x', 0))}, {_num(p.get('y', 0))}),")
             lines.append("}")
-        return "\n".join(lines) + "\n"
+        return _with_imports("\n".join(lines) + "\n")
+
+
+_IMPORTS_MARK = "from acai.tasks.flow import __IMPORTS__"
+
+
+def _with_imports(source: str) -> str:
+    """*source* with the import line listing the flow names it calls."""
+    import acai.tasks.flow as flow
+
+    exported = set(flow.__all__)
+    tree = ast.parse(source)
+    used = sorted({n.func.id for n in ast.walk(tree)
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                   and n.func.id in exported})
+    line = f"from acai.tasks.flow import {', '.join(used)}"
+    if len(line) > 100:
+        line = "from acai.tasks.flow import (\n" + "".join(f"    {u},\n" for u in used) + ")"
+    from acai.tasks.dsl import prefer_double_quotes
+
+    return prefer_double_quotes(source.replace(_IMPORTS_MARK, line, 1))
 
 
 def _loop_vars(node: dict) -> list[str]:
@@ -1417,6 +1558,58 @@ def _loop_vars(node: dict) -> list[str]:
 
 def _parse(text: str) -> ast.expr:
     return ast.parse(text, mode="eval").body
+
+
+#: ids the editor makes (``n_<counter>_<time>``): no meaning, renamed in code
+_AUTO_ID = re.compile(r"^n_\d+_[0-9a-z]{5,}$")
+_RESERVED = {"LAYOUT", "IDS", "value", "start", "self"}
+
+
+def _bad_name(nid: str) -> bool:
+    return (not nid.isidentifier() or keyword.iskeyword(nid) or nid in SPECIAL
+            or nid in SAFE_FUNCTIONS or nid in _RESERVED or nid.startswith("_")
+            or registry.get(nid) is not None or bool(_AUTO_ID.match(nid))
+            or nid in ("True", "False", "None") or nid in _BUILTINS)
+
+
+_BUILTINS = frozenset(dir(__import__("builtins")))
+
+
+def readable_names(spec: dict) -> dict[str, str]:
+    """Code names for nodes whose id makes a poor (or no) Python name:
+    ``{old id: new name}``.  Names come from the node's label, else its type;
+    they never shadow a node function (``append = append(...)``) or a
+    builtin, and are unique.  The Start node becomes ``start``."""
+    nodes = spec.get("nodes") or []
+    taken = {n["id"] for n in nodes if not _bad_name(n["id"])}
+    out: dict[str, str] = {}
+    for n in nodes:
+        nid, ntype = n["id"], str(n.get("type") or "node")
+        if ntype == "start":
+            if nid != "start" and "start" not in taken:
+                out[nid] = "start"
+                taken.add("start")
+            continue
+        if not _bad_name(nid) or ntype in ("set_variable", "get_variable") and nid.isidentifier() \
+                and not _AUTO_ID.match(nid) and not keyword.iskeyword(nid):
+            continue
+        nt = registry.get(ntype)
+        label = str((n.get("data") or {}).get("label") or "")
+        generic = not label or label == getattr(nt, "label", None)
+        base = re.sub(r"[^0-9a-zA-Z]+", "_", ntype if generic else label).strip("_").lower()[:32]
+        base = base or "node"
+        if base == "output":
+            base = "end"
+        if base[0].isdigit():
+            base = "n_" + base
+        i = 0 if not _bad_name(base) else 1
+        name = base if i == 0 else f"{base}_{i}"
+        while name in taken or _bad_name(name):
+            i += 1
+            name = f"{base}_{i}"
+        taken.add(name)
+        out[nid] = name
+    return out
 
 
 def _num(v: Any) -> Any:
@@ -1430,12 +1623,40 @@ def _lit(value: Any, indent: str) -> str:
     return _literal(value, len(indent) + 4)
 
 
-def _text_literal(text: str) -> str:
-    """A long text as source: a triple-quoted block when that is exact."""
+def _text_literal(text: str, lead: int = 0) -> str:
+    """A long text as source, after *lead* columns of its line: one line is
+    a plain string, wrapped at spaces into adjacent strings (same text) when
+    it does not fit in 100 columns; several lines are a triple-quoted block
+    when that is exact."""
+    if "\n" not in text:
+        one = _lit(text, "")
+        if lead + len(one) <= 100:
+            return one
+        if 4 + len(one) <= 100:  # on a line of its own, as ruff puts it
+            return f"(\n    {one}\n)"
+        pieces = _wrap_pieces(text, 76)
+        if len(pieces) > 1:
+            return "(\n" + "".join(f"    {_lit(p, '')}\n" for p in pieces) + ")"
+        return one
     if '"""' not in text and "\\" not in text and not text.endswith('"') \
             and all(c == "\n" or c.isprintable() for c in text):
         return '"""' + text + '"""'
     return "(\n" + "".join(f"    {_lit(line, '')}\n" for line in text.splitlines(keepends=True)) + ")"
+
+
+def _wrap_pieces(text: str, width: int) -> list[str]:
+    """*text* cut after spaces into pieces of about *width* chars; joined
+    back they are *text* exactly."""
+    pieces: list[str] = []
+    cur = ""
+    for word in re.findall(r"\S+\s*|\s+", text):
+        if cur and len(cur) + len(word.rstrip()) > width:
+            pieces.append(cur)
+            cur = ""
+        cur += word
+    if cur:
+        pieces.append(cur)
+    return pieces
 
 
 def _docstring(text: str) -> str:
@@ -1451,12 +1672,14 @@ def _fn_name(wf_id: str) -> str:
     return name
 
 
-def _call_line(head: str, args: list[str], indent: str) -> str:
-    one = f"{head}({', '.join(args)})"
+def _call_line(head: str, args: list[str], indent: str, tail: str = "") -> str:
+    """``head(args)tail`` on one line when it fits in 100 columns, else one
+    argument a line with a trailing comma (which ruff keeps as it is)."""
+    one = f"{head}({', '.join(args)}){tail}"
     if len(one) <= 100 and "\n" not in one:
         return one
     pad = indent + "    "
-    return head + "(\n" + "".join(f"{pad}{a},\n" for a in args) + indent + ")"
+    return head + "(\n" + "".join(f"{pad}{a},\n" for a in args) + indent + ")" + tail
 
 
 def _dedent(lines: list[str]) -> list[str]:
@@ -1482,12 +1705,16 @@ def decompile(spec: dict) -> str | None:
 
     stored = spec.get("source") if isinstance(spec.get("source"), str) else ""
     hints = _hints(stored) if stored and is_code_form(stored) else _Hints()
+    names = readable_names(spec)
     try:
-        d = _Decompiler(spec)
+        d = _Decompiler(rename_nodes(spec, names))
         d.hints = hints
         source = d.module()
     except (_Unstructured, KeyError, ValueError, SyntaxError):
         return None
+    if names:
+        source += "\n\n# node ids in the graph (the editor's), by name in this code\nIDS = {\n" + "".join(
+            f"    {_lit(new, '')}: {_lit(old, '')},\n" for old, new in names.items()) + "}\n"
     a = normalize_spec(_strip_positions(spec, spec))
 
     def same(code: str) -> bool:
@@ -1649,6 +1876,14 @@ def _with_layout(source: str, spec: dict) -> str:
     """*source* with its LAYOUT replaced by the positions in *spec*."""
     tree = ast.parse(source)
     lines = source.splitlines()
+    code_name: dict[str, str] = {}  # graph id -> name in the code (IDS)
+    for s in tree.body:
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 \
+                and isinstance(s.targets[0], ast.Name) and s.targets[0].id == "IDS":
+            try:
+                code_name = {v: k for k, v in ast.literal_eval(s.value).items()}
+            except (ValueError, SyntaxError, AttributeError):
+                code_name = {}
     for s in tree.body:
         if isinstance(s, ast.Assign) and len(s.targets) == 1 \
                 and isinstance(s.targets[0], ast.Name) and s.targets[0].id == "LAYOUT":
@@ -1656,7 +1891,7 @@ def _with_layout(source: str, spec: dict) -> str:
             break
     while lines and not lines[-1].strip():
         lines.pop()
-    layout = [(n["id"], n["position"]) for n in spec.get("nodes") or []
+    layout = [(code_name.get(n["id"], n["id"]), n["position"]) for n in spec.get("nodes") or []
               if isinstance(n.get("position"), dict)]
     if layout:
         lines += ["", "", "LAYOUT = {"]

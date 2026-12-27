@@ -423,16 +423,43 @@ class DynamicGraph(TaskGraph):
             yield {"event_type": "workflow_resume",
                    "data": {"workflow_id": spec.id, "node_id": current_id}}
 
+        from acai.tasks.events import Dispatcher, EventHook
+
+        self._events = Dispatcher(self, spec, run, scope)
+        self._git_result = None
+        if any(self._events.any_for(e) for e in
+               ("tool.before", "tool.after", "llm.before", "llm.after")):
+            self._event_hook = EventHook(self._events)
+        is_task = bool(work.get("task_id"))
         self._early_hooks = _early_start_hooks(spec)
+        failure = ""
         try:
+            if resume is None:
+                for name, payload in (("workflow.start", {"message": work.get("message", "")}),
+                                      ("task.start", self._task_payload(work))):
+                    if name == "task.start" and not is_task:
+                        continue
+                    _, evs = await self._events.fire(name, payload)
+                    for ev in evs:
+                        yield ev
             async for event in self._walk(run, scope, current_id, sink,
                                           foreach_stack=foreach_stack):
+                if event.get("event_type") == "error" and not failure:
+                    failure = str((event.get("data") or {}).get("message", "") or "error")
                 yield event
         finally:
             self._early_hooks = None
+            self._event_hook = None
             self.cancel_early()
 
         if run.stop in ("error", "abort"):
+            # The end handlers still run after an error (``ok`` false; a
+            # Stop by the user runs none), then the run ends.
+            if run.stop == "error":
+                async for ev in self._fire_end(work, sink.text, False,
+                                               failure or "the workflow failed"):
+                    yield ev
+            self._events = None
             return
         if run.stop == "steps":
             if unbounded:
@@ -471,8 +498,46 @@ class DynamicGraph(TaskGraph):
             "event_type": "workflow_end",
             "data": {"workflow_id": spec.id, "output": final_text[:500]},
         }
-        git = await self._finalize_git(work)
+        ok = run.stop not in ("steps", "budget")
+        async for ev in self._fire_end(work, final_text, ok,
+                                       "" if ok else f"the workflow stopped ({run.stop})"):
+            yield ev
+        if is_task and self._events is not None and self._events.any_for("task.end"):
+            git = self._git_result  # the workflow's own task.end handlers did it
+        else:
+            git = await self._finalize_git(work)
+        self._events = None
         yield self._done_event(git)
+
+    @staticmethod
+    def _task_payload(work: dict) -> dict:
+        wt = str(work.get("worktree", "") or "")
+        branch = ""
+        if wt:
+            import subprocess
+            try:
+                branch = subprocess.run(["git", "branch", "--show-current"], cwd=wt,
+                                        capture_output=True, text=True, timeout=5).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                branch = ""
+        return {"task_id": str(work.get("task_id", "") or ""),
+                "title": str(work.get("title", "") or ""),
+                "project": str(work.get("project", "") or ""),
+                "worktree": wt, "branch": branch}
+
+    async def _fire_end(self, work: dict, text: str, ok: bool, error: str):
+        """Fire ``workflow.end`` (and ``task.end`` for a task run)."""
+        events_ = getattr(self, "_events", None)
+        if events_ is None:
+            return
+        _, evs = await events_.fire("workflow.end", {"text": text, "ok": ok, "error": error})
+        for ev in evs:
+            yield ev
+        if work.get("task_id"):
+            _, evs = await events_.fire("task.end", {**self._task_payload(work), "text": text,
+                                                     "ok": ok, "error": error})
+            for ev in evs:
+                yield ev
 
     # ------------------------------------------------------------------
     # The walk: follow exec pins from a node until a dead end
@@ -774,59 +839,85 @@ class DynamicGraph(TaskGraph):
             attempts = settings.attempts()
             node_out: dict[str, Any] = {}
             error, trace = "", ""
-            for attempt, provider in enumerate(attempts):
-                last = attempt == len(attempts) - 1
-                # Errors are caught (not shown) while another attempt or an
-                # error route is left.
-                catch = not last or settings.on_error != "stop"
-                if attempt:
-                    yield {"event_type": "node_retry", "data": {
-                        "node_id": current_id, "attempt": attempt,
-                        "provider": provider or "", "error": error[:500]}}
-                    if provider == attempts[0] and settings.retry_delay:
-                        await asyncio.sleep(settings.retry_delay * (2 ** (attempt - 1)))
-                node_work = _work_for(work, provider, settings.provider_model)
-                ctx = NodeContext(graph=self, node_id=current_id, data=data,
-                                  inputs=dict(inputs), work=node_work)
-                mark = (len(sink.text), len(sink.reasoning))
-                node_out, error, trace = {}, "", ""
-                try:
-                    async with self.audit.aspan(
-                        "node", phase="node",
-                        node_id=current_id, node_type=ntype, label=node_label,
-                    ):
-                        async for event in node_type.execute(ctx):
-                            etype = event.get("type", "")
-                            edata = event.get("data", {})
-                            if etype == "output":
-                                node_out.update(edata)
-                            elif etype == "event":
-                                evt = edata.get("event_type", "")
-                                if evt == "error" and catch:
-                                    error = str((edata.get("data") or {}).get("message")
-                                                or "node reported an error")
-                                    continue
-                                if evt == "token":
-                                    sink.text += (edata.get("data", {}).get("token", ""))
-                                elif evt == "reasoning":
-                                    sink.reasoning += (edata.get("data", {}).get("token", ""))
-                                yield edata
-                            elif etype == "warning":
-                                yield {"event_type": "warning", "data": edata}
-                except Exception as exc:
-                    log.exception("node %s failed", current_id)
-                    error = f"{type(exc).__name__}: {exc}"
-                    trace = _tb.format_exc()
-                finally:
-                    _merge_back(work, node_work)
-                if node_out.get("_abort") and catch and not error:
-                    error = "the node stopped the workflow"
-                if not error:
-                    break
-                sink.text, sink.reasoning = sink.text[:mark[0]], sink.reasoning[:mark[1]]
+            events_ = getattr(self, "_events", None)
+            on_node_error = bool(events_ and events_.any_for("node.error"))
+            route_override = ""
+            handler_retries = 0
+            while True:  # once, and again for each retry a node.error handler asks
+                for attempt, provider in enumerate(attempts):
+                    last = attempt == len(attempts) - 1
+                    # Errors are caught (not shown) while another attempt, an
+                    # error route or a node.error handler is left.
+                    catch = not last or settings.on_error != "stop" or on_node_error
+                    if attempt:
+                        yield {"event_type": "node_retry", "data": {
+                            "node_id": current_id, "attempt": attempt,
+                            "provider": provider or "", "error": error[:500]}}
+                        if provider == attempts[0] and settings.retry_delay:
+                            await asyncio.sleep(settings.retry_delay * (2 ** (attempt - 1)))
+                    node_work = _work_for(work, provider, settings.provider_model)
+                    ctx = NodeContext(graph=self, node_id=current_id, data=data,
+                                      inputs=dict(inputs), work=node_work)
+                    mark = (len(sink.text), len(sink.reasoning))
+                    node_out, error, trace = {}, "", ""
+                    try:
+                        async with self.audit.aspan(
+                            "node", phase="node",
+                            node_id=current_id, node_type=ntype, label=node_label,
+                        ):
+                            async for event in node_type.execute(ctx):
+                                etype = event.get("type", "")
+                                edata = event.get("data", {})
+                                if etype == "output":
+                                    node_out.update(edata)
+                                elif etype == "event":
+                                    evt = edata.get("event_type", "")
+                                    if evt == "error" and catch:
+                                        error = str((edata.get("data") or {}).get("message")
+                                                    or "node reported an error")
+                                        continue
+                                    if evt == "token":
+                                        sink.text += (edata.get("data", {}).get("token", ""))
+                                    elif evt == "reasoning":
+                                        sink.reasoning += (edata.get("data", {}).get("token", ""))
+                                    yield edata
+                                elif etype == "warning":
+                                    yield {"event_type": "warning", "data": edata}
+                    except Exception as exc:
+                        log.exception("node %s failed", current_id)
+                        error = f"{type(exc).__name__}: {exc}"
+                        trace = _tb.format_exc()
+                    finally:
+                        _merge_back(work, node_work)
+                    if node_out.get("_abort") and catch and not error:
+                        error = "the node stopped the workflow"
+                    if not error:
+                        break
+                    sink.text, sink.reasoning = sink.text[:mark[0]], sink.reasoning[:mark[1]]
+                if error and on_node_error and handler_retries < 10:
+                    changes, evs = await events_.fire("node.error", {
+                        "node_id": current_id, "node_type": ntype, "error": error,
+                        "attempt": handler_retries + 1})
+                    for ev in evs:
+                        yield ev
+                    action = changes.get("action", "")
+                    if action == "retry":
+                        handler_retries += 1
+                        delay = _float_or_zero(changes.get("delay"))
+                        provider = str(changes.get("provider") or settings.provider or "")
+                        yield {"event_type": "node_retry", "data": {
+                            "node_id": current_id, "attempt": handler_retries,
+                            "provider": provider, "error": error[:500], "by": "node.error"}}
+                        if delay > 0:
+                            await asyncio.sleep(min(delay, 3600.0))
+                        attempts = [provider]
+                        continue
+                    if action in ("continue", "stop"):
+                        route_override = action
+                break
 
             if error:
-                route = settings.on_error
+                route = route_override or settings.on_error
                 if route == "branch" and not spec.exec_edges(current_id, "exec_error"):
                     route = "stop"
                 if route in ("branch", "continue"):

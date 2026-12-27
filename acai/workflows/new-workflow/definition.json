@@ -7,8 +7,8 @@
       "id": "start",
       "type": "start",
       "position": {
-        "x": -299.0465527937271,
-        "y": -319.54909193971326
+        "x": -299,
+        "y": -320
       },
       "data": {
         "label": "Start",
@@ -19,8 +19,8 @@
       "id": "end",
       "type": "output",
       "position": {
-        "x": 1522.8037587495478,
-        "y": -167.76467666438606
+        "x": 1523,
+        "y": -168
       },
       "data": {
         "label": "Done"
@@ -30,8 +30,8 @@
       "id": "n_1_moj73i4b",
       "type": "reply_type",
       "position": {
-        "x": 121.60803643995189,
-        "y": -182.7464927005458
+        "x": 122,
+        "y": -183
       },
       "data": {
         "label": "Reply Type",
@@ -42,8 +42,8 @@
       "id": "n_3_moj73o6k",
       "type": "agent_call",
       "position": {
-        "x": 466.57552392373157,
-        "y": -349.62400714868136
+        "x": 467,
+        "y": -350
       },
       "data": {
         "label": "Agent Call",
@@ -54,8 +54,8 @@
       "id": "n_5_moj73vrj",
       "type": "append",
       "position": {
-        "x": -124.75567724987137,
-        "y": -314.5179965536097
+        "x": -125,
+        "y": -315
       },
       "data": {
         "label": "Append"
@@ -65,8 +65,8 @@
       "id": "n_7_moj75ct4",
       "type": "accumulate",
       "position": {
-        "x": 704.8720995221405,
-        "y": -348.8657094750062
+        "x": 705,
+        "y": -349
       },
       "data": {
         "label": "Accumulate"
@@ -76,8 +76,8 @@
       "id": "n_9_moj75qgg",
       "type": "read_reply",
       "position": {
-        "x": 1030.535352276569,
-        "y": -181.70351028299865
+        "x": 1031,
+        "y": -182
       },
       "data": {
         "label": "Read Reply"
@@ -87,8 +87,8 @@
       "id": "n_11_moj766g1",
       "type": "print",
       "position": {
-        "x": 1266.983464687999,
-        "y": -187.0615643539026
+        "x": 1267,
+        "y": -187
       },
       "data": {
         "label": "Print"
@@ -98,8 +98,8 @@
       "id": "n_13_moj767g3",
       "type": "print",
       "position": {
-        "x": 1401.800949408984,
-        "y": -133.40879200724322
+        "x": 1402,
+        "y": -133
       },
       "data": {
         "label": "Print"

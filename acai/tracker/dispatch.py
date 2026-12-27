@@ -1,0 +1,208 @@
+"""The server's own worker for ACAI roles.
+
+For each project whose ``auto_run`` is on, every ACAI role (``runner:
+acai``, ``auto: true``) with a ticket waiting in a state it takes gets that
+ticket claimed and run in the server (the same run as ``POST
+/tasks/{id}/run``, with no HTTP client attached), one run per role at a
+time and ``max_runs`` in all (default 1: Qwen works one ticket after the
+other, and a worker has a single sandbox).  Roles further down the chain go
+first (``depth``: the solver before the planner), so a ticket is finished
+before new work starts.  It looks every ``interval`` seconds and as soon as
+a ticket lands somewhere (:meth:`TrackerService.subscribe`).
+
+Tickets it claimed and never finished (the server was killed mid-run) are
+given back to the state they came from when it starts; a run cut short by a
+shutdown releases its ticket the same way (see ``run_task``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+
+log = logging.getLogger(__name__)
+
+#: claims are signed "<NAME>:<role>"
+NAME = "acai-dispatch"
+
+
+def role_depths(wf) -> dict[str, int]:
+    """How far down the chain each role is: steps from the start state along
+    the roles' ``next`` (the planner takes backlog: 0; the solver takes the
+    planner's next: 1).  Roles off the chain get 0."""
+    depth: dict[str, int] = {}
+    state_depth = {wf.default_state: 0}
+    frontier = [wf.default_state]
+    while frontier:
+        st = frontier.pop(0)
+        for r in wf.roles.values():
+            if st in r.takes and r.name not in depth:
+                depth[r.name] = state_depth[st]
+                if r.next and r.next not in state_depth:
+                    state_depth[r.next] = state_depth[st] + 1
+                    frontier.append(r.next)
+    return depth
+
+
+class Dispatcher:
+    def __init__(self, service, run_ticket, *, interval: float = 30.0, max_runs: int = 0,
+                 backoff: float = 300.0, name: str = NAME):
+        self.service = service              # TrackerService
+        self.run_ticket = run_ticket        # async (task_id) -> None, runs to the end
+        self.interval = interval
+        self.max_runs = max_runs or int(os.environ.get("ACAI_TRACKER_MAX_RUNS", "1"))
+        self.backoff = backoff
+        self.name = name
+        self.runs: dict[tuple[str, str], dict] = {}     # (project, role) -> run info
+        self._tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self._held: dict[tuple[str, str], tuple[float, str]] = {}  # until, why
+        self._wake: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._main: asyncio.Task | None = None
+
+    # ------------------------------------------------------------------
+
+    def agent_name(self, role: str) -> str:
+        return f"{self.name}:{role}"
+
+    def wake(self, *_a) -> None:
+        """Look now (any thread)."""
+        if self._loop is not None and self._wake is not None:
+            self._loop.call_soon_threadsafe(self._wake.set)
+
+    async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._wake = asyncio.Event()
+        self.service.subscribe(self.wake)
+        try:
+            await asyncio.to_thread(self.recover)
+        except Exception:
+            log.exception("dispatch: recovery failed")
+        self._main = asyncio.create_task(self._run_forever(), name="tracker-dispatch")
+
+    async def stop(self) -> None:
+        self.service.unsubscribe(self.wake)
+        tasks = [t for t in [self._main, *self._tasks.values()] if t is not None]
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def recover(self) -> list[str]:
+        """Give back the tickets this dispatcher claimed and never finished."""
+        released = []
+        for p in self.service.projects.list():
+            try:
+                wf = self.service.workflow(p.name)
+            except Exception:
+                continue
+            for role in wf.roles.values():
+                if role.runner != "acai":
+                    continue
+                for t in self.service.queue.list(status=role.working):
+                    ext = t.ext or {}
+                    if t.project != p.name or ext.get("role") != role.name:
+                        continue
+                    if ext.get("claimed_by") != self.agent_name(role.name):
+                        continue
+                    try:
+                        self.service.release(t.id, author=self.name,
+                                             reason="the server restarted during the run")
+                        released.append(t.id)
+                        log.info("dispatch: released %s (%s) after a restart", t.id, role.name)
+                    except Exception:
+                        log.exception("dispatch: release of %s failed", t.id)
+        return released
+
+    # ------------------------------------------------------------------
+
+    async def _run_forever(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("dispatch: pass failed")
+            assert self._wake is not None
+            try:
+                await asyncio.wait_for(self._wake.wait(), self.interval)
+            except asyncio.TimeoutError:
+                pass
+            self._wake.clear()
+
+    def candidates(self) -> list[tuple[str, str]]:
+        """(project, role) pairs the dispatcher plays."""
+        out = []
+        for p in self.service.projects.list():
+            if not getattr(p, "auto_run", False):
+                continue
+            try:
+                wf = self.service.workflow(p.name)
+            except Exception as exc:
+                log.warning("dispatch: %s has no usable workflow: %s", p.name, exc)
+                continue
+            depth = role_depths(wf)
+            mine = [r for r in wf.roles.values()
+                    if r.runner == "acai" and r.auto and r.takes]
+            mine.sort(key=lambda r: -depth.get(r.name, 0))
+            out.extend((p.name, r.name) for r in mine)
+        return out
+
+    async def tick(self) -> int:
+        """One pass: start a run for every free role with a ticket waiting."""
+        started = 0
+        now = time.time()
+        for key in self.candidates():
+            if len(self._tasks) >= self.max_runs:
+                break
+            if key in self._tasks:
+                continue
+            held = self._held.get(key)
+            if held and held[0] > now:
+                continue
+            project, role = key
+            try:
+                task = await asyncio.to_thread(
+                    self.service.claim, project, role, self.agent_name(role))
+            except Exception as exc:
+                self._hold(key, f"claim failed: {exc}")
+                continue
+            if task is None:
+                continue
+            self.runs[key] = {"project": project, "role": role, "task_id": task.id,
+                              "title": task.title, "since": time.time()}
+            self._tasks[key] = asyncio.create_task(self._run(key, task.id),
+                                                   name=f"tracker-run-{task.id[:8]}")
+            started += 1
+        return started
+
+    def _hold(self, key, why: str) -> None:
+        log.warning("dispatch: %s/%s paused %.0fs: %s", *key, self.backoff, why)
+        self._held[key] = (time.time() + self.backoff, why)
+
+    async def _run(self, key, task_id: str) -> None:
+        try:
+            log.info("dispatch: %s/%s runs %s", *key, task_id)
+            await self.run_ticket(task_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.exception("dispatch: run of %s failed", task_id)
+            self._hold(key, f"run of {task_id} failed: {exc}")
+        finally:
+            self._tasks.pop(key, None)
+            self.runs.pop(key, None)
+            self.wake()
+
+    def status(self) -> dict:
+        now = time.time()
+        return {
+            "max_runs": self.max_runs,
+            "interval": self.interval,
+            "roles": [f"{p}/{r}" for p, r in self.candidates()],
+            "runs": list(self.runs.values()),
+            "held": [{"project": p, "role": r, "until": until, "why": why}
+                     for (p, r), (until, why) in self._held.items() if until > now],
+        }

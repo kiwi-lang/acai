@@ -1,0 +1,490 @@
+"""Ticket tracker: tasks + a project workflow + git/forge publishing.
+
+Used by the REST routes (``orchestrator/routes/tracker.py``), the task runner
+(``POST /tasks/{id}/run`` finishes tracker tasks through :meth:`finish`) and,
+over HTTP, by the tracker MCP server that outside agents (Claude Code) use.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import threading
+from datetime import datetime, timezone
+
+from acai.queue.work import WorkQueue
+from acai.tracker import forge
+from acai.tracker import workflow as wfmod
+from acai.tracker.workflow import Role, Workflow, WorkflowError
+
+log = logging.getLogger(__name__)
+
+
+class TrackerError(ValueError):
+    """A request the workflow does not allow (HTTP 400/409)."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+class NoChanges(TrackerError):
+    """The ticket's branch has no commit over its base (or was never pushed)."""
+
+    def __init__(self, message: str):
+        super().__init__(message, 409)
+
+
+_STATE_LINE = re.compile(r"^[\s>*_`#-]*STATE[*_`]*\s*[:=][\s*_`]*([A-Za-z0-9_-]+)", re.M | re.I)
+
+
+def picked_state(reply: str) -> str:
+    """The state named by the last ``STATE: <name>`` line of an agent's reply."""
+    found = _STATE_LINE.findall(reply or "")
+    return found[-1].strip().lower() if found else ""
+
+
+def note_json(n) -> dict:
+    return {
+        "id": n.id, "task_id": n.task_id, "author": n.author, "role": n.role,
+        "kind": n.kind, "body": n.body, "data": n.data,
+        "created_at": str(n.created_at) if n.created_at else "",
+    }
+
+
+class TrackerService:
+    def __init__(self, queue: WorkQueue, projects, projects_dir: str, workspace: str = ""):
+        self.queue = queue
+        self.projects = projects            # ProjectStore
+        self.projects_dir = projects_dir
+        self.workspace = workspace or os.path.dirname(os.path.abspath(projects_dir))
+        self._git_lock = threading.Lock()   # one git/gh operation per project repo at a time
+        #: called with (project, state) when a ticket lands in a state
+        #: (dispatcher wake-ups, MCP waits); any thread
+        self._listeners: list = []
+
+    def subscribe(self, fn) -> None:
+        self._listeners.append(fn)
+
+    def unsubscribe(self, fn) -> None:
+        if fn in self._listeners:
+            self._listeners.remove(fn)
+
+    def _changed(self, project: str, state: str) -> None:
+        for fn in list(self._listeners):
+            try:
+                fn(project, state)
+            except Exception:
+                log.exception("tracker listener failed")
+
+    # ------------------------------------------------------------------
+    # Lookups
+    # ------------------------------------------------------------------
+
+    def workflow(self, project: str) -> Workflow:
+        proj = self.projects.get(project) if project else None
+        try:
+            return wfmod.load(self.projects_dir, project, workspace=self.workspace,
+                              selected=getattr(proj, "workflow", "") or "")
+        except WorkflowError as exc:
+            raise TrackerError(f"workflow of {project!r}: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Workflow library and project selection
+    # ------------------------------------------------------------------
+
+    def _proj(self, project: str):
+        proj = self.projects.get(project) if project else None
+        if proj is None:
+            raise TrackerError(f"unknown project {project!r}", 404)
+        return proj
+
+    def workflow_choices(self, project: str) -> dict:
+        """What the project page offers: the library, the project's own copy,
+        which one is used, and the states its tickets are in that it lacks."""
+        proj = self._proj(project)
+        choices = [wf.summary() for wf in wfmod.list_templates(self.workspace)]
+        try:
+            own = wfmod.load_project_copy(self.projects_dir, project)
+        except (WorkflowError, OSError) as exc:
+            own, own_error = None, str(exc)
+        else:
+            own_error = ""
+        if own is not None:
+            choices.insert(0, own.summary())
+        return {"project": project, "selected": proj.workflow or "",
+                "used": wfmod.selected_id(self.projects_dir, project, proj.workflow or ""),
+                "has_project_copy": own is not None or bool(own_error),
+                "project_copy_error": own_error, "choices": choices}
+
+    def stray_states(self, project: str, wf: Workflow) -> dict[str, int]:
+        """Statuses of the project's tickets that *wf* has no state for."""
+        out: dict[str, int] = {}
+        for t in self.queue.list(project=project):
+            if t.status not in wf.states:
+                out[t.status] = out.get(t.status, 0) + 1
+        return out
+
+    def select_workflow(self, project: str, wf_id: str) -> Workflow:
+        """Make *project* use library workflow *wf_id* (or ``project``, its own
+        copy; empty resets to the default rule)."""
+        proj = self._proj(project)
+        wf_id = (wf_id or "").strip()
+        try:
+            if wf_id == wfmod.PROJECT:
+                if wfmod.load_project_copy(self.projects_dir, project) is None:
+                    raise TrackerError(f"{project!r} has no workflow of its own yet: save one")
+            elif wf_id:
+                wfmod.load_template(self.workspace, wf_id)
+        except WorkflowError as exc:
+            raise TrackerError(str(exc), 404) from exc
+        proj.workflow = wf_id
+        self.projects.save(proj)
+        return self.workflow(project)
+
+    def save_project_workflow(self, project: str, data: dict) -> Workflow:
+        """Save *data* as the project's own workflow and use it."""
+        proj = self._proj(project)
+        try:
+            wfmod.save_project_copy(self.projects_dir, project, data)
+        except WorkflowError as exc:
+            raise TrackerError(str(exc)) from exc
+        proj.workflow = wfmod.PROJECT
+        self.projects.save(proj)
+        return self.workflow(project)
+
+    def checks_of(self, project: str, role: Role) -> str:
+        """The command that checks *role*'s work: the role's, else the project's."""
+        if role.checks.strip():
+            return role.checks.strip()
+        proj = self.projects.get(project) if project else None
+        return (getattr(proj, "checks", "") or "").strip()
+
+    def project_path(self, project: str) -> str:
+        proj = self.projects.get(project) if project else None
+        if proj is None:
+            raise TrackerError(f"unknown project {project!r}", 404)
+        return proj.path
+
+    def _task(self, task_id: str):
+        task = self.queue.get(task_id)
+        if task is None:
+            raise TrackerError(f"unknown task {task_id!r}", 404)
+        return task
+
+    def base_branch(self, project: str, wf: Workflow | None = None) -> str:
+        wf = wf or self.workflow(project)
+        return wf.base_branch or forge.default_branch(self.project_path(project))
+
+    def role_of(self, task) -> Role | None:
+        """The workflow role a task is being worked by (``ext.role``)."""
+        name = (task.ext or {}).get("role", "")
+        if not name or not task.project:
+            return None
+        wf = self.workflow(task.project)
+        return wf.roles.get(name)
+
+    # ------------------------------------------------------------------
+    # Tickets
+    # ------------------------------------------------------------------
+
+    def create(self, project: str, title: str, description: str = "", *,
+               state: str = "", priority: int = 0, labels: list[str] | None = None,
+               author: str = "", depends_on: list[str] | None = None,
+               source: str = "") -> object:
+        wf = self.workflow(project)
+        self.project_path(project)
+        state = state or wf.default_state
+        if state not in wf.states:
+            raise TrackerError(f"unknown state {state!r} (states: {', '.join(wf.states)})")
+        task = self.queue.push(title=title, description=description, priority=priority,
+                               project=project, kind="ticket", depends_on=depends_on)
+        ext = {"labels": labels or []}
+        if source:
+            ext["source"] = source
+        self.queue.update(task.id, status=state)
+        self.queue.merge_ext(task.id, **ext)
+        self.queue.add_note(task.id, f"created in {state}", author=author, kind="transition",
+                            data={"to": state})
+        self._changed(project, state)
+        return self.queue.get(task.id)
+
+    def view(self, task_id: str, with_pr: bool = False) -> dict:
+        task = self._task(task_id)
+        notes = [note_json(n) for n in self.queue.notes(task_id)]
+        out = {"task": task, "notes": notes}
+        ext = task.ext or {}
+        if task.project:
+            wf = self.workflow(task.project)
+            out["next_roles"] = [r.name for r in wf.roles_taking(task.status)]
+            # where the ticket can go: every state an agent may pick, and its owner
+            out["targets"] = {st: (wf.owner(st).name if wf.owner(st) else "")
+                              for st in wf.targets()}
+            role = wf.roles.get(ext.get("role", ""))
+            if role is not None and task.status == role.working:
+                out["next"] = role.next
+        if with_pr and ext.get("branch") and task.project:
+            try:
+                out["pr"] = forge.pr_status(self.project_path(task.project), ext["branch"])
+            except Exception as exc:     # gh missing, offline, ...
+                out["pr_error"] = str(exc)
+        return out
+
+    def add_note(self, task_id: str, body: str, *, author: str = "", role: str = "",
+                 kind: str = "comment", data: dict | None = None):
+        self._task(task_id)
+        return self.queue.add_note(task_id, body, author=author, role=role, kind=kind, data=data)
+
+    # ------------------------------------------------------------------
+    # Workflow moves
+    # ------------------------------------------------------------------
+
+    def claim(self, project: str, role_name: str, agent: str, *,
+              task_id: str = "") -> object | None:
+        """Take the next ticket *role_name* works on (or *task_id*), move it
+        to the role's working state and record the claim.  For ``git:
+        branch`` roles the branch is named now (kept across reworks) and the
+        project repo's base branch is synced with the forge."""
+        wf = self.workflow(project)
+        role = wf.role(role_name)
+        if not role.takes:
+            raise TrackerError(f"role {role_name!r} takes no tickets")
+        if task_id:
+            task = self._task(task_id)
+            if task.project != project:
+                raise TrackerError(f"task {task_id} is not in project {project!r}")
+            if task.status not in role.takes:
+                raise TrackerError(
+                    f"task {task_id} is {task.status!r}; {role_name} takes {role.takes}", 409)
+        ext = {"role": role.name, "claimed_by": agent,
+               "claimed_at": datetime.now(timezone.utc).isoformat()}
+        claimed = self.queue.claim(project, role.takes, assignee=agent,
+                                   working_state=role.working, ext=ext, task_id=task_id)
+        if claimed is None:
+            if task_id:
+                raise TrackerError(f"task {task_id} is not eligible (dependencies?)", 409)
+            return None
+        if role.git == "branch" and not (claimed.ext or {}).get("branch"):
+            self.queue.merge_ext(claimed.id,
+                                 branch=wfmod.branch_name(role, claimed.id, claimed.title))
+        if role.git != "none":
+            # clones start from the project repo: bring its base branch up to
+            # date with the forge first (merged PRs), planners included
+            try:
+                with self._git_lock:
+                    base = self.base_branch(project, wf)
+                    head = forge.sync_base(self.project_path(project), base)
+                self.queue.merge_ext(claimed.id, base=base, base_commit=head)
+            except Exception as exc:
+                log.warning("sync of %s before %s failed: %s", project, claimed.id, exc)
+        self.queue.add_note(claimed.id, f"{role.name} claimed by {agent}", author=agent,
+                            role=role.name, kind="transition",
+                            data={"from": None, "to": role.working})
+        return self.queue.get(claimed.id)
+
+    def transition(self, task_id: str, *, outcome: str = "", to: str = "",
+                   author: str = "", comment: str = "", role_name: str = "") -> object:
+        """Move the ticket.  *outcome* is the choice of the role working on it
+        (a state, ``ok`` = the role's ``next``, ``error`` = the error state;
+        the ticket must be in the role's working state); *to* is a move by
+        hand to any state."""
+        task = self._task(task_id)
+        if not task.project:
+            raise TrackerError("task has no project")
+        wf = self.workflow(task.project)
+        frm = task.status
+        role_name = role_name or (task.ext or {}).get("role", "")
+        if outcome:
+            role = wf.roles.get(role_name)
+            if role is None:
+                raise TrackerError(f"task {task_id} is not being worked by a role; pass to=")
+            if task.status != role.working:
+                raise TrackerError(
+                    f"task {task_id} is {task.status!r}, not in {role.name}'s working "
+                    f"state {role.working!r}", 409)
+            try:
+                to = wf.resolve(role, outcome)
+            except WorkflowError as exc:
+                raise TrackerError(str(exc)) from exc
+            if wf.working_only(to):
+                raise TrackerError(f"{to!r} only holds tickets a role works on; pick one of "
+                                   f"{', '.join(wf.targets())}")
+        if not to:
+            raise TrackerError("pass outcome= (the next state) or to=")
+        if to not in wf.states:
+            raise TrackerError(f"unknown state {to!r}")
+        self.queue.update(task_id, status=to, assigned_to="")
+        self.queue.merge_ext(task_id, role=None, claimed_by=None, claimed_at=None,
+                             claimed_from=None)
+        body = f"{frm} → {to}"
+        self.queue.add_note(task_id, body, author=author, role=role_name, kind="transition",
+                            data={"from": frm, "to": to})
+        if comment:
+            self.queue.add_note(task_id, comment, author=author, role=role_name,
+                                kind="review" if role_name.startswith("review") else "comment")
+        self._changed(task.project, to)
+        return self.queue.get(task_id)
+
+    def release(self, task_id: str, author: str = "", reason: str = "") -> object:
+        """Give a claimed ticket back (to the first state its role takes)."""
+        task = self._task(task_id)
+        role = self.role_of(task)
+        if role is None or task.status != role.working:
+            raise TrackerError(f"task {task_id} is not claimed", 409)
+        back = (task.ext or {}).get("claimed_from") or role.takes[0]
+        return self.transition(task_id, to=back, author=author,
+                               comment=reason and f"released: {reason}")
+
+    # ------------------------------------------------------------------
+    # Publishing
+    # ------------------------------------------------------------------
+
+    def publish(self, task_id: str, *, draft: bool | None = None) -> dict:
+        """Push the ticket's branch from the project repo to the forge and,
+        for ``publish: pr``/``draft_pr`` roles, open its pull request."""
+        task = self._task(task_id)
+        ext = task.ext or {}
+        branch = ext.get("branch")
+        if not branch:
+            raise TrackerError(f"task {task_id} has no branch")
+        repo = self.project_path(task.project)
+        wf = self.workflow(task.project)
+        role = wf.roles.get(ext.get("role", "")) or next(
+            (r for r in wf.roles.values() if r.git == "branch"), None)
+        mode = role.publish if role else "push"
+        base = ext.get("base") or self.base_branch(task.project, wf)
+        with self._git_lock:
+            if not forge.branch_exists(repo, branch):
+                raise NoChanges(f"branch {branch} is not in {repo} (nothing committed)")
+            ahead = forge.commits_ahead(repo, base, branch)
+            if ahead == 0:
+                raise NoChanges(f"branch {branch} has no commit over {base}")
+            result: dict = {"branch": branch, "base": base, "commits": ahead}
+            if mode == "none":
+                return result
+            forge.push_branch(repo, branch)
+            result["pushed"] = True
+            if mode in ("pr", "draft_pr"):
+                body = self._pr_body(task)
+                pr = forge.open_pr(repo, branch, base, task.title, body,
+                                   draft=(mode == "draft_pr") if draft is None else draft)
+                result["pr"] = pr
+                self.queue.merge_ext(task_id, pr_url=pr.get("url"), pr_number=pr.get("number"))
+        self.queue.add_note(task_id, f"published {branch} ({ahead} commit(s))"
+                            + (f": {result['pr']['url']}" if result.get("pr") else ""),
+                            author="tracker", kind="publish", data=result)
+        return result
+
+    def _pr_body(self, task) -> str:
+        runs = [n for n in self.queue.notes(task.id) if n.kind == "run"]
+        summary = runs[-1].body if runs else ""
+        parts = [task.description or "", ""]
+        if summary:
+            parts += ["## Agent summary", "", summary, ""]
+        parts.append(f"Tracker ticket `{task.id}` (project `{task.project}`).")
+        return "\n".join(parts).strip()
+
+    # ------------------------------------------------------------------
+    # Task runs (ACAI runner roles)
+    # ------------------------------------------------------------------
+
+    def run_prompt(self, task, role: Role, worktree: str) -> str:
+        """The user message of an ACAI agent working *role* on *task*."""
+        ext = task.ext or {}
+        lines = [f"# Ticket {task.id}: {task.title}", ""]
+        if task.description:
+            lines += [task.description, ""]
+        labels = ext.get("labels") or []
+        if labels:
+            lines += [f"Labels: {', '.join(labels)}", ""]
+        lines += [f"## Your role: {role.name}", "", role.goal.strip(), ""]
+        history = [n for n in self.queue.notes(task.id)
+                   if n.kind in ("comment", "plan", "review", "run")]
+        if history:
+            lines += ["## Ticket history (oldest first)", ""]
+            for n in history[-12:]:
+                who = n.author or "?"
+                lines += [f"### {n.kind} by {who}" + (f" ({n.role})" if n.role else ""), "",
+                          n.body.strip(), ""]
+        if role.git == "branch":
+            lines += ["## Where you work", "",
+                      f"You are in a clone of the project at `{worktree}`, on branch "
+                      f"`{ext.get('branch', '')}` (based on `{ext.get('base', '')}`). "
+                      "Commit your changes there with clear messages; the branch is "
+                      "published when you finish. Do not push and do not switch branches.", ""]
+        elif worktree:
+            lines += ["## Where you work", "",
+                      f"You are in a scratch clone of the project at `{worktree}`. "
+                      "Changes there are discarded: your reply is what is kept.", ""]
+        checks = self.checks_of(task.project, role) if role.git == "branch" else ""
+        if checks:
+            lines += ["## Checks", "",
+                      "The work is checked with this command, run from the clone (run it "
+                      "yourself before you finish; when it fails you get its output back):",
+                      "", "```", checks, "```", ""]
+        wf = self.workflow(task.project)
+        lines += ["## Where the ticket goes next", "",
+                  "You decide. The states (and the role that takes tickets there):", ""]
+        for st in wf.targets():
+            owner = wf.owner(st)
+            desc = wf.states[st].description
+            lines.append(f"- `{st}`" + (f": {desc}" if desc else "")
+                         + (f" (taken by {owner.name})" if owner else
+                            " (final)" if wf.states[st].terminal else " (no role: a person)"))
+        default = role.next or wf.error_state
+        lines += ["", f"If you cannot do the work, pick `{wf.error_state}` and say why.", "",
+                  "When you are done, reply with a short summary: what you did, how you "
+                  "verified it, and anything left open. End the reply with one line "
+                  f"`STATE: <state>` naming where the ticket goes (without it: `{default}`)."]
+        return "\n".join(lines)
+
+    def finish(self, task_id: str, ok: bool, *, summary: str = "", error: str = "",
+               agent: str = "", state: str = "", note: str = "", outcome: str = "") -> dict:
+        """End an ACAI run of a tracker task: record its summary, publish the
+        branch (``git: branch``) and move the ticket to the state the agent
+        picked: *state* (from the run graph's Ticket Outcome node), else the
+        last ``STATE: <name>`` line of *summary*, else the role's ``next``.
+        A failed run, a failed publish or an unusable pick go to the error
+        state.  *outcome* is the old name of *state*."""
+        task = self._task(task_id)
+        role = self.role_of(task)
+        if role is None:
+            return {}
+        wf = self.workflow(task.project)
+        if summary:
+            kind = "plan" if role.name.startswith("plan") else "run"
+            self.queue.add_note(task_id, summary, author=agent, role=role.name, kind=kind)
+        if note:
+            self.queue.add_note(task_id, note, author=agent, role=role.name, kind="comment")
+        problems: list[str] = []
+        picked = state or outcome or picked_state(summary)
+        if not ok:
+            target = wf.error_state
+        elif picked:
+            try:
+                target = wf.resolve(role, picked)
+                if wf.working_only(target):
+                    raise WorkflowError(f"{target!r} only holds tickets a role works on")
+            except WorkflowError as exc:
+                problems.append(f"the agent picked {picked!r}: {exc}")
+                target = role.next or wf.error_state
+        else:
+            target = role.next or wf.error_state
+            if not role.next:
+                problems.append("the agent named no next state and the role has no `next`")
+        result: dict = {}
+        if (ok and target != wf.error_state and role.git == "branch"
+                and role.publish != "none"):
+            try:
+                result = self.publish(task_id)
+            except TrackerError as exc:
+                result = {"error": str(exc)}
+                target = wf.error_state
+            except Exception as exc:
+                log.exception("publish of %s failed", task_id)
+                result = {"error": f"{type(exc).__name__}: {exc}"}
+                target = wf.error_state
+        comment = "\n".join(x for x in [error, result.get("error", ""), *problems] if x)
+        self.transition(task_id, to=target, author=agent, role_name=role.name, comment=comment)
+        return {"state": target, **result}
