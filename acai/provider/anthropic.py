@@ -236,6 +236,7 @@ class AnthropicAdapter(LLM):
         current_tool_id = ""
         current_tool_name = ""
         tool_index = 0
+        finish_reason = ""
 
         for line in resp.iter_lines(decode_unicode=True):
             if not line or not line.startswith("data: "):
@@ -294,10 +295,15 @@ class AnthropicAdapter(LLM):
                 err_msg = err_detail.get("message", str(err_detail)) if isinstance(err_detail, dict) else str(err_detail)
                 raise LLMRequestError(f"Anthropic stream error: {err_msg}")
 
+            elif etype == "message_delta":
+                stop = (event.get("delta") or {}).get("stop_reason") or ""
+                if stop:
+                    finish_reason = "length" if stop == "max_tokens" else str(stop)
+
             elif etype == "message_stop":
                 break
 
-        yield StreamDone()
+        yield StreamDone(finish_reason=finish_reason)
 
 
 def fetch_models(prov: ProviderConfig) -> list[dict]:

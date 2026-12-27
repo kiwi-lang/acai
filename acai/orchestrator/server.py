@@ -62,6 +62,24 @@ async def _json_body(request: Request) -> dict:
 # Orchestrator — reaps stuck tasks
 # ------------------------------------------------------------------
 
+class _InfraError(RuntimeError):
+    """A run failed because the LLM / worker could not be reached."""
+
+
+#: error texts of an unreachable LLM or worker (provider/base.py,
+#: orchestrator/dispatcher.py, worker/app.py): not the ticket's fault
+_INFRA_MARKERS = (
+    "Failed: ConnectionError", "Failed: ConnectTimeout", "Failed: ReadTimeout",
+    "Failed: Timeout", "Failed: 502", "Failed: 503", "Failed: 504",
+    "Worker connection error", "LLM server crashed", "LLM server failed to start",
+    "Connection refused", "No worker available",
+)
+
+
+def _is_infra_error(message: str) -> bool:
+    return any(m in (message or "") for m in _INFRA_MARKERS)
+
+
 class Orchestrator:
     """Background thread that reaps stuck tasks.
 
@@ -796,8 +814,15 @@ def create_router(config: AcaiConfig | None = None,
         if isinstance(prep, JSONResponse):
             raise RuntimeError(prep.body.decode(errors="replace"))
         events_gen, _conv = prep
-        async for _ev in events_gen:
-            pass
+        final: dict = {}
+        async for ev_ in events_gen:
+            if isinstance(ev_, dict) and ev_.get("event_type") == "task_status":
+                final = ev_.get("data") or {}
+        # a failed or released run raises: the dispatcher then pauses the role
+        # instead of claiming the next ticket into the same failure
+        if final.get("status") in ("failed", "released"):
+            why = "LLM unavailable" if final.get("infrastructure") else "run failed"
+            raise RuntimeError(f"{why} ({task_id})")
 
     def _prepare_task_run(task_id: str, requeue_on_cancel: bool = False):
         """Set up a task run: a JSONResponse (refused) or ``(events, conv_id)``,
@@ -1099,7 +1124,9 @@ def create_router(config: AcaiConfig | None = None,
                             if et.endswith("tool_limit"):
                                 limit_hit = True
                             elif et == "error" and not limit_hit:
-                                run_errors.append(str((event.get("data") or {}).get("message", "error")))
+                                edata = event.get("data") or {}
+                                run_errors.append(str(edata.get("message") or edata.get("error")
+                                                      or "error"))
                             yield event
                         if track_role is not None and limit_hit and not run_errors:
                             # out of tool rounds: one more turn, in the same
@@ -1126,6 +1153,8 @@ def create_router(config: AcaiConfig | None = None,
                                 audit.observe(event)
                                 yield event
                         if track_role is not None and run_errors:
+                            if any(_is_infra_error(e) for e in run_errors):
+                                raise _InfraError("; ".join(run_errors)[:500])
                             raise RuntimeError("; ".join(run_errors)[:500])
 
                     if track_role is None:
@@ -1185,6 +1214,25 @@ def create_router(config: AcaiConfig | None = None,
                     )
                     _fail(task_id, "Client disconnected during the run")
                     raise
+                except _InfraError as exc:
+                    # the LLM / worker was unreachable: not the ticket's
+                    # fault. Keep the partial work, give the ticket back
+                    # (the dispatcher pauses the role on this event).
+                    log.warning("task run of %s lost its LLM: %s", task_id, exc)
+                    audit.record("error", phase="server", error=f"infrastructure: {exc}")
+                    if track_role.git == "branch" and clone_path != project_path:
+                        _commit_and_push(
+                            effective_path, task_id,
+                            f"acai: partial work for task {task_id[:8]} (LLM unavailable)")
+                        _push_branch(effective_path, task_id)
+                    try:
+                        tracker_service.release(task_id, author="acai",
+                                                reason=f"LLM unavailable: {exc}"[:400])
+                    except Exception:
+                        log.exception("release of %s failed", task_id)
+                    yield ev("error", {"message": f"LLM unavailable, ticket released: {exc}"})
+                    yield ev("task_status", {"task_id": task_id, "status": "released",
+                                             "infrastructure": True})
                 except Exception as exc:
                     log.exception("task run error for %s", task_id)
                     error_msg = f"{type(exc).__name__}: {exc}"

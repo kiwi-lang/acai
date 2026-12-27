@@ -262,7 +262,11 @@ class ContainerSandbox(Sandbox):
 
         if sandbox_config is not None:
             if sandbox_config.memory_limit:
-                cmd += ["--memory", sandbox_config.memory_limit]
+                # no swap on top: a runaway process is OOM-killed inside its
+                # container instead of thrashing swap, which raises the whole
+                # machine's memory pressure and trips the LLM server's memwatch
+                cmd += ["--memory", sandbox_config.memory_limit,
+                        "--memory-swap", sandbox_config.memory_limit]
             if sandbox_config.gpu:
                 cmd += ["--device", "nvidia.com/gpu=all"]
             if not sandbox_config.network:

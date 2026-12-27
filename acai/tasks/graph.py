@@ -64,6 +64,13 @@ _TRUNCATION_MARKER = "[Earlier messages were truncated to fit the context window
 
 # Tool-loop safety limits
 _MAX_TOOL_ROUNDS = 20
+#: continuation turns asked when a final reply is cut by the output-token limit
+_MAX_CONTINUATIONS = 3
+_CONTINUE_PROMPT = (
+    "Your last reply was cut off: it hit the output-token limit (your thinking "
+    "counts toward it). Continue exactly where it stopped, without repeating what "
+    "you already wrote and without long deliberation; finish the reply."
+)
 def with_loop_guard(hooks: "LoopHooks | None") -> "LoopHooks | None":
     """*hooks* plus a default :class:`LoopGuardHook`, unless one is there or it is turned off."""
     members = list(hooks.hooks) if isinstance(hooks, HookChain) else ([hooks] if hooks else [])
@@ -215,6 +222,7 @@ class CompletedAcc:
     text: str = ""
     tool_calls: list = field(default_factory=list)
     reasoning: str = ""
+    truncated: bool = False
 
 @dataclass
 class ToolCallOutcome:
@@ -282,6 +290,9 @@ class ToolLoopResult:
     rounds: int = 0
     limit_hit: bool = False
     error: bool = False
+    #: the final reply was still cut by the output-token limit after the
+    #: continuation turns (_MAX_CONTINUATIONS)
+    truncated: bool = False
 
     @property
     def text(self) -> str:
@@ -311,6 +322,8 @@ class Acc:
         self.text: str = ""
         self.reasoning: str = ""
         self.tool_calls: list[dict] = []
+        #: the reply was cut by the output-token limit (``truncated`` event)
+        self.truncated: bool = False
         self._tc_buf: dict[int, dict] = {}
         #: called with each tool call once it is complete, while the model
         #: still writes the rest of its reply (TaskGraph.start_early)
@@ -343,7 +356,10 @@ class Acc:
 
         elif etype == "reasoning":
             self.reasoning += data.get("token", "")
-            
+
+        elif etype == "truncated":
+            self.truncated = True
+
         elif etype == "tool_call_delta":
             idx = data.get("index", 0)
             if idx not in self._tc_buf:
@@ -894,6 +910,18 @@ class TaskGraph:
                             )
                         self._record_usage(payload, edata, _token_count)
                         self._record_cost(payload, edata)
+                        if edata.get("finish_reason") == "length":
+                            # cut by the output-token limit: the reply is
+                            # incomplete (the tool loop asks to continue)
+                            ev = {"event_type": "truncated", "data": {
+                                "finish_reason": "length",
+                                "max_tokens": payload.get("max_tokens"),
+                            }}
+                            self.audit.record("dispatch.truncated", phase="dispatch",
+                                              agent=payload.get("agent", ""))
+                            if self.tracker and self.stream_id and stream_mode != "silent":
+                                self.tracker.push(self.stream_id, ev)
+                            yield ev
                         return
 
                     if etype == "token" and stream_mode == "reasoning":
@@ -1818,8 +1846,54 @@ class TaskGraph:
                     yield ev
         result.acc = acc
         result.messages = list(payload.get("messages", []))
+        continuations = 0
+        carried = ""   # text of the cut replies the continuations extend
 
-        while acc.tool_calls:
+        while acc.tool_calls or (getattr(acc, "truncated", False) and follow_up
+                                 and continuations < _MAX_CONTINUATIONS):
+            if not acc.tool_calls:
+                # the reply was cut by the output-token limit: keep it and
+                # ask for the rest (no tool round is spent)
+                continuations += 1
+                log.warning("reply cut by the output-token limit, continuation %d/%d",
+                            continuations, _MAX_CONTINUATIONS)
+                carried += acc.text
+                followup = list(payload["messages"])
+                cont = [{"role": "assistant", "content": acc.text or ""},
+                        {"role": "user", "content": _CONTINUE_PROMPT}]
+                followup.extend(cont)
+                result.added.extend(cont)
+                info = {"event_type": "info", "data": {
+                    "message": f"reply cut by the output-token limit: asking to continue "
+                               f"({continuations}/{_MAX_CONTINUATIONS})"}}
+                _push(info)
+                if not silent_followups:
+                    yield info
+                payload = {**payload, "messages": followup}
+                result.messages = list(followup)
+                acc = Acc(self.dispatch(payload), on_tool_call=self.start_early)
+                async for event in acc:
+                    etype = event.get("event_type")
+                    if etype == "error":
+                        yield event
+                        result.acc = acc
+                        result.error = True
+                        return
+                    if silent_followups:
+                        continue
+                    if token_event_type and etype in ("token", "reasoning"):
+                        event = {**event, "event_type": token_event_type}
+                    yield event
+                if hooks:
+                    await hooks.after_llm_call(hctx, acc)
+                    for ev in self._drain_hook_events(hctx, persist):
+                        yield ev
+                result.acc = acc
+                if acc.tool_calls:
+                    # it went back to work: the cut text stays in the history
+                    carried = ""
+                continue
+
             if _tool_round >= max_iterations:
                 log.warning("tool loop hit max_iterations=%d, stopping", max_iterations)
                 result.limit_hit = True
@@ -1959,6 +2033,18 @@ class TaskGraph:
                 for ev in self._drain_hook_events(hctx, persist):
                     yield ev
             result.acc = acc
+
+        if carried and not acc.tool_calls:
+            acc.text = carried + acc.text
+        if (getattr(acc, "truncated", False) and not acc.tool_calls and follow_up
+                and not result.limit_hit):
+            result.truncated = True
+            log.warning("reply still cut by the output-token limit after %d continuations",
+                        continuations)
+            if persist:
+                yield self._error_event(
+                    f"Reply cut by the output-token limit (still incomplete after "
+                    f"{continuations} continuation turns)")
 
         # Tool loop finished normally — clear checkpoint
         if conversation and self.chat:

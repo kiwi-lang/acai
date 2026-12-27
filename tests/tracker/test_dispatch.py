@@ -172,3 +172,16 @@ def test_one_run_at_a_time_solver_first(env):  # noqa: F811
 
     asyncio.run(go())
     assert started == [solve_me.id, plan_me.id]
+
+
+def test_infra_errors_are_recognized():
+    """An unreachable LLM releases the ticket instead of blocking it (server.py)."""
+    from acai.orchestrator.server import _is_infra_error
+
+    assert _is_infra_error("Failed: ConnectionError — HTTPConnectionPool(host='127.0.0.1', "
+                           "port=9123): Max retries exceeded (Connection refused)")
+    assert _is_infra_error("Worker connection error: Cannot connect to host")
+    assert _is_infra_error("Failed: 503 — model is loading")
+    assert not _is_infra_error("Failed: 400 — context length exceeded")
+    assert not _is_infra_error("Reply cut by the output-token limit")
+    assert not _is_infra_error("error")

@@ -86,7 +86,13 @@ embeddings.
   projects with `auto_run` (definition.json, project page Workflow inspector) it claims tickets for every
   `runner: acai` role with `auto` (default true) and runs them in the server (`run_ticket_in_server` →
   `_prepare_task_run`, the body shared with `POST /tasks/{id}/run`): one run per role, `max_runs` in all (`ACAI_TRACKER_MAX_RUNS`, default 1: one sandbox per worker), roles further down the `next` chain first (`role_depths`), a role's `takes` in listed order (`WorkQueue.claim`),
-  every 30 s and on each ticket move (`TrackerService.subscribe`). A failed run pauses the role 5 min. Claims
+  every 30 s and on each ticket move (`TrackerService.subscribe`). A failed run pauses the role 5 min
+  (`run_ticket_in_server` raises on a failed/released run). A run that loses its LLM / worker
+  (`server._is_infra_error`) releases the ticket back with its partial work pushed, instead of `error_state`.
+  A final reply cut by the output-token limit (`finish_reason: length` → `truncated` event, `Acc.truncated`)
+  gets up to 3 continuation turns (`graph._MAX_CONTINUATIONS`), then the run fails. Sandboxes get
+  `--memory-swap` = `memory_limit`: a runaway is OOM-killed in its container, not swap-thrashing the host
+  (system PSI trips the LLM server's memwatch). Claims
   are signed `acai-dispatch:<role>`; on startup those left in a working state (server killed) are released
   back, and a shutdown mid-run releases too. `GET /tracker/dispatch` = what it runs.
 - `POST projects/{p}/claim` takes `wait` (s, ≤ 3600): long-poll until a ticket arrives (woken by the same
@@ -105,7 +111,8 @@ embeddings.
 - lython (test project, `workspace/projects/lython/`, repo clone in `workspace/.worktrees/lython`):
   planner (Qwen, scratch) → solver (Qwen, branch `acai/{id8}-{slug}`, PR) → reviewer (Claude). Its build
   runs in the sandbox with `/opt/acai/workspace/tools/lython-build.sh <clone> [target]`
-  (`sandbox-venv` in the container, `lython-venv` on the host, shared `CONAN_HOME=tools/conan`; acai.yaml
+  (`sandbox-venv` in the container, `lython-venv` on the host; both need conan, `libclang==18.1.1` and
+  `argklass` for `lython/header/header.py`, which generates `src/generated.cpp`; shared `CONAN_HOME=tools/conan`; acai.yaml
   sandbox mounts `tools/` read-only and `tools/conan` writable, memory 12G). Until arm64 is fixed upstream,
   the script compiles through `tools/cxx-noavx` (drops `-mavx2`).
 - The sandbox proxy's 300 s cap per tool call grows with the tool's own `timeout`/`timeout_s` argument.

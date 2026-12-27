@@ -242,6 +242,7 @@ def create_worker_router(
                         yield _sse_event("done", {
                             "task_id": task_id,
                             "output_tokens": idx,
+                            "finish_reason": event.finish_reason,
                         })
                         log.info("[%s] llm/complete done  tokens=%d", task_id, idx)
 

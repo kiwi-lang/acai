@@ -45,7 +45,12 @@ class ToolCallDelta(StreamEvent):
 
 @dataclass
 class StreamDone(StreamEvent):
-    """Signals the end of the LLM stream."""
+    """Signals the end of the LLM stream.
+
+    ``finish_reason`` is the provider's, normalized to OpenAI's names:
+    ``"length"`` means the reply was cut by the output-token limit.
+    """
+    finish_reason: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +210,7 @@ def _parse_openai_sse(
         split_reasoning = True
     reasoning_text: list[str] = []
     saw_content = saw_tools = False
+    finish_reason = ""
     for line in resp.iter_lines(decode_unicode=True):
         if not line or not line.startswith("data: "):
             continue
@@ -222,9 +228,12 @@ def _parse_openai_sse(
             raise LLMRequestError(f"OpenAI stream error: {msg}")
 
         try:
-            delta = data.get("choices", [{}])[0].get("delta", {})
+            choice = data.get("choices", [{}])[0]
+            delta = choice.get("delta", {}) or {}
         except (IndexError, AttributeError):
             continue
+        if choice.get("finish_reason"):
+            finish_reason = str(choice["finish_reason"])
 
         reasoning = delta.get("reasoning") or delta.get("reasoning_content") or ""
         content = delta.get("content") or ""
@@ -254,4 +263,4 @@ def _parse_openai_sse(
 
     if auto and reasoning_text and not saw_content and not saw_tools:
         yield ContentToken(text="".join(reasoning_text))
-    yield StreamDone()
+    yield StreamDone(finish_reason=finish_reason)

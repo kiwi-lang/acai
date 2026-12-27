@@ -221,6 +221,8 @@ class TestBuildRunCmd:
         assert "--memory" in cmd
         idx = cmd.index("--memory")
         assert cmd[idx + 1] == "8G"
+        # no swap beyond the limit: a runaway is OOM-killed, it does not thrash
+        assert cmd[cmd.index("--memory-swap") + 1] == "8G"
 
     def test_gpu_device(self):
         sb = self._sandbox()

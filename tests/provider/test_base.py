@@ -83,6 +83,15 @@ class TestParseOpenaiSSE:
         assert events[1] == ContentToken(text=" world")
         assert isinstance(events[2], StreamDone)
 
+    def test_finish_reason_on_done(self):
+        lines = [
+            'data: {"choices": [{"delta": {"content": "cut"}}]}',
+            'data: {"choices": [{"delta": {}, "finish_reason": "length"}]}',
+            "data: [DONE]",
+        ]
+        events = list(_parse_openai_sse(self._make_response(lines)))
+        assert events[-1] == StreamDone(finish_reason="length")
+
     def test_reasoning_tokens_split(self):
         lines = [
             'data: {"choices": [{"delta": {"reasoning_content": "Let me think"}}]}',
