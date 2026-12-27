@@ -96,3 +96,11 @@ input[type="range"]::-moz-range-thumb {
   cursor: pointer;
   border: none;
 }
+
+/* board: a ticket a role is working on */
+.acai-working-dot { box-shadow: 0 0 0 0 rgba(56, 161, 105, 0.6); animation: acai-working-pulse 1.8s ease-out infinite; }
+@keyframes acai-working-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(56, 161, 105, 0.6); }
+  70% { box-shadow: 0 0 0 6px rgba(56, 161, 105, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(56, 161, 105, 0); }
+}

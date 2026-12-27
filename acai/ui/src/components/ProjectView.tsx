@@ -7,7 +7,7 @@ import {
 } from '@chakra-ui/react';
 import { getProject, listTasks, createTicket, getTaskTree, getTask, listAgents, updateProject, updateTask, getProjectWorkflow, type ProjectWorkflow } from '../services/api';
 import TrackerPanel from './TrackerPanel';
-import ProjectWorkflowView from './ProjectWorkflowView';
+import ProjectWorkflowView, { isWorkingOnly } from './ProjectWorkflowView';
 import { useAgentSocket } from '../contexts/WebSocketContext';
 import type { Project, Task, AgentDef } from '../services/types';
 import ChatPanel from './ChatPanel';
@@ -240,8 +240,9 @@ const KIND_LABELS: Record<string, { label: string; color: string }> = {
     tool_call: { label: 'Tool', color: 'orange' },
 };
 
-const KanbanCard = ({ task, onClick }: { task: Task; onClick?: () => void }) => {
+const KanbanCard = ({ task, onClick, working }: { task: Task; onClick?: () => void; working?: boolean }) => {
     const kind = KIND_LABELS[task.kind] || { label: task.kind, color: 'gray' };
+    const who = task.ext?.role ? `${task.ext.role}${task.ext?.claimed_by ? ` (${task.ext.claimed_by})` : ''}` : '';
     return (
         <Box
             p={3} bg="var(--bg-input)" borderRadius="md"
@@ -252,9 +253,15 @@ const KanbanCard = ({ task, onClick }: { task: Task; onClick?: () => void }) => 
             onClick={onClick}
         >
             <HStack justify="space-between" mb={1}>
-                <Text fontSize="sm" fontWeight="medium" color="var(--text-heading)" lineClamp={2}>
-                    {task.title}
-                </Text>
+                <HStack gap={2} align="center" minW={0}>
+                    {working && (
+                        <Box className="acai-working-dot" flexShrink={0} w="8px" h="8px" borderRadius="full"
+                            bg="#38a169" title={`Being worked on${who ? ` by ${who}` : ''} (${task.status})`} />
+                    )}
+                    <Text fontSize="sm" fontWeight="medium" color="var(--text-heading)" lineClamp={2}>
+                        {task.title}
+                    </Text>
+                </HStack>
                 <Badge
                     colorScheme={kind.color}
                     fontSize="2xs" variant="outline" flexShrink={0}
@@ -292,8 +299,10 @@ const KanbanCard = ({ task, onClick }: { task: Task; onClick?: () => void }) => 
     );
 };
 
-const KanbanColumn = ({ label, tasks, color, onTaskClick }: {
+const KanbanColumn = ({ label, tasks, color, onTaskClick, isWorking }: {
     label: string; tasks: Task[]; color: string; onTaskClick?: (t: Task) => void;
+    /** the ticket is held by a role working on it (drawn with a green dot) */
+    isWorking?: (t: Task) => boolean;
 }) => (
     <Box flex={1} minW="180px" maxW="280px">
         <HStack mb={3} gap={2}>
@@ -311,7 +320,7 @@ const KanbanColumn = ({ label, tasks, color, onTaskClick }: {
                 <Text fontSize="xs" color="var(--text-muted)" textAlign="center" py={4}>Empty</Text>
             ) : (
                 tasks.map(t => (
-                    <KanbanCard key={t.id} task={t} onClick={() => onTaskClick?.(t)} />
+                    <KanbanCard key={t.id} task={t} working={isWorking?.(t)} onClick={() => onTaskClick?.(t)} />
                 ))
             )}
         </VStack>
@@ -933,15 +942,28 @@ const ProjectView = () => {
         }
     }, [wsTasks, isConnected, name]);
 
+    // A ticket a role is working on (planning, in_progress, reviewing...) stays
+    // in the column it was taken from, with a green dot: states that only hold
+    // worked tickets get no column.
+    const isWorkingTask = (t: Task) => !!workflow && isWorkingOnly(workflow, t.status);
+    const columnOf = (t: Task): string => {
+        if (!workflow || !isWorkingOnly(workflow, t.status)) return t.status;
+        const from = t.ext?.claimed_from;
+        if (from && workflow.states[from]) return from;
+        const role = Object.values(workflow.roles).find(r => r.working === t.status && r.takes.length);
+        return role ? role.takes[0] : t.status;
+    };
+
     // Columns: the project workflow's states (in order), then any other status in use
     const boardColumns = (() => {
         if (!workflow) return COLUMNS;
-        const cols = Object.keys(workflow.states).map(k => ({
-            key: k, label: k.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()),
-        }));
+        const cols = Object.keys(workflow.states)
+            .filter(k => !isWorkingOnly(workflow, k))
+            .map(k => ({ key: k, label: k.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()) }));
         const known = new Set(cols.map(c => c.key));
         for (const t of tasks) {
-            if (!known.has(t.status)) { known.add(t.status); cols.push({ key: t.status, label: t.status }); }
+            const c = columnOf(t);
+            if (!known.has(c)) { known.add(c); cols.push({ key: c, label: c }); }
         }
         return cols;
     })();
@@ -1104,7 +1126,9 @@ const ProjectView = () => {
                                     key={col.key}
                                     label={col.label}
                                     color={STATUS_COLORS[col.key] || 'gray'}
-                                    tasks={tasks.filter(t => t.status === col.key)}
+                                    tasks={tasks.filter(t => columnOf(t) === col.key)
+                                        .sort((a, b) => Number(isWorkingTask(b)) - Number(isWorkingTask(a)))}
+                                    isWorking={isWorkingTask}
                                     onTaskClick={handleTaskClick}
                                 />
                             ))}
