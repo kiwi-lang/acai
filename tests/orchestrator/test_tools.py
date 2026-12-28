@@ -553,8 +553,9 @@ class TestParseScopeEdgeCases:
 class TestTypeToSchemaEdgeCases:
 
     def test_bare_list_no_args(self):
+        # an untyped list is still an array (it used to be "string": the model sent JSON text)
         result = _type_to_schema(list)
-        assert result == {"type": "string"}
+        assert result == {"type": "array", "items": {}}
 
     def test_union_none_first(self):
         result = _type_to_schema(Union[None, int])

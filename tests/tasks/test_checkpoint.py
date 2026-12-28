@@ -347,3 +347,67 @@ class TestCheckpointStaleHandling:
         assert chat_store.load_checkpoint(conv.id) is None
         messages = chat_store.read(conv.id)
         assert messages[-1] == {"role": "user", "content": "new question"}
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_the_task_clone(load_balancer, chat_store, graph_deps, tmp_path):
+    """A resumed run skips prepare(); its tools must still run in the task clone,
+    not in the workspace (lython 0522a526, 2026-12-28)."""
+    conv = chat_store.create(title="resume clone")
+    chat_store.append(conv.id, {"role": "user", "content": "hello"})
+    chat_store.save_checkpoint(conv.id, {"tool_round": 3, "payload": {
+        "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}],
+        "model": "test"}})
+    clone = str(tmp_path / "task-clone")
+    work = {"message": "hello", "conversation": conv.id, "agent": "default",
+            "spec_path": chat_store._msg_path(conv.id), "stream_id": conv.id,
+            "worktree": clone}
+    async with load_balancer.acquire() as worker:
+        graph = ConverseGraph.from_work(worker, work, **graph_deps)
+        async for _ in graph.run(work):
+            pass
+    assert graph._resolve_project_path() == clone
+
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_the_role_limit(load_balancer, chat_store, graph_deps):
+    """A resumed task run keeps the role's max_iterations, not the default 20."""
+    conv = chat_store.create(title="resume limit")
+    chat_store.append(conv.id, {"role": "user", "content": "hello"})
+    chat_store.save_checkpoint(conv.id, {"tool_round": 3, "payload": {
+        "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hello"}],
+        "model": "test"}})
+    work = {"message": "hello", "conversation": conv.id, "agent": "default",
+            "spec_path": chat_store._msg_path(conv.id), "stream_id": conv.id,
+            "max_iterations": 1500}
+    async with load_balancer.acquire() as worker:
+        graph = ConverseGraph.from_work(worker, work, **graph_deps)
+        async for _ in graph.run(work):
+            pass
+    assert graph._agent_max_iterations == 1500
+
+
+@pytest.mark.asyncio
+async def test_limit_clears_checkpoint_before_the_error(load_balancer, chat_store, graph_deps):
+    """A caller that stops at the limit's error event must find no checkpoint left:
+    the role's wrap-up turn used to resume the tool loop from it."""
+    from acai.tasks.graph import CompletedAcc, ToolLoopResult
+
+    conv = chat_store.create(title="limit")
+    chat_store.append(conv.id, {"role": "user", "content": "go"})
+    chat_store.save_checkpoint(conv.id, {"tool_round": 7, "payload": {"messages": []}})
+    work = {"message": "go", "conversation": conv.id, "agent": "default",
+            "spec_path": chat_store._msg_path(conv.id), "stream_id": conv.id}
+    calls = [{"id": "c1", "function": {"name": "shell_bash", "arguments": "{}"}}]
+    async with load_balancer.acquire() as worker:
+        graph = ConverseGraph.from_work(worker, work, **graph_deps)
+        payload = {"messages": [{"role": "user", "content": "go"}], "model": "test"}
+        seen = []
+        async for ev in graph.tool_loop(payload, result=ToolLoopResult(), max_iterations=0,
+                                        initial_acc=CompletedAcc(tool_calls=calls)):
+            seen.append(ev["event_type"])
+            if ev["event_type"] == "error":
+                break
+    assert "tool_limit" in seen and seen[-1] == "error"
+    assert chat_store.load_checkpoint(conv.id) is None

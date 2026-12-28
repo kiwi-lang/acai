@@ -351,6 +351,25 @@ export async function validateTrackerWorkflow(workflow: ProjectWorkflow): Promis
     return request(`/tracker/workflows/validate`, { method: 'POST', body: JSON.stringify({ workflow }) });
 }
 
+/** Read the state of the project's ticket PRs from the forge (ext.pr_state); the server skips calls within a minute of the last one. */
+export async function syncProjectPrs(project: string, force = false): Promise<{ changed: number; skipped?: boolean }> {
+    return request(`/tracker/projects/${encodeURIComponent(project)}/prs/sync`, {
+        method: 'POST', body: JSON.stringify({ force }),
+    });
+}
+
+/** Hide a ticket from the board (ext.archived), or show it again with archived=false. */
+export async function archiveTicket(id: string, archived = true): Promise<Task> {
+    return request<Task>(`/tracker/tasks/${encodeURIComponent(id)}/archive`, {
+        method: 'POST', body: JSON.stringify({ archived }),
+    });
+}
+
+/** Archive every ticket of the project whose PR is merged. */
+export async function archiveMergedTickets(project: string): Promise<{ archived: string[] }> {
+    return request(`/tracker/projects/${encodeURIComponent(project)}/archive`, { method: 'POST' });
+}
+
 export async function createTicket(project: string, title: string, description = ''): Promise<Task> {
     return request<Task>(`/tracker/projects/${encodeURIComponent(project)}/tasks`, {
         method: 'POST', body: JSON.stringify({ title, description, author: 'ui' }),
@@ -378,6 +397,36 @@ export async function addTaskNote(id: string, text: string, kind = 'comment'): P
 export interface TicketConversation {
     live: boolean; conversation: string; runs: number; run: number;
     messages: Array<{ role: string; content: any; name?: string; reasoning?: string; tool_calls?: any[] }>;
+}
+
+/** One agent run of a ticket (``inferred``: an old run, role and start read from the claim notes) */
+export interface TicketRun {
+    run: number; messages: number; tool_calls?: number;
+    role?: string; agent?: string; claimed_by?: string; provider?: string; from_state?: string;
+    started_at?: string; ended_at?: string; end_state?: string; inferred?: boolean;
+    conversation?: string;
+}
+
+export async function getTicketRuns(id: string): Promise<{ runs: TicketRun[]; live: TicketRun | null }> {
+    return request(`/tracker/tasks/${id}/conversations`);
+}
+
+export interface TicketContext {
+    text: string; updated_at: string; run: number; busy: boolean;
+    /** set while a rebuild runs: ``done`` of ``total`` runs, ``run`` = the one in work */
+    progress?: { done: number; total: number; run: number } | null;
+}
+
+export async function getTicketContext(id: string): Promise<TicketContext> {
+    return request<TicketContext>(`/tracker/tasks/${id}/context`);
+}
+
+export async function saveTicketContext(id: string, text: string): Promise<TicketContext> {
+    return request<TicketContext>(`/tracker/tasks/${id}/context`, { method: 'PUT', body: JSON.stringify({ text, author: 'ui' }) });
+}
+
+export async function rebuildTicketContext(id: string): Promise<{ started: boolean; runs: number }> {
+    return request(`/tracker/tasks/${id}/context/rebuild`, { method: 'POST' });
 }
 
 export async function getTicketConversation(id: string, run = 0): Promise<TicketConversation> {

@@ -115,6 +115,8 @@ def sandboxfield(default, *, backends: frozenset[str] = _ALL_BACKENDS):
     md: dict = {"backends": backends}
     if isinstance(default, list):
         return field(default_factory=list, metadata=md)
+    if isinstance(default, dict):
+        return field(default_factory=dict, metadata=md)
     return field(default=default, metadata=md)
 
 
@@ -201,9 +203,16 @@ class SandboxConfig:
     memory_limit: str = sandboxfield("4G", backends=_CONTAINER | _FIRECRACKER | _NSJAIL)
     writable_paths: list[str] = sandboxfield([], backends=_CONTAINER | _BUBBLEWRAP | _NSJAIL)
     readonly_paths: list[str] = sandboxfield([], backends=_CONTAINER | _BUBBLEWRAP | _NSJAIL)
+    # environment variables of the tool server (and so of every command it runs), e.g. a PATH
+    # that reaches the build tools mounted from the host, or CCACHE_DIR
+    env: dict[str, str] = sandboxfield({}, backends=_CONTAINER)
 
     # -- Container (docker / podman) ----------------------------------------
     image: str = sandboxfield("acai-sandbox", backends=_CONTAINER)
+    #: build ``image`` from this file when it is missing (default: acai's own
+    #: Containerfile, only for the default image); a project image should be
+    #: ``FROM localhost/acai-sandbox``, which runs ACAI's tool server
+    containerfile: str = sandboxfield("", backends=_CONTAINER)
     runtime: str = sandboxfield("podman", backends=_CONTAINER)
     rootless: bool = sandboxfield(True, backends=_CONTAINER)
 
@@ -261,6 +270,11 @@ class SandboxConfig:
                 section = (config_global.get() or {}).get(prefix) or {}
                 val = section.get(f.name) if isinstance(section, dict) else None
                 kwargs[f.name] = list(val) if isinstance(val, (list, tuple)) else base_val
+                continue
+            if etype is dict:
+                section = (config_global.get() or {}).get(prefix) or {}
+                val = section.get(f.name) if isinstance(section, dict) else None
+                kwargs[f.name] = {str(k): str(v) for k, v in val.items()} if isinstance(val, dict) else base_val
                 continue
             val = option(f"{prefix}.{f.name}", etype, base_val)
             kwargs[f.name] = val if val is not None else base_val

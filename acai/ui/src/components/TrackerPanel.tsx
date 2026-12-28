@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Box, VStack, HStack, Text, Badge, Button, NativeSelect, Textarea, Link } from '@chakra-ui/react';
 import {
-    getTrackerTask, claimTask, transitionTask, addTaskNote,
-    type ProjectWorkflow, type TrackerTaskView,
+    getTrackerTask, claimTask, transitionTask, addTaskNote, getTicketRuns,
+    type ProjectWorkflow, type TrackerTaskView, type TicketRun,
 } from '../services/api';
 import type { Task } from '../services/types';
 import Markdown from './Markdown';
@@ -10,6 +10,21 @@ import Markdown from './Markdown';
 const NOTE_COLORS: Record<string, string> = {
     transition: 'gray', plan: 'blue', run: 'cyan', review: 'purple', publish: 'green', comment: 'yellow',
 };
+
+/** An error (a traceback, an exception, a failed call) or a question to a person
+ *  (a line ending with "?" outside code), read from a note's text. */
+export const noteFlag = (body: string): 'error' | 'question' | null => {
+    const text = (body || '').replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]*`/g, '');
+    if (/^\s*(Traceback \(most recent call last\)|[A-Z]\w*(Error|Exception)\b:|Failed: |error: |fatal: )/m.test(body || '')
+        || /\b(RuntimeError|LLMRequestError|TimeoutError)\b/.test(body || '')) return 'error';
+    if (/\?\s*$/m.test(text) || /^\s*(questions?|open questions?)\s*:/im.test(text)) return 'question';
+    return null;
+};
+
+const FLAG_STYLE = {
+    error: { color: 'red', label: 'error' },
+    question: { color: 'orange', label: 'question' },
+} as const;
 
 const checkColor = (c: string) => {
     const v = (c || '').toUpperCase();
@@ -25,8 +40,8 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
     workflow: ProjectWorkflow;
     /** claim done: start the run (the modal's monitor) */
     onRunRole: () => void;
-    /** open the agent conversation (live while a run is going) */
-    onWatch?: () => void;
+    /** open an agent conversation: a saved run (1-based), else the live / last one */
+    onWatch?: (run?: number) => void;
 }) => {
     const [view, setView] = useState<TrackerTaskView | null>(null);
     const [busy, setBusy] = useState(false);
@@ -34,10 +49,17 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
     const [comment, setComment] = useState('');
     const [finishTo, setFinishTo] = useState('');
     const [moveTo, setMoveTo] = useState('');
+    const [runs, setRuns] = useState<{ runs: TicketRun[]; live: TicketRun | null }>({ runs: [], live: null });
+    const [runsState, setRunsState] = useState<'loading' | 'ok' | 'error'>('loading');
+    // history: from the latest comment on, plus `older` entries before it
+    const [older, setOlder] = useState(0);
 
     const load = useCallback(async (pr = false) => {
         try {
             setView(await getTrackerTask(task.id, pr));
+            getTicketRuns(task.id)
+                .then(r => { setRuns(r); setRunsState('ok'); })
+                .catch(() => setRunsState(st => (st === 'ok' ? st : 'error')));
         } catch (e: any) {
             setError(String(e?.message || e));
         }
@@ -70,6 +92,28 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
 
     const pr = view?.pr;
     const notes = view?.notes || [];
+    // from the second latest message (plan, review, run summary...: any note but
+    // a state move) on; `older` more entries on demand
+    const messageIdx = notes.flatMap((n, i) => (n.kind === 'transition' ? [] : [i]));
+    const windowStart = messageIdx.length >= 2 ? messageIdx[messageIdx.length - 2] : (messageIdx[0] ?? 0);
+    const firstShown = Math.max(0, windowStart - older);
+    const shownNotes = notes.slice(firstShown);
+    // the latest error / question before the window stays in sight
+    const pinned = (() => {
+        for (let i = firstShown - 1; i >= 0; i--) {
+            const n = notes[i];
+            if (n.kind !== 'transition' && noteFlag(n.body)) return n;
+        }
+        return null;
+    })();
+    const when = (s?: string) => s ? new Date(s + (/[+Z]/.test(s.slice(10)) ? '' : 'Z')).toLocaleString() : '';
+    const duration = (a?: string, b?: string) => {
+        if (!a || !b) return '';
+        const ms = new Date(b).getTime() - new Date(a).getTime();
+        if (!(ms > 0)) return '';
+        const m = Math.round(ms / 60000);
+        return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+    };
 
     return (
         <Box borderTop="1px solid" borderBottom="1px solid" borderColor="var(--border-primary)" py={3}>
@@ -107,7 +151,7 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
                         <Link href={pr?.url || ext.pr_url} target="_blank" color="var(--accent)">
                             PR #{pr?.number || ext.pr_number}
                         </Link>
-                        {pr && <Badge fontSize="2xs" colorScheme={pr.state === 'OPEN' ? 'green' : pr.state === 'MERGED' ? 'purple' : 'gray'}>{pr.state}{pr.isDraft ? ' (draft)' : ''}</Badge>}
+                        {pr && <Badge fontSize="2xs" color="white" bg={pr.isDraft ? '#59636e' : pr.state === 'OPEN' ? '#1f883d' : pr.state === 'MERGED' ? '#8250df' : '#cf222e'}>{pr.state}{pr.isDraft ? ' (draft)' : ''}</Badge>}
                         {pr?.reviewDecision && <Badge fontSize="2xs">{pr.reviewDecision}</Badge>}
                         {(pr?.checks || []).map(c => (
                             <Link key={c.name} href={c.url} target="_blank">
@@ -121,9 +165,9 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
 
                 {/* Actions */}
                 <HStack gap={2} wrap="wrap" pt={1}>
-                    {onWatch && (
-                        <Button size="xs" colorScheme={currentRole && ext.role ? 'cyan' : 'gray'} variant={currentRole && ext.role ? 'solid' : 'outline'} onClick={onWatch}>
-                            {currentRole && ext.role ? 'Watch live' : 'Agent conversation'}
+                    {onWatch && runs.live && (
+                        <Button size="xs" colorScheme="cyan" onClick={() => onWatch()}>
+                            Watch live
                         </Button>
                     )}
                     {waitingRoles.map(([name, r]) => r.runner === 'acai' ? (
@@ -159,7 +203,7 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
                         <NativeSelect.Field value={moveTo} onChange={e => setMoveTo(e.target.value)}
                             bg="var(--bg-input)" color="var(--text-heading)">
                             <option value="">Move to…</option>
-                            {Object.keys(workflow.states).filter(s => s !== status).map(s => (
+                            {(workflow.targets ? Object.keys(workflow.targets) : Object.keys(workflow.states)).filter(s => s !== status).map(s => (
                                 <option key={s} value={s}>{s}</option>
                             ))}
                         </NativeSelect.Field>
@@ -173,19 +217,83 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
                 </HStack>
                 {error && <Text color="var(--text-error, #e53e3e)">{error}</Text>}
 
-                {/* History */}
+                {/* Agent conversations: every run of an agent on the ticket */}
                 <Text fontSize="xs" fontWeight="medium" color="var(--text-tertiary)" pt={2}>
-                    History ({notes.length})
+                    Agent conversations ({runs.runs.length + (runs.live ? 1 : 0)})
                 </Text>
+                {runs.runs.length === 0 && !runs.live ? (
+                    <Text fontSize="2xs" color="var(--text-muted)">
+                        {runsState === 'ok' ? 'No agent has run on this ticket yet.'
+                            : runsState === 'error' ? 'The list of runs is not available (the server needs a restart for it).'
+                            : 'Loading…'}
+                    </Text>
+                ) : (
+                    <VStack align="stretch" gap={1}>
+                        {[...(runs.live ? [runs.live] : []), ...[...runs.runs].reverse()].map(r => {
+                            const isLive = runs.live === r;
+                            return (
+                                <HStack key={`${r.run}-${isLive}`} gap={2} px={2} py={1} borderRadius="md" cursor={onWatch ? 'pointer' : undefined}
+                                    bg="var(--bg-input)" border="1px solid" borderColor={isLive ? 'var(--accent)' : 'var(--border-secondary)'}
+                                    _hover={onWatch ? { borderColor: 'var(--accent)' } : undefined}
+                                    onClick={() => onWatch?.(isLive ? undefined : r.run)}
+                                    title={isLive ? 'Follow the live run' : `Open run ${r.run}'s conversation`}>
+                                    <Text fontSize="2xs" fontFamily="mono" color="var(--text-muted)" w="38px">#{r.run}</Text>
+                                    {isLive
+                                        ? <Badge fontSize="2xs" colorScheme="cyan">live</Badge>
+                                        : r.end_state && <Badge fontSize="2xs" colorScheme={r.end_state === workflow.error_state ? 'red' : 'gray'} variant="outline"
+                                            title="The ticket's state when the run ended">→ {r.end_state}</Badge>}
+                                    <Text fontSize="xs" color="var(--text-secondary)" fontWeight="medium">{r.role || 'run'}</Text>
+                                    <Text fontSize="2xs" color="var(--text-muted)" flex={1} minW={0} lineClamp={1}>
+                                        {[r.agent, r.claimed_by && r.claimed_by !== r.agent ? r.claimed_by : '', r.provider].filter(Boolean).join(' · ')}
+                                    </Text>
+                                    <Text fontSize="2xs" color="var(--text-muted)" whiteSpace="nowrap"
+                                        title={r.inferred ? 'Run saved before run details were recorded: start read from the claim note' : undefined}>
+                                        {when(r.started_at || r.ended_at)}{duration(r.started_at, r.ended_at) ? ` · ${duration(r.started_at, r.ended_at)}` : ''}
+                                    </Text>
+                                    <Text fontSize="2xs" color="var(--text-muted)" whiteSpace="nowrap">
+                                        {r.messages} msg{r.tool_calls ? ` · ${r.tool_calls} tools` : ''}
+                                    </Text>
+                                </HStack>
+                            );
+                        })}
+                    </VStack>
+                )}
+
+                {/* History: from the latest comment on; older entries on demand */}
+                <HStack pt={2} gap={2}>
+                    <Text fontSize="xs" fontWeight="medium" color="var(--text-tertiary)">
+                        History ({notes.length})
+                    </Text>
+                    {older > 0 && (
+                        <Button size="2xs" variant="ghost" color="var(--text-muted)" onClick={() => setOlder(0)}>
+                            Show latest only
+                        </Button>
+                    )}
+                </HStack>
+                {firstShown > 0 && (
+                    <Button size="2xs" variant="outline" alignSelf="flex-start" color="var(--text-secondary)"
+                        onClick={() => setOlder(o => o + 10)}>
+                        Load older history ({firstShown} more)
+                    </Button>
+                )}
                 <VStack align="stretch" gap={2}>
-                    {notes.map(n => n.kind === 'transition' ? (
+                    {[...(pinned ? [pinned] : []), ...shownNotes].map(n => n.kind === 'transition' ? (
                         <Text key={n.id} fontSize="2xs" color="var(--text-muted)">
                             {new Date(n.created_at + (n.created_at.includes('+') ? '' : 'Z')).toLocaleString()} · {n.author || '?'} · {n.body}
                         </Text>
                     ) : (
-                        <Box key={n.id} p={2} bg="var(--bg-input)" borderRadius="md" border="1px solid" borderColor="var(--border-secondary)">
+                        <Box key={`${n.id}${n === pinned ? '-pinned' : ''}`} p={2} bg="var(--bg-input)" borderRadius="md" border="1px solid"
+                            borderColor={noteFlag(n.body) === 'error' ? '#e53e3e' : noteFlag(n.body) === 'question' ? '#dd6b20' : 'var(--border-secondary)'}>
                             <HStack gap={2} mb={1}>
                                 <Badge fontSize="2xs" colorScheme={NOTE_COLORS[n.kind] || 'gray'}>{n.kind}</Badge>
+                                {noteFlag(n.body) && (
+                                    <Badge fontSize="2xs" colorPalette={FLAG_STYLE[noteFlag(n.body)!].color} variant="solid">
+                                        {FLAG_STYLE[noteFlag(n.body)!].label}
+                                    </Badge>
+                                )}
+                                {n === pinned && (
+                                    <Text fontSize="2xs" color="var(--text-muted)" fontStyle="italic">earlier, kept in sight</Text>
+                                )}
                                 <Text fontSize="2xs" color="var(--text-secondary)">{n.author}{n.role ? ` (${n.role})` : ''}</Text>
                                 <Text fontSize="2xs" color="var(--text-muted)">
                                     {new Date(n.created_at + (n.created_at.includes('+') ? '' : 'Z')).toLocaleString()}

@@ -1,0 +1,28 @@
+{
+  "name": "librarian",
+  "description": "reads what ticket runs keep rediscovering about a project and keeps its guide (workspace/projects/<p>/AGENTS.md) up to date",
+  "role": "system",
+  "provider": "auto",
+  "output_format": "messages",
+  "model_overrides": {
+    "temperature": 0.3,
+    "max_tokens": 12000
+  },
+  "context_sources": ["-"],
+  "tools": [
+    "code",
+    "filesystem",
+    "search"
+  ],
+  "tool_permissions": [
+    "read"
+  ],
+  "resource_permissions": [
+    "code:read",
+    "files:read"
+  ],
+  "max_iterations": 30,
+  "approval_required": false,
+  "uses_sandbox": false,
+  "scope": "global"
+}

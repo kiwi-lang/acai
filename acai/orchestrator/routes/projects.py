@@ -32,8 +32,16 @@ def create_projects_router(deps: RouterDeps) -> APIRouter:
     projects = deps.projects
     config = deps.config
 
+    def _sandbox_defaults() -> dict:
+        """The system sandbox values a project's overrides replace (UI placeholders)."""
+        sb = getattr(config, "sandbox", None)
+        if sb is None:
+            return {}
+        return {k: getattr(sb, k, None) for k in ("type", "image", "memory_limit", "network", "gpu",
+                                                  "env", "readonly_paths", "writable_paths")}
+
     def _project_json(p: Project) -> dict:
-        return asdict(p)
+        return {**asdict(p), "sandbox_defaults": _sandbox_defaults()}
 
     @router.get("/projects")
     def list_projects():
@@ -94,6 +102,12 @@ def create_projects_router(deps: RouterDeps) -> APIRouter:
                 setattr(proj, key, str(data[key] or "").strip())
         if "auto_run" in data:
             proj.auto_run = bool(data["auto_run"])
+        if "sandbox" in data:
+            from acai.orchestrator.projects import clean_sandbox_overrides
+            try:
+                proj.sandbox = clean_sandbox_overrides(data["sandbox"])
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
         projects.save(proj)
         return _project_json(proj)
 

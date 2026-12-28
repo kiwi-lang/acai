@@ -51,7 +51,7 @@ def test_tick_claims_and_runs_one_per_role(env):  # noqa: F811
     async def go():
         d = Dispatcher(svc, run_ticket)
         assert await d.tick() == 1          # one planner run at a time
-        assert d.runs[("p", "planner")]["task_id"] == a.id
+        assert d.runs[("p", "planner", a.id)]["task_id"] == a.id
         assert await d.tick() == 0          # planner busy, solver has nothing
         await asyncio.gather(*d._tasks.values())
         return d
@@ -185,3 +185,80 @@ def test_infra_errors_are_recognized():
     assert not _is_infra_error("Failed: 400 — context length exceeded")
     assert not _is_infra_error("Reply cut by the output-token limit")
     assert not _is_infra_error("error")
+
+
+def test_two_runs_per_role(env):  # noqa: F811
+    svc, _, _ = env
+    _auto(svc)
+    ids = [svc.create("p", f"s{i}", state="ready").id for i in range(3)]
+    plan_me = svc.create("p", "plan me")
+    gate = asyncio.Event
+    started = []
+
+    async def go():
+        release = gate()
+
+        async def run_ticket(tid):
+            started.append(tid)
+            await release.wait()
+            await asyncio.to_thread(svc.finish, tid, True, summary="done", agent="x")
+
+        d = Dispatcher(svc, run_ticket, max_runs=2, per_role=2)
+        assert await d.tick() == 2          # two solvers; the planner waits
+        assert d.running(("p", "solver")) == 2 and await d.tick() == 0
+        assert d.status()["per_role"] == 2 and len(d.status()["runs"]) == 2
+        release.set()
+        await asyncio.gather(*d._tasks.values())
+        return d
+
+    asyncio.run(go())
+    assert set(started) <= set(ids) and len(started) == 2
+    assert svc.queue.get(plan_me.id).status == "backlog"
+
+
+def test_restart_waits_for_the_runs_in_flight(env):  # noqa: F811
+    """A restart drains: no new run starts, the running one ends, then the server exits."""
+    svc, _, _ = env
+    _auto(svc)
+    a = svc.create("p", "a", priority=5)
+    svc.create("p", "b")
+    release = asyncio.Event()
+    exited: list[float] = []
+
+    async def run_ticket(tid):
+        await release.wait()
+        await asyncio.to_thread(svc.finish, tid, True, summary="plan\nSTATE: ready", agent="x")
+
+    async def go():
+        d = Dispatcher(svc, run_ticket)
+        assert await d.tick() == 1
+        d.restart_when_idle(lambda: exited.append(time.time()))
+        await asyncio.sleep(0.05)
+        assert d.draining and not exited          # the run is still going
+        assert await d.tick() == 0                # and nothing new starts
+        release.set()
+        await asyncio.wait_for(d._drain, 10)
+        return d
+
+    d = asyncio.run(go())
+    assert exited and not d.runs
+    assert svc.queue.get(a.id).status == "ready"
+
+
+def test_cancel_restart_resumes_dispatch(env):  # noqa: F811
+    svc, _, _ = env
+    _auto(svc)
+    svc.create("p", "a")
+
+    async def run_ticket(tid):
+        await asyncio.to_thread(svc.finish, tid, True, summary="plan\nSTATE: ready", agent="x")
+
+    async def go():
+        d = Dispatcher(svc, run_ticket)
+        d.draining = True
+        assert await d.tick() == 0
+        assert d.cancel_restart()
+        assert await d.tick() == 1
+        await asyncio.gather(*d._tasks.values())
+
+    asyncio.run(go())

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import types as _types
 import logging
 import pkgutil
 import re
@@ -145,10 +146,16 @@ def _type_to_schema(tp: Any) -> dict:
     if tp in _PRIMITIVE_MAP:
         return {"type": _PRIMITIVE_MAP[tp]}
 
+    if tp is dict:
+        return {"type": "object"}
+    if tp is list:
+        return {"type": "array", "items": {}}
+
     origin = get_origin(tp)
     args = get_args(tp)
 
-    if origin is Union and len(args) == 2 and type(None) in args:
+    # Optional[X] and the PEP 604 spelling X | None (types.UnionType)
+    if (origin is Union or origin is _types.UnionType) and len(args) == 2 and type(None) in args:
         inner = args[0] if args[1] is type(None) else args[1]
         return _type_to_schema(inner)
 

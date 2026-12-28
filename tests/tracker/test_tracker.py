@@ -11,7 +11,7 @@ import yaml
 
 from acai.orchestrator.projects import Project, ProjectStore
 from acai.queue.work import WorkQueue
-from acai.tracker import todo, workflow as wfmod
+from acai.tracker import forge, todo, workflow as wfmod
 from acai.tracker.service import TrackerError, TrackerService
 
 WF = {
@@ -184,6 +184,77 @@ def test_solver_branch_publish(env):
     assert branch in _git(forge_repo, "branch", "--list", branch)
 
 
+def _commit(repo, name, text, msg):
+    (repo / name).write_text(text)
+    _git(repo, "add", name)
+    _git(repo, "-c", "user.name=q", "-c", "user.email=q@q", "commit", "-qm", msg)
+
+
+def _published_branch(svc, proj):
+    """A solver ticket whose branch (one commit) is already on the forge, then
+    claimed again for a rework.  Returns (task, branch, task clone)."""
+    t = svc.create("p", "Rework", state="ready")
+    branch = svc.claim("p", "solver", "qwen").ext["branch"]
+    clone = proj.parent / "clone"
+    _git(proj.parent, "clone", "-q", str(proj), str(clone))
+    _git(clone, "checkout", "-q", "-b", branch)
+    _commit(clone, "new.txt", "x\n", "add")
+    _git(clone, "push", "-q", "origin", branch)
+    assert svc.finish(t.id, True, agent="qwen")["pushed"]
+    svc.transition(t.id, to="changes_requested")
+    svc.claim("p", "solver", "qwen")
+    return t, branch, clone
+
+
+def _update_on_forge(forge_repo, branch, name, text):
+    """Someone else pushes a commit on *branch* straight to the forge."""
+    other = forge_repo.parent / f"other-{name}"
+    _git(forge_repo.parent, "clone", "-q", "-b", branch, str(forge_repo), str(other))
+    _commit(other, name, text, f"forge edit of {name}")
+    _git(other, "push", "-q", "origin", branch)
+    return _git(other, "rev-parse", "HEAD")
+
+
+def test_publish_merges_forge_commits(env):
+    svc, proj, forge_repo = env
+    t, branch, clone = _published_branch(svc, proj)
+    theirs = _update_on_forge(forge_repo, branch, "other.txt", "o\n")
+    _commit(clone, "more.txt", "m\n", "rework")            # the rework, local only
+    _git(clone, "push", "-q", "origin", branch)
+    res = svc.finish(t.id, True, agent="qwen")
+    assert res["state"] == "review" and res["pushed"]
+    assert res["synced"]["merged"] and not res["synced"]["fast_forward"]
+    tip = _git(forge_repo, "rev-parse", branch)
+    assert _git(forge_repo, "merge-base", "--is-ancestor", theirs, tip) == ""
+    files = _git(forge_repo, "ls-tree", "--name-only", tip).split()
+    assert {"new.txt", "more.txt", "other.txt"} <= set(files)
+    assert _git(proj, "branch", "--show-current") == "main"   # checkout untouched
+    assert any("merged the forge" in n.body for n in svc.queue.notes(t.id, kind="publish"))
+
+
+def test_publish_forge_only_commits_fast_forward(env):
+    svc, proj, forge_repo = env
+    t, branch, _ = _published_branch(svc, proj)
+    theirs = _update_on_forge(forge_repo, branch, "other.txt", "o\n")
+    res = svc.finish(t.id, True, agent="qwen")
+    assert res["state"] == "review" and res["synced"]["fast_forward"]
+    assert _git(proj, "rev-parse", branch) == theirs == _git(forge_repo, "rev-parse", branch)
+
+
+def test_publish_conflict_goes_to_error_state(env):
+    svc, proj, forge_repo = env
+    t, branch, clone = _published_branch(svc, proj)
+    theirs = _update_on_forge(forge_repo, branch, "new.txt", "forge\n")
+    _commit(clone, "new.txt", "local\n", "rework")
+    _git(clone, "push", "-q", "origin", branch)
+    local = _git(proj, "rev-parse", branch)
+    res = svc.finish(t.id, True, agent="qwen")
+    assert res["state"] == "failed" and "new.txt" in res["error"]
+    assert svc.queue.get(t.id).status == "failed"
+    assert _git(proj, "rev-parse", branch) == local          # nothing changed
+    assert _git(forge_repo, "rev-parse", branch) == theirs
+
+
 def test_solver_without_commits(env):
     svc, _, _ = env
     t = svc.create("p", "Nothing", state="ready")
@@ -342,3 +413,132 @@ def test_checks_and_picked_outcome(env):
                      note="checks output")
     assert res["state"] == "failed" and svc.queue.get(t.id).status == "failed"
     assert any(n.body == "checks output" for n in svc.queue.notes(t.id))
+
+
+def test_sync_prs_and_archive(env, monkeypatch):
+    svc, _, _ = env
+    a = svc.create("p", "with open PR")
+    b = svc.create("p", "merged by branch")
+    c = svc.create("p", "no PR")
+    svc.queue.merge_ext(a.id, branch="agent/a", pr_number=7, pr_url="u7", pr_state="OPEN")
+    svc.queue.merge_ext(b.id, branch="agent/b")
+    prs = [{"number": 9, "url": "u9", "state": "MERGED", "headRefName": "agent/b"},
+           {"number": 7, "url": "u7", "state": "OPEN", "headRefName": "agent/a"}]
+    calls = []
+    monkeypatch.setattr(forge, "list_prs", lambda repo: calls.append(repo) or prs)
+    assert svc.sync_prs("p") == {"changed": 1, "prs": 2}
+    ext_b = svc.queue.get(b.id).ext
+    assert ext_b["pr_state"] == "MERGED" and ext_b["pr_number"] == 9 and ext_b["pr_url"] == "u9"
+    assert "pr_state" not in (svc.queue.get(c.id).ext or {})
+    # within a minute the forge is not asked again, unless max_age=0
+    assert svc.sync_prs("p")["skipped"] and len(calls) == 1
+    prs[1]["state"] = "MERGED"
+    assert svc.sync_prs("p", max_age=0)["changed"] == 1 and len(calls) == 2
+
+    assert sorted(svc.archive_merged("p")) == sorted([a.id, b.id])
+    assert svc.queue.get(a.id).ext["archived"] is True
+    assert svc.archive_merged("p") == []
+    svc.set_archived(a.id, False)
+    assert "archived" not in svc.queue.get(a.id).ext
+    svc.set_archived(c.id)
+    assert svc.queue.get(c.id).ext["archived"] is True
+
+
+def test_terminal_state_runs_hooks_once(env):
+    import threading
+    svc, _, _ = env
+    t = svc.create("p", "finish me")
+    seen, fired = [], threading.Event()
+    svc.on_terminal.append(lambda task: (seen.append((task.id, task.status)), fired.set()))
+    svc.transition(t.id, to="review")
+    assert not fired.wait(0.2)
+    svc.transition(t.id, to="done")
+    assert fired.wait(5) and seen == [(t.id, "done")]
+    fired.clear()
+    svc.transition(t.id, to="failed")   # terminal → terminal: nothing new to clean
+    assert not fired.wait(0.2) and len(seen) == 1
+    assert [x.id for x in svc.terminal_tasks("p")] == [t.id]
+
+
+def test_hard_clean_removes_clones_and_checkpoint(tmp_path):
+    from acai.tracker import cleanup
+    repo = tmp_path / "proj"
+    repo.mkdir()
+    clones = tmp_path / ".task-clones"
+    for name in ("task-abcdef12-solver", "task-abcdef12-reviewer", "task-99999999-solver"):
+        (clones / name / "src").mkdir(parents=True)
+
+    class Chat:
+        cleared = []
+        def load_checkpoint(self, conv): return {} if conv == "ephemeral-task-abcdef123456" else None
+        def clear_checkpoint(self, conv): self.cleared.append(conv)
+
+    chat = Chat()
+    removed = cleanup.hard_clean("abcdef123456", str(repo), chat)
+    assert sorted(os.path.basename(p) for p in removed["clones"]) == \
+        ["task-abcdef12-reviewer", "task-abcdef12-solver"]
+    assert not removed["container"] and chat.cleared == ["ephemeral-task-abcdef123456"]
+    assert os.listdir(clones) == ["task-99999999-solver"]
+    assert cleanup.hard_clean("abcdef123456", str(repo)) == {"clones": [], "container": ""}
+
+
+def test_hand_move_into_working_state_refused(env):
+    svc, _, _ = env
+    t = svc.create("p", "Replan", state="failed")
+    with pytest.raises(TrackerError, match="move it to 'backlog'") as exc:
+        svc.transition(t.id, to="planning", author="ui")
+    assert exc.value.status == 409 and svc.queue.get(t.id).status == "failed"
+    assert svc.transition(t.id, to="backlog", author="ui").status == "backlog"
+
+
+def test_ticket_conversations_route(env, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from acai.orchestrator.chat import ChatStore
+    from acai.orchestrator.routes.tracker import create_tracker_router
+
+    svc, _, _ = env
+    chat = ChatStore(str(tmp_path / "ws"))
+    t = svc.create("p", "Runs", state="ready")
+    svc.claim("p", "solver", "qwen")
+    # a run saved before run metadata existed: role from the claim note
+    chat.save_task_conversation("p", t.id, [{"role": "user", "content": "go"},
+                                             {"role": "tool_call", "name": "x", "content": "{}"}])
+    chat.save_task_conversation("p", t.id, [{"role": "user", "content": "again"}],
+                                meta={"role": "solver", "agent": "coder", "end_state": "review"})
+    app = FastAPI()
+    app.include_router(create_tracker_router(svc, lambda x: {"id": x.id}, chat))
+    runs = TestClient(app).get(f"/tracker/tasks/{t.id}/conversations").json()
+    assert runs["live"] is None
+    first, second = runs["runs"]
+    assert first["run"] == 1 and first["role"] == "solver" and first["inferred"]
+    assert first["claimed_by"] == "qwen" and first["tool_calls"] == 1 and first["messages"] == 2
+    assert second == {"run": 2, "messages": 1, "tool_calls": 0, "role": "solver",
+                      "agent": "coder", "end_state": "review"}
+
+
+def test_ticket_conversations_skip_external_claims(env, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from acai.orchestrator.chat import ChatStore
+    from acai.orchestrator.routes.tracker import create_tracker_router
+
+    svc, _, _ = env
+    chat = ChatStore(str(tmp_path / "ws"))
+    t = svc.create("p", "Runs", state="ready")
+    svc.claim("p", "solver", "qwen")
+    svc.transition(t.id, to="review")
+    svc.claim("p", "reviewer", "claude")     # external: its session is not saved here
+    chat.save_task_conversation("p", t.id, [{"role": "user", "content": "go"}])
+    app = FastAPI()
+    app.include_router(create_tracker_router(svc, lambda x: {"id": x.id}, chat))
+    (run,) = TestClient(app).get(f"/tracker/tasks/{t.id}/conversations").json()["runs"]
+    assert run["role"] == "solver" and run["claimed_by"] == "qwen"
+
+
+def test_claim_clears_last_error(env):
+    svc, _, _ = env
+    t = svc.create("p", "Flaky", state="ready")
+    svc.queue.update(t.id, error_log="RuntimeError: boom")
+    c = svc.claim("p", "solver", "qwen")
+    assert c.error_log == ""

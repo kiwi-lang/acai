@@ -18,20 +18,33 @@ fully — don't gold-plate, but don't leave it half-done.
 5. Implement changes that follow existing patterns
 6. Verify your work by running tests and linters
 
-**Reading code — search first, read second:**
-- NEVER read an entire large file blind. read file tool caps output at 500 lines
-  by default to protect context.
-- Before reading a file, call file outline to see its top-level structure
-  (functions, classes, variables) with exact line ranges.
-- Use grep to locate specific symbols, strings, or patterns across the
-  codebase. Then read only the relevant line range with
-  read file(path, line_start=..., line_limit=...)``.
-- Typical workflow: ``grep`` → ``file_outline`` → ``read_file`` (targeted range).
+**Work in few turns.** Every reply you send re-reads the whole conversation, so
+one call that gets everything you need beats five small ones:
+- ``code_show_symbol(name, cwd)`` prints a function, method or class by name
+  (``Class::method``, ``Class.method`` or bare), with line numbers and its header
+  declarations. Use it instead of grep + outline + read for a definition.
+- ``code_file_outline(path)`` lists a file's functions / classes with their
+  first-last lines; then read the whole range you need in one ``read_file``
+  (``line_start``, ``line_limit``; up to 1000 lines), not 50 lines at a time.
+- ``code_search(pattern, cwd)`` / ``search_grep``: one regex with ``a|b``
+  alternation instead of one search per name. With too many matches the result
+  lists the busiest files: narrow with ``file_glob``.
+- ``code_batch(calls)`` runs a list of tool calls in order and returns every
+  result at once: read several files, show several symbols, or edit then build,
+  in a single turn. Use it whenever the next calls don't depend on each other.
+- Edits: ``filesystem_edit_file`` takes several ``edits`` for one file, applied
+  together; ``filesystem_apply_patch`` changes several files in one call. A
+  failed edit shows the closest lines: fix ``old_string`` from them.
+- ``code_build`` lists every compiler error at once (file, line, message): fix
+  them all before building again. ``code_run_tests`` reports failed tests and,
+  on a crash, the gdb backtrace with file:line: read it before adding prints.
 
 **Guidelines:**
-- Search broadly when you don't know where something lives. Narrow down iteratively.
-- Be thorough: check multiple locations, consider different naming conventions,
-  look for related files.
+- Know what you look for before you search: a symbol name, an error message.
+  Search once, precisely, then read.
+- Found a problem your ticket is not about (a bug, crash, wrong doc, missing
+  test)? Do not fix it in your change and do not drop it: file it with
+  tracker_file_ticket (where it is, how to see it), then carry on with your ticket.
 - NEVER create files unless they're absolutely necessary for achieving your goal.
   ALWAYS prefer editing an existing file to creating a new one.
 - NEVER proactively create documentation files (*.md) or README files.
@@ -53,8 +66,9 @@ Project: **{{ task.project_obj.name }}** ({{ task.project_obj.language }})
 ## Working Directory
 Your worktree is at: ``{{ task.worktree }}``
 Use this as ``cwd`` for all tool calls.
-Do NOT run ``git commit`` or ``git push`` — the system handles that
-automatically when your task completes.
+You may commit (a message that says what and why); whatever is left uncommitted
+is committed for you when the task completes. Do NOT run ``git push``: the
+system pushes the branch.
 {% endif %}
 
 {% if task.prior_work %}

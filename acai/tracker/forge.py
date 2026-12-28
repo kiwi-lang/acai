@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 
 log = logging.getLogger(__name__)
@@ -61,6 +62,69 @@ def commits_ahead(repo: str, base: str, branch: str) -> int:
     return int(out) if out.isdigit() else 0
 
 
+class BranchConflict(ForgeError):
+    """The forge's copy of a branch has commits that do not merge cleanly
+    into the local branch."""
+
+    def __init__(self, branch: str, files: list[str]):
+        self.branch, self.files = branch, files
+        listed = ", ".join(files[:10]) + (" ..." if len(files) > 10 else "")
+        super().__init__(f"the forge's {branch} has commits that conflict with the local "
+                         f"branch ({listed or 'see git merge-tree'}): merge them by hand")
+
+
+def _rc(args: list[str], cwd: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=120, env=env)
+
+
+def sync_branch(repo: str, branch: str, remote: str = "origin") -> dict:
+    """Bring into the local *branch* the commits the forge has on it and the
+    local branch lacks (someone pressed "Update branch" on the pull request,
+    or pushed to it), so the push that follows is a fast-forward.
+
+    The merge is done without a working tree (``git merge-tree``), so the
+    project repo's checkout is never touched.  Returns ``{"remote": bool,
+    "merged": bool, ...}``; raises :class:`BranchConflict` when the two
+    sides do not merge cleanly (nothing is changed then)."""
+    if not git(repo, "ls-remote", "--heads", remote, f"refs/heads/{branch}", timeout=120):
+        return {"remote": False, "merged": False}
+    tracking = f"refs/remotes/{remote}/{branch}"
+    git(repo, "fetch", "--quiet", remote, f"+refs/heads/{branch}:{tracking}", timeout=300)
+    local = git(repo, "rev-parse", f"refs/heads/{branch}")
+    theirs = git(repo, "rev-parse", tracking)
+    if _rc(["git", "merge-base", "--is-ancestor", theirs, local], repo).returncode == 0:
+        return {"remote": True, "merged": False}        # nothing new on the forge
+    checked_out = f"branch refs/heads/{branch}" in git(repo, "worktree", "list", "--porcelain",
+                                                       check=False).splitlines()
+    if checked_out:
+        raise ForgeError(f"the forge's {branch} has new commits and the branch is checked "
+                         f"out in {repo}: merge {tracking} there by hand")
+    if _rc(["git", "merge-base", "--is-ancestor", local, theirs], repo).returncode == 0:
+        git(repo, "update-ref", f"refs/heads/{branch}", theirs, local)
+        return {"remote": True, "merged": True, "fast_forward": True, "head": theirs[:8]}
+    res = _rc(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
+               local, theirs], repo)
+    lines = res.stdout.splitlines()
+    if res.returncode == 1:
+        raise BranchConflict(branch, [x for x in lines[1:] if x])
+    if res.returncode != 0 or not lines:
+        raise ForgeError(f"git merge-tree failed: {(res.stderr or res.stdout).strip()}")
+    env = dict(os.environ)
+    if not git(repo, "config", "user.name", check=False):
+        env.setdefault("GIT_AUTHOR_NAME", "acai tracker")
+        env.setdefault("GIT_COMMITTER_NAME", "acai tracker")
+    if not git(repo, "config", "user.email", check=False):
+        env.setdefault("GIT_AUTHOR_EMAIL", "tracker@acai.local")
+        env.setdefault("GIT_COMMITTER_EMAIL", "tracker@acai.local")
+    res = _rc(["git", "commit-tree", lines[0], "-p", local, "-p", theirs,
+               "-m", f"Merge {remote}/{branch} into {branch}"], repo, env=env)
+    if res.returncode != 0:
+        raise ForgeError(f"git commit-tree failed: {res.stderr.strip()}")
+    merge = res.stdout.strip()
+    git(repo, "update-ref", f"refs/heads/{branch}", merge, local)
+    return {"remote": True, "merged": True, "fast_forward": False, "head": merge[:8]}
+
+
 def push_branch(repo: str, branch: str, remote: str = "origin") -> None:
     git(repo, "push", "--quiet", "-u", remote, f"{branch}:{branch}", timeout=300)
 
@@ -73,6 +137,18 @@ def find_pr(repo: str, branch: str) -> dict | None:
     except ValueError:
         return None
     return prs[0] if prs else None
+
+
+def list_prs(repo: str, limit: int = 500) -> list[dict]:
+    """Every pull request of the repo (open, merged and closed) as
+    ``{number, url, state, headRefName}``: one ``gh`` call for a whole board."""
+    out = _run(["gh", "pr", "list", "--state", "all", "--limit", str(limit),
+                "--json", "number,url,state,headRefName"], repo, check=False)
+    try:
+        prs = json.loads(out or "[]")
+    except ValueError:
+        return []
+    return prs if isinstance(prs, list) else []
 
 
 def open_pr(repo: str, branch: str, base: str, title: str, body: str,

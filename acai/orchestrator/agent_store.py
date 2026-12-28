@@ -555,6 +555,16 @@ def resolve_task(task, config: Any, chat: Any, projects: Any) -> dict:
     if resolved["project"] and projects is not None:
         resolved["project_obj"] = projects.get(resolved["project"])
 
+    # what past tickets taught about the project (acai/improve/project_guide.py)
+    resolved["project_guide"] = ""
+    resolved["project_guide_path"] = ""
+    root = getattr(projects, "root", "") if projects is not None else ""
+    if resolved["project"] and isinstance(root, str) and root:
+        from acai.improve.project_guide import GUIDE_FILE, load_guide
+
+        resolved["project_guide"] = load_guide(os.path.dirname(root), resolved["project"])
+        resolved["project_guide_path"] = os.path.join(root, resolved["project"], GUIDE_FILE)
+
     resolved["project_spec"] = ""
     if hasattr(config, "scribe"):
         spec_file = os.path.join(config.scribe.specs_dir, "spec.md")
@@ -605,6 +615,7 @@ def fold_tool_history(
     *,
     full_turns: int | None = None,
     max_result_chars: int | None = None,
+    max_block_chars: int | None = None,
 ) -> list[dict]:
     """Turn persisted ``tool_call``/``tool_result`` rows into prompt text.
 
@@ -619,12 +630,18 @@ def fold_tool_history(
     The last *full_turns* user turns keep truncated results
     (*max_result_chars* each); older turns keep only call signatures.
     Defaults: ``ACAI_HISTORY_TOOL_TURNS`` (3) and
-    ``ACAI_HISTORY_TOOL_RESULT_CHARS`` (1500).
+    ``ACAI_HISTORY_TOOL_RESULT_CHARS`` (1500).  One block holds at most
+    *max_block_chars* (``ACAI_HISTORY_TOOL_BLOCK_CHARS``, 40000): a turn
+    with hundreds of calls keeps its newest ones and a count of the rest
+    (a solver turn of ~500 calls once folded into ~260k tokens, more than
+    the model's context).
     """
     if full_turns is None:
         full_turns = _env_int("ACAI_HISTORY_TOOL_TURNS", 3)
     if max_result_chars is None:
         max_result_chars = _env_int("ACAI_HISTORY_TOOL_RESULT_CHARS", 1500)
+    if max_block_chars is None:
+        max_block_chars = _env_int("ACAI_HISTORY_TOOL_BLOCK_CHARS", 40000)
 
     # Index of the user message that starts each turn, to decide verbosity.
     user_idx = [i for i, m in enumerate(messages) if m.get("role") == "user"]
@@ -635,8 +652,31 @@ def fold_tool_history(
     out: list[dict] = []
     pending: list[str] = []
 
+    def capped(lines: list[str]) -> list[str]:
+        if max_block_chars <= 0 or sum(len(x) + 1 for x in lines) <= max_block_chars:
+            return lines
+        # entries = a call line and the result lines after it; keep the newest
+        entries: list[list[str]] = []
+        for line in lines:
+            if line.startswith("- call ") or not entries:
+                entries.append([line])
+            else:
+                entries[-1].append(line)
+        kept: list[list[str]] = []
+        size = 0
+        for entry in reversed(entries):
+            n = sum(len(x) + 1 for x in entry)
+            if kept and size + n > max_block_chars:
+                break
+            kept.append(entry)
+            size += n
+        kept.reverse()
+        dropped = len(entries) - len(kept)
+        head = [f"- ... {dropped} earlier tool calls of this turn omitted"] if dropped else []
+        return head + [x for entry in kept for x in entry]
+
     def flush_into(msg: dict) -> dict:
-        block = "<tool_history>\n" + "\n".join(pending) + "\n</tool_history>"
+        block = "<tool_history>\n" + "\n".join(capped(pending)) + "\n</tool_history>"
         content = msg.get("content") or ""
         return {**msg, "content": f"{block}\n\n{content}" if content else block}
 
@@ -704,9 +744,14 @@ def load_context_sources(agent: AgentDef, resolved: dict) -> str:
     sources = list(agent.context_sources or DEFAULT_CONTEXT_SOURCES)
     if sources == ["-"]:
         return ""
+    guide = ""
+    if resolved.get("project_guide"):
+        guide = ("## Project guide\n\nWritten from earlier tickets of this project (where things are, "
+                 "how to build and test, known traps): trust it before exploring. Kept at "
+                 f"{resolved.get('project_guide_path', '')}.\n\n{resolved['project_guide'].strip()}")
     root = _context_root(resolved)
     if not root:
-        return ""
+        return "# Project instructions\n\n" + guide if guide else ""
 
     budget = _env_int("ACAI_CONTEXT_SOURCES_CHARS", 20000)
     real_root = os.path.realpath(root)
@@ -737,6 +782,8 @@ def load_context_sources(agent: AgentDef, resolved: dict) -> str:
                 break
         if budget <= 0:
             break
+    if guide:
+        parts.insert(0, guide)
     if not parts:
         return ""
     return "# Project instructions\n\n" + "\n\n".join(parts)

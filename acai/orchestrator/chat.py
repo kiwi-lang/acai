@@ -287,10 +287,12 @@ class ChatStore:
 
     def save_task_conversation(
         self, project: str, task_id: str, messages: list[dict],
+        meta: dict | None = None,
     ) -> str:
         """Append a new conversation file and return its path.
 
-        Determines the next ``conv_N.json`` number automatically.
+        Determines the next ``conv_N.json`` number automatically.  *meta*
+        (who ran it, when, how it ended) goes to ``conv_N.meta.json``.
         """
         td = self._task_dir(project, task_id)
         os.makedirs(td, exist_ok=True)
@@ -299,7 +301,31 @@ class ChatStore:
         path = os.path.join(td, f"conv_{n}.json")
         with self._lock:
             self._write_json(path, messages)
+            if meta:
+                self._write_json(os.path.join(td, f"conv_{n}.meta.json"), meta)
         return path
+
+    def task_runs(self, project: str, task_id: str) -> list[dict]:
+        """The saved runs of a task, oldest first: ``{run, path, meta,
+        messages, tool_calls, saved_at}`` (``meta`` is ``{}`` for runs saved
+        before run metadata existed)."""
+        out = []
+        for i, path in enumerate(self.task_history(project, task_id), 1):
+            meta: dict = {}
+            mp = path[:-len(".json")] + ".meta.json"
+            if os.path.isfile(mp):
+                try:
+                    with open(mp, encoding="utf-8") as f:
+                        meta = json.load(f) or {}
+                except (json.JSONDecodeError, OSError):
+                    meta = {}
+            msgs = self.read_task_conversation(path)
+            out.append({
+                "run": i, "path": path, "meta": meta, "messages": len(msgs),
+                "tool_calls": sum(1 for m in msgs if m.get("role") == "tool_call"),
+                "saved_at": os.path.getmtime(path),
+            })
+        return out
 
     @staticmethod
     def _try_load_meta(mp: str, conv_id: str, out: list[dict]) -> None:

@@ -8,7 +8,7 @@ import os
 from acai.orchestrator.tools import tool
 
 
-_DEFAULT_MAX_LINES = 500
+_DEFAULT_MAX_LINES = 1000
 
 
 @tool(permissions=("read",), resources=("files:read",))
@@ -24,8 +24,9 @@ def read_file(
     """Read the contents of a file, optionally a slice of lines.
 
     Large files are truncated to ``max_lines`` by default. Use
-    ``file_outline`` or ``grep`` first to locate the section you need,
-    then pass ``line_start`` / ``line_limit`` to read just that range.
+    ``file_outline`` or ``code_show_symbol`` to find the section you need,
+    then read it in one range (``line_start`` / ``line_limit``): one read of
+    200 lines beats four of 50.
 
     Args:
         path: Path to the file.
@@ -34,7 +35,7 @@ def read_file(
         line_limit: Maximum number of lines to return after line_start. Use 0 for no limit.
         offset: Alias for line_start (1-based line offset).
         limit: Alias for line_limit (max lines to return).
-        max_lines: Safety cap when reading the whole file (default 500). Set to 0 to disable.
+        max_lines: Safety cap when reading the whole file (default 1000). Set to 0 to disable.
     """
     start = line_start or offset
     cap = line_limit or limit
@@ -46,8 +47,11 @@ def read_file(
 
         if start > 0:
             s = max(start - 1, 0)
-            e = total if cap <= 0 else s + cap
-            return "".join(lines[s:e])
+            e = total if cap <= 0 else min(s + cap, total)
+            body = "".join(lines[s:e])
+            if e < total or s > 0:
+                body += f"\n--- lines {s + 1}-{e} of {total} ---\n"
+            return body
 
         if max_lines > 0 and total > max_lines:
             content = "".join(lines[:max_lines])
@@ -66,37 +70,161 @@ def read_file(
 @tool(permissions=("write",), resources=("files:write",), sandbox=True)
 def edit_file(
     path: str,
-    old_string: str,
-    new_string: str,
+    old_string: str = "",
+    new_string: str = "",
     replace_all: bool = False,
+    edits: list[dict] | None = None,
 ) -> str:
-    """Edit a file by exact string replacement (like a minimal patch).
+    """Edit a file by replacing text: one replacement, or several in one call with ``edits``.
+
+    ``old_string`` must match one place in the file (add surrounding lines to make it
+    unique) unless ``replace_all``. When there is no exact match the edit retries
+    ignoring trailing whitespace, one level of escaping (``\\n`` for a newline), then
+    indentation. A miss returns the closest lines of the file, numbered, so the next
+    try needs no re-read. Success returns the edited lines with a few around them.
 
     Args:
         path: Path to the file.
         old_string: Text to find.
         new_string: Replacement text.
-        replace_all: If true, replace every occurrence; otherwise exactly one.
+        replace_all: Replace every occurrence instead of exactly one.
+        edits: Several edits of this file in one call, applied in order, all or none: [{"old_string": "...", "new_string": "...", "replace_all": false}, ...].
     """
+    from acai.tools._lib import textedit
+
+    todo = list(edits or [])
+    if old_string or new_string:
+        todo.insert(0, {"old_string": old_string, "new_string": new_string,
+                        "replace_all": replace_all})
+    if not todo:
+        return json.dumps({"error": "nothing to edit: give old_string/new_string or edits"})
     try:
         with open(path, encoding="utf-8") as f:
             content = f.read()
-        if old_string not in content:
-            return json.dumps({"error": "old_string not found", "path": path})
-        if replace_all:
-            new_content = content.replace(old_string, new_string)
-            n = content.count(old_string)
-        else:
-            idx = content.index(old_string)
-            new_content = (
-                content[:idx] + new_string + content[idx + len(old_string):]
-            )
-            n = 1
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(new_content)
-        return json.dumps({"ok": True, "path": path, "replacements": n})
     except OSError as exc:
         return json.dumps({"error": str(exc)})
+    ranges: list[tuple[int, int]] = []
+    notes: list[str] = []
+    count = 0
+    for i, e in enumerate(todo):
+        try:
+            content, found, r = textedit.apply_one(
+                content, str(e.get("old_string", "")), str(e.get("new_string", "")),
+                bool(e.get("replace_all", False)))
+        except textedit.EditError as exc:
+            info = {**exc.info, "path": path}
+            if len(todo) > 1:
+                info["edit"] = i
+                info["applied"] = "none (edits are all or nothing)"
+            return json.dumps(info)
+        # earlier ranges move with the lines this edit added or removed
+        delta = found.new_string.count("\n") - str(e.get("old_string", "")).count("\n")
+        first = r[0][0]
+        ranges = [(a + delta, b + delta) if a > first else (a, b) for a, b in ranges] + r
+        count += len(r)
+        if found.strategy != "exact":
+            notes.append(f"edit {i}: matched with {found.strategy}" if len(todo) > 1
+                         else f"matched with {found.strategy}")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+    except OSError as exc:
+        return json.dumps({"error": str(exc)})
+    out: dict = {"ok": True, "path": path, "replacements": count}
+    if notes:
+        out["note"] = "; ".join(notes)
+    shown = []
+    for a, b in sorted(ranges)[:6]:
+        shown.append(textedit.numbered(content, a, b, context=2, cap=30))
+    out["result"] = "\n...\n".join(shown)
+    return json.dumps(out)
+
+
+@tool(permissions=("write",), resources=("files:write",), sandbox=True)
+def apply_patch(patch: str, cwd: str = ".") -> str:
+    """Change several files in one call with a patch (add, delete, update, move), all or none.
+
+    The format (lines of an update hunk: ``' '`` context, ``-`` removed, ``+`` added; the
+    ``@@`` line names a line the hunk comes after or starts at, e.g. a function signature)::
+
+        *** Begin Patch
+        *** Update File: src/a.cpp
+        @@ int f(int x) {
+        -    return x;
+        +    return x + 1;
+        *** Add File: src/new.h
+        +#pragma once
+        *** Delete File: src/old.h
+        *** End Patch
+
+    Context and removed lines are matched exactly, then ignoring trailing whitespace,
+    then ignoring indentation. Nothing is written unless every section applies.
+
+    Args:
+        patch: The patch text.
+        cwd: Directory the file paths are relative to.
+    """
+    from acai.tools._lib import textedit
+
+    try:
+        ops = textedit.parse_patch(patch)
+    except textedit.EditError as exc:
+        return json.dumps(exc.info)
+    root = os.path.abspath(cwd or ".")
+
+    def full(p: str) -> str:
+        return p if os.path.isabs(p) else os.path.join(root, p)
+
+    writes: dict[str, str | None] = {}     # path -> content (None = delete)
+    summary = []
+    try:
+        for op in ops:
+            target = full(op.path)
+            if op.kind == "add":
+                if os.path.exists(target) and target not in writes:
+                    raise textedit.EditError(f"{op.path} exists: use Update File")
+                body = "\n".join(l[1:] if l.startswith("+") else l for l in op.lines)
+                writes[target] = body if body.endswith("\n") or not body else body + "\n"
+                summary.append({"path": op.path, "action": "added",
+                                "lines": body.count("\n") + 1})
+            elif op.kind == "delete":
+                if not os.path.exists(target):
+                    raise textedit.EditError(f"{op.path} does not exist")
+                writes[target] = None
+                summary.append({"path": op.path, "action": "deleted"})
+            else:
+                if target in writes and writes[target] is not None:
+                    content = writes[target]
+                else:
+                    try:
+                        with open(target, encoding="utf-8") as f:
+                            content = f.read()
+                    except OSError as exc:
+                        raise textedit.EditError(f"{op.path}: {exc}")
+                new, ranges = textedit.apply_update(content, op.lines, op.path)
+                dest = full(op.move_to) if op.move_to else target
+                if op.move_to:
+                    writes[target] = None
+                writes[dest] = new
+                shown = "\n...\n".join(textedit.numbered(new, a, b, context=1, cap=20)
+                                        for a, b in ranges[:4])
+                summary.append({"path": op.move_to or op.path,
+                                "action": "moved" if op.move_to else "updated",
+                                "hunks": len(ranges), "result": shown})
+    except textedit.EditError as exc:
+        return json.dumps({**exc.info, "applied": "none"})
+    try:
+        for target, content in writes.items():
+            if content is None:
+                if os.path.exists(target):
+                    os.remove(target)
+                continue
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(content)
+    except OSError as exc:
+        return json.dumps({"error": str(exc), "applied": "partial"})
+    return json.dumps({"ok": True, "files": summary})
 
 
 @tool(permissions=("write",), resources=("files:write",), sandbox=True)

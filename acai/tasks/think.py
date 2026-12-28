@@ -36,7 +36,7 @@ class ThinkGraph(TaskGraph):
     async def run(self, work: dict) -> AsyncIterator[dict]:
         # Resume from checkpoint if the tool loop was interrupted
         if self._has_checkpoint():
-            async for event in self._resume_from_checkpoint():
+            async for event in self._resume_from_checkpoint(work):
                 yield event
                 if event.get("event_type") == "error":
                     return

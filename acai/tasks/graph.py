@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, TYPE_CHECKING
 
 from acai.orchestrator.permissions import answer_kind
+from acai.tasks import batch as _batch
 from acai.tasks.hooks import (HookChain, HookContext, LoopGuardHook, LoopHooks, ToolDecision, build_chain,
                               tool_call_args, tool_call_parts)
 from acai.utils.audit import AuditTrail, NullAuditTrail
@@ -71,6 +72,42 @@ _CONTINUE_PROMPT = (
     "counts toward it). Continue exactly where it stopped, without repeating what "
     "you already wrote and without long deliberation; finish the reply."
 )
+
+
+def _rounds_left_note(max_iterations: int, done: int) -> str:
+    """The note sent once when *done* tool rounds leave few before the cap
+    (3, or 2 under a cap of 10); empty otherwise or for small caps."""
+    if not max_iterations or max_iterations < 6:
+        return ""
+    warn_at = 3 if max_iterations >= 10 else 2
+    if max_iterations - done != warn_at:
+        return ""
+    return (f"[harness] {warn_at} tool rounds left before this run stops. Stop "
+            "exploring: use them only for what your answer cannot do without, "
+            "then give your final answer in full.")
+#: follow-ups asked when a ticket run's reply stops mid-work (no tool call, no final report)
+_MAX_NUDGES = 2
+_NUDGE_PROMPT = (
+    "Your last reply ended your turn without a tool call, but it does not read like your "
+    "final report. If there is more to do, continue now with the next tool call. If the "
+    "work is done, reply with the final report: what you changed, what you tested, and the "
+    "`STATE: <state>` line."
+)
+_STATE_LINE_RE = re.compile(r"^\s*\**STATE\**\s*:\s*\S+", re.MULTILINE | re.IGNORECASE)
+
+
+def unfinished_reply(text: str) -> bool:
+    """A final reply of a ticket run that reads like the middle of the work.
+
+    It names no ``STATE:`` and is short or announces a next step ("Rebuild and
+    check:"). A real final report is a summary of a few paragraphs.
+    """
+    body = (text or "").strip()
+    if _STATE_LINE_RE.search(body):
+        return False
+    if not body:
+        return True
+    return body.endswith(":") or len(body) < 300
 def with_loop_guard(hooks: "LoopHooks | None") -> "LoopHooks | None":
     """*hooks* plus a default :class:`LoopGuardHook`, unless one is there or it is turned off."""
     members = list(hooks.hooks) if isinstance(hooks, HookChain) else ([hooks] if hooks else [])
@@ -148,23 +185,84 @@ def _estimate_tokens(messages: list[dict]) -> int:
         return int(total / 3.2)
 
 
+_OVERFLOW_RE = re.compile(r"maximum context length is (\d+) tokens.*?(?:contains|requested) (\d+)",
+                          re.S | re.I)
+
+
+def context_overflow(event: dict) -> tuple[int, int] | None:
+    """``(context_window, prompt_tokens)`` of an error event that says the
+    prompt did not fit the model (vLLM / OpenAI wording), else None."""
+    data = event.get("data") if isinstance(event, dict) else None
+    text = data.get("message") or data.get("error") or "" if isinstance(data, dict) else str(data or "")
+    m = _OVERFLOW_RE.search(str(text))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+#: bounds of the real/estimated token ratio learned from the server's counts
+_SCALE_MIN, _SCALE_MAX = 1.0, 3.0
+
+
+def _shrink_largest(messages: list[dict], available: int) -> tuple[list[dict], bool]:
+    """Last resort when few messages are too large (a folded ``<tool_history>``,
+    a huge tool result): cut the middle out of the largest text contents until
+    the estimate fits.  The first system message and the last message are kept
+    whole while anything else can shrink."""
+    est = _estimate_tokens(messages)
+    if est <= available or available <= 0:
+        return messages, False
+    out = [dict(m) for m in messages]
+    first_sys = 0 if out and out[0].get("role") == "system" else -1
+
+    def size(i):
+        c = out[i].get("content")
+        return len(c) if isinstance(c, str) else 0
+
+    changed = False
+    for _ in range(40):
+        if est <= available:
+            break
+        idx = [i for i in range(len(out)) if i not in (first_sys, len(out) - 1) and size(i) > 2000]
+        if not idx:
+            idx = [i for i in range(len(out)) if size(i) > 2000]
+        if not idx:
+            break
+        i = max(idx, key=size)
+        text = out[i]["content"]
+        # chars to drop: the overshoot at ~3 chars a token, at least half the text
+        cut = max(len(text) // 2, int((est - available) * 3.5))
+        cut = min(cut, len(text) - 1000)
+        keep = (len(text) - cut) // 2
+        out[i]["content"] = (text[:keep] + f"\n...[{cut} chars cut to fit the context]...\n"
+                             + text[len(text) - keep:])
+        changed = True
+        est = _estimate_tokens(out)
+    if not changed:
+        return messages, False
+    log.warning("Context shrunk by cutting large messages: now ~%d tokens (budget %d)",
+                est, available)
+    return out, True
+
+
 def enforce_context_limit(
     messages: list[dict],
     context_window: int,
     max_tokens: int,
     *,
     keep_recent: int = 10,
+    scale: float = 1.0,
 ) -> tuple[list[dict], bool]:
     """Truncate messages to fit within the context budget.
 
     Returns ``(messages, was_truncated)``.  Keeps the system message(s)
     at the start and the last *keep_recent* messages.  Drops the middle
-    and inserts a truncation marker.
+    and inserts a truncation marker.  *scale* is how many real prompt
+    tokens one estimated token turned out to be (the tool definitions the
+    worker adds, the chat template, the tokenizer): the budget shrinks by it.
     """
     if not messages or context_window <= 0:
         return messages, False
 
-    available = int((context_window - max_tokens) * _HARD_LIMIT_RATIO)
+    available = int((context_window - max_tokens) * _HARD_LIMIT_RATIO / max(scale, 1.0))
     estimated = _estimate_tokens(messages)
 
     if estimated <= available:
@@ -182,7 +280,7 @@ def enforce_context_limit(
     non_system = messages[system_end:]
 
     if len(non_system) <= keep_recent:
-        return messages, False
+        return _shrink_largest(messages, available)
 
     recent = non_system[-keep_recent:]
     system_tokens = _estimate_tokens(system_msgs)
@@ -196,6 +294,7 @@ def enforce_context_limit(
     truncated = system_msgs + [
         {"role": "system", "content": _TRUNCATION_MARKER},
     ] + recent
+    truncated, _ = _shrink_largest(truncated, available)
 
     log.warning(
         "Context hard-truncated: ~%d tokens -> ~%d tokens "
@@ -536,6 +635,7 @@ class TaskGraph:
             ]
         if not tool_defs:
             self._allowed_tools = set()
+            self.audit.offer(agent_def.name, ())
             return None, ""
 
         self._allowed_tools = {
@@ -543,6 +643,7 @@ class TaskGraph:
             for td in tool_defs
             if "function" in td and "name" in td["function"]
         }
+        self.audit.offer(agent_def.name, self._allowed_tools)
 
         lines: list[str] = []
         for td in tool_defs:
@@ -597,7 +698,12 @@ class TaskGraph:
         except (TypeError, ValueError):
             out = token_count
         self.usage["calls"] += 1
-        self.usage["input_tokens"] += inp or _estimate_tokens(payload.get("messages", []))
+        est = _estimate_tokens(payload.get("messages", []))
+        self.usage["input_tokens"] += inp or est
+        if inp and est > 2000:
+            # how far off the estimate is (tool definitions, template, tokenizer):
+            # the next trims use it; a small prompt says little about a big one
+            self._token_scale = min(_SCALE_MAX, max(_SCALE_MIN, inp / est))
         self.usage["output_tokens"] += out
 
     def _record_cost(self, payload: dict, done_data: dict) -> None:
@@ -1050,6 +1156,13 @@ class TaskGraph:
         }
         if self._last_work and self._last_work.get("project"):
             ctx["project"] = self._last_work["project"]
+            overrides = self._project_sandbox(self._last_work["project"])
+            if overrides:
+                ctx["sandbox"] = overrides
+        ticket = (self._last_work or {}).get("ticket") or {}
+        if ticket.get("id"):
+            # the ticket this run works (tracker_file_ticket links what it files to it)
+            ctx["ticket"], ctx["role"] = ticket["id"], ticket.get("role", "")
         if self._agent_uses_sandbox if sandbox is None else sandbox:
             ctx["uses_sandbox"] = True
 
@@ -1061,6 +1174,19 @@ class TaskGraph:
         if result.error:
             return f"[Tool error] {result.error}"
         return result.text or ""
+
+    def _project_sandbox(self, name: str) -> dict:
+        """The project's sandbox overrides (``Project.sandbox``), or ``{}``."""
+        projects = getattr(self, "projects", None)
+        if projects is None or not name:
+            return {}
+        try:
+            proj = projects.get(name)
+        except Exception:  # noqa: BLE001 - a broken definition must not fail the tool call
+            log.warning("could not read project %s", name, exc_info=True)
+            return {}
+        sb = getattr(proj, "sandbox", None) if proj is not None else None
+        return dict(sb) if isinstance(sb, dict) else {}
 
     def _resolve_project_path(self) -> str:
         """Resolve the working directory path from the work dict.
@@ -1276,15 +1402,31 @@ class TaskGraph:
             return False
         return self.chat.load_checkpoint(self.conversation) is not None
 
-    async def _resume_from_checkpoint(self) -> AsyncIterator[dict]:
+    async def _resume_from_checkpoint(self, work: dict | None = None) -> AsyncIterator[dict]:
         """Resume the tool loop from a checkpoint, handling pending interactions.
 
         Yields SSE events.  After iteration, ``self._last_acc`` is set.
         If there's a pending_interaction, re-emits the widget, waits for
         the user's answer, appends the tool_result, then continues the loop.
+
+        *work* is the run's work dict: ``prepare()`` is skipped on resume, and
+        without it the tool calls lost the task clone (``project_path``) and
+        ran in the workspace instead (lython 0522a526, 2026-12-28).
         """
         if not self.conversation or not self.chat:
             return
+        if work is not None and self._last_work is None:
+            self._last_work = work
+            if not getattr(self, "_agent_max_iterations", None):
+                agent_def = self.agent(work.get("agent") or "default") or self.agent("default")
+                self._agent_max_iterations = (
+                    int(work.get("max_iterations") or 0)
+                    or getattr(agent_def, "max_iterations", 0) or _MAX_TOOL_ROUNDS)
+            if not getattr(self, "_scope_context", None):
+                try:
+                    self._scope_context = self._build_scope_context(work, {})
+                except Exception:
+                    log.exception("resume: scope context")
         cp = self.chat.load_checkpoint(self.conversation)
         if not cp or not isinstance(cp, dict) or "payload" not in cp:
             return
@@ -1797,6 +1939,10 @@ class TaskGraph:
         emitted.extend(self._drain_hook_events(hctx, persist))
         return new_payload if isinstance(new_payload, dict) else payload
 
+    def _is_ticket_run(self) -> bool:
+        """This loop works a tracker ticket (``work["ticket"]``, fresh or resumed run)."""
+        return bool((getattr(self, "_last_work", None) or {}).get("ticket"))
+
     async def _tool_loop_impl(  # noqa: C901
         self,
         payload: dict,
@@ -1847,25 +1993,46 @@ class TaskGraph:
         result.acc = acc
         result.messages = list(payload.get("messages", []))
         continuations = 0
+        nudges = 0
         carried = ""   # text of the cut replies the continuations extend
 
-        while acc.tool_calls or (getattr(acc, "truncated", False) and follow_up
-                                 and continuations < _MAX_CONTINUATIONS):
+        def _follow_up_prompt() -> tuple[str, str] | None:
+            """Why a reply without tool calls is not the end of the turn: ``(kind, prompt)``."""
+            if acc.tool_calls or not follow_up:
+                return None
+            if getattr(acc, "truncated", False):
+                return ("cut", _CONTINUE_PROMPT) if continuations < _MAX_CONTINUATIONS else None
+            if nudges < _MAX_NUDGES and not result.limit_hit and self._is_ticket_run() \
+                    and unfinished_reply(acc.text):
+                return ("nudge", _NUDGE_PROMPT)
+            return None
+
+        while acc.tool_calls or _follow_up_prompt():
             if not acc.tool_calls:
-                # the reply was cut by the output-token limit: keep it and
-                # ask for the rest (no tool round is spent)
-                continuations += 1
-                log.warning("reply cut by the output-token limit, continuation %d/%d",
-                            continuations, _MAX_CONTINUATIONS)
-                carried += acc.text
+                kind, prompt = _follow_up_prompt()
+                if kind == "cut":
+                    # the reply was cut by the output-token limit: keep it and
+                    # ask for the rest (no tool round is spent)
+                    continuations += 1
+                    log.warning("reply cut by the output-token limit, continuation %d/%d",
+                                continuations, _MAX_CONTINUATIONS)
+                    carried += acc.text
+                    message = (f"reply cut by the output-token limit: asking to continue "
+                               f"({continuations}/{_MAX_CONTINUATIONS})")
+                else:
+                    # a ticket run stopped mid-work ("Rebuild and check:" with no tool
+                    # call, lython 80f219 2026-12-28): that is not its final report
+                    nudges += 1
+                    log.warning("reply stopped without a tool call or a final report, nudge %d/%d",
+                                nudges, _MAX_NUDGES)
+                    message = (f"the reply stopped without a tool call or a final report: "
+                               f"asking to go on ({nudges}/{_MAX_NUDGES})")
                 followup = list(payload["messages"])
                 cont = [{"role": "assistant", "content": acc.text or ""},
-                        {"role": "user", "content": _CONTINUE_PROMPT}]
+                        {"role": "user", "content": prompt}]
                 followup.extend(cont)
                 result.added.extend(cont)
-                info = {"event_type": "info", "data": {
-                    "message": f"reply cut by the output-token limit: asking to continue "
-                               f"({continuations}/{_MAX_CONTINUATIONS})"}}
+                info = {"event_type": "info", "data": {"message": message}}
                 _push(info)
                 if not silent_followups:
                     yield info
@@ -1897,6 +2064,11 @@ class TaskGraph:
             if _tool_round >= max_iterations:
                 log.warning("tool loop hit max_iterations=%d, stopping", max_iterations)
                 result.limit_hit = True
+                # cleared before the events: a caller that stops at the error
+                # closes this generator there, and a checkpoint left behind made
+                # the role's wrap-up turn resume the tool loop instead
+                if conversation and self.chat:
+                    self.chat.clear_checkpoint(conversation)
                 yield {"event_type": _name("tool_limit"), "data": {
                     "max_iterations": max_iterations,
                     "conversation": self.conversation,
@@ -1957,6 +2129,16 @@ class TaskGraph:
                                          added=result.added):
                 yield ev
 
+            # A few rounds before the cap, say so once: an agent that keeps
+            # exploring until the cap ends with no answer at all.
+            note = _rounds_left_note(max_iterations, _tool_round + 1)
+            if note:
+                msg = {"role": "user", "content": note}
+                followup.append(msg)
+                result.added.append(msg)
+                self.audit.record("turn.rounds_left", phase="tool",
+                                  left=max_iterations - _tool_round - 1)
+
             followup_payload = dict(payload)
             # Enforce context limit on the growing followup messages
             ctx_window = getattr(self, "_context_window", None)
@@ -1988,6 +2170,7 @@ class TaskGraph:
 
             followup, was_truncated = enforce_context_limit(
                 followup, ctx_window, max_out, keep_recent=12,
+                scale=getattr(self, "_token_scale", 1.0),
             )
             if was_truncated:
                 log.warning(
@@ -2013,21 +2196,50 @@ class TaskGraph:
 
             result.messages = list(followup_payload.get("messages", followup))
             result.rounds = _tool_round
-            acc = Acc(self.dispatch(followup_payload), on_tool_call=self.start_early)
-            async for event in acc:
-                etype = event.get("event_type")
-                if etype == "error":
+            # a prompt the model refuses as too long (the estimate was off):
+            # learn the real size from the error, trim to fit, send again
+            for _overflow_try in range(3):
+                acc = Acc(self.dispatch(followup_payload), on_tool_call=self.start_early)
+                retry = False
+                async for event in acc:
+                    etype = event.get("event_type")
+                    if etype == "error":
+                        over = context_overflow(event) if _overflow_try < 2 else None
+                        if over:
+                            window, real = over
+                            msgs = followup_payload.get("messages", [])
+                            est = max(1, _estimate_tokens(msgs))
+                            self._token_scale = min(_SCALE_MAX, max(
+                                getattr(self, "_token_scale", 1.0), real / est * 1.05))
+                            trimmed, _ = enforce_context_limit(
+                                msgs, min(window, ctx_window), max_out, keep_recent=12,
+                                scale=self._token_scale)
+                            log.warning("Tool loop round %d: prompt of %d tokens over the %d "
+                                        "window, trimmed (%d -> %d messages, scale %.2f), retrying",
+                                        _tool_round, real, window, len(msgs), len(trimmed),
+                                        self._token_scale)
+                            self.audit.record("context.overflow_retry", phase="tool",
+                                              prompt_tokens=real, context_window=window,
+                                              scale=round(self._token_scale, 3),
+                                              messages_before=len(msgs), messages_after=len(trimmed))
+                            followup_payload = {**followup_payload, "messages": trimmed}
+                            payload = followup_payload
+                            result.messages = list(trimmed)
+                            retry = True
+                            break
+                        yield event
+                        result.acc = acc
+                        result.error = True
+                        if conversation and self.chat:
+                            self.chat.clear_checkpoint(conversation)
+                        return
+                    if silent_followups:
+                        continue
+                    if token_event_type and etype in ("token", "reasoning"):
+                        event = {**event, "event_type": token_event_type}
                     yield event
-                    result.acc = acc
-                    result.error = True
-                    if conversation and self.chat:
-                        self.chat.clear_checkpoint(conversation)
-                    return
-                if silent_followups:
-                    continue
-                if token_event_type and etype in ("token", "reasoning"):
-                    event = {**event, "event_type": token_event_type}
-                yield event
+                if not retry:
+                    break
             if hooks:
                 await hooks.after_llm_call(hctx, acc)
                 for ev in self._drain_hook_events(hctx, persist):
@@ -2427,6 +2639,14 @@ class TaskGraph:
         if result_text is None:
             if not tool_name:
                 result_text = "[Tool error] Tool call has an empty function name"
+            elif tool_name == _batch.TOOL_NAME and (
+                    self._allowed_tools is None or tool_name in self._allowed_tools):
+                box: dict = {}
+                async for ev in self._run_batch(tool_args, call_id, box, tool_round=tool_round,
+                                                event_prefix=event_prefix, hooks=hooks,
+                                                hook_ctx=hctx):
+                    yield ev
+                result_text = box.get("result", "")
             elif self._is_subagent_tool(tool_name):
                 # Sub-agent tools are handled orchestrator-side
                 subagent_events: list[dict] = []
@@ -2545,11 +2765,45 @@ class TaskGraph:
                 "conversation": self.conversation,
                 "tool_name": tool_name,
                 "result_preview": result_text[:2000],
+                "result_chars": len(result_text),
                 "call_id": call_id,
             },
         }
+        resolve = getattr(self, "_resolve_tool_name", None)
+        resolved = resolve(tool_name) if tool_name and resolve else tool_name
+        if resolved != tool_name:  # the model used an alias (tool statistics)
+            end_ev["data"]["resolved"] = resolved
         _push(end_ev)
         yield end_ev
+
+    async def _run_batch(self, args: dict, parent_id: str, box: dict, **kwargs: Any) -> AsyncIterator[dict]:
+        """Run the calls of a ``code_batch`` one after the other (see :mod:`acai.tasks.batch`).
+
+        Each goes through :meth:`execute_tool_call` (allow-list, hooks, sandbox,
+        audit) without conversation rows; *box* gets ``result``.
+        """
+        calls, err = _batch.parse_calls(args if isinstance(args, dict) else {})
+        if err:
+            box["result"] = f"[Tool error] {err}"
+            return
+        stop = args.get("stop_on_error", True) not in (False, "false", "False", 0)
+        results: list[str] = []
+        stopped_at = None
+        self.audit.record("tool.batch", phase="tool", calls=len(calls))
+        for i, (name, a) in enumerate(calls, 1):
+            out = ToolCallOutcome()
+            inner = {"id": _batch.call_id(parent_id, i), "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(a)}}
+            async for ev in self.execute_tool_call(inner, out=out, persist=False, **kwargs):
+                if isinstance(ev, dict) and isinstance(ev.get("data"), dict):
+                    ev["data"]["batch"] = parent_id
+                yield ev
+            res = out.result if isinstance(out.result, str) else str(out.result or "")
+            results.append(res)
+            if stop and _batch.failed(res) and i < len(calls):
+                stopped_at = i
+                break
+        box["result"] = _batch.format_results(calls, results, stopped_at)
 
     # ------------------------------------------------------------------
     # Human in the loop

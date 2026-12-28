@@ -208,7 +208,7 @@ async def test_tool_loop_checkpoint_still_resumes(graph_deps, chat_store):
     g = make_graph(graph_deps, conversation=conv.id)
     ran = {}
 
-    async def resume():
+    async def resume(work=None):
         from acai.tasks.graph import CompletedAcc
 
         ran["yes"] = True
@@ -223,7 +223,7 @@ async def test_tool_loop_checkpoint_still_resumes(graph_deps, chat_store):
     tokens = [e["data"]["token"] for e in events if e["event_type"] == "token"]
     assert ran and tokens == ["resumed"] and types(events)[-1] == "done"
 
-    async def failing():
+    async def failing(work=None):
         yield {"event_type": "error", "data": {"message": "lost"}}
 
     chat_store.save_checkpoint(conv.id, {"payload": {"messages": []}})

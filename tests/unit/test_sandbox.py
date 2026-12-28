@@ -974,7 +974,7 @@ class TestSandboxProxyCall:
     @pytest.mark.asyncio
     async def test_not_running_after_start_returns_error(self):
         proxy = SandboxProxy(default_config=SandboxConfig(type="podman"))
-        with patch.object(proxy, "_ensure_started"):
+        with patch.object(proxy, "_ensure_started", return_value=None):
             resp = await proxy.proxy_call("shell.run", {"command": "ls"})
 
         chunks = []
@@ -1004,7 +1004,7 @@ class TestSandboxProxyCall:
         mock_response.__aenter__ = AsyncMock(return_value=mock_response)
         mock_response.__aexit__ = AsyncMock(return_value=False)
 
-        with patch.object(proxy, "_ensure_started"), \
+        with patch.object(proxy, "_ensure_started", return_value=mock_sb.endpoint), \
              patch("aiohttp.ClientSession", return_value=mock_session):
             resp = await proxy.proxy_call("shell.run", {"command": "ls"}, {"uses_sandbox": True})
 
@@ -1116,3 +1116,77 @@ class AsyncIterator:
             return next(self._items)
         except StopIteration:
             raise StopAsyncIteration
+
+
+
+class TestSandboxPool:
+    """With max_sandboxes > 1, runs in different clones keep their own sandbox."""
+
+    def _proxy(self, n):
+        from acai.orchestrator.config import SandboxConfig
+        from acai.worker.sandbox_proxy import SandboxProxy
+        return SandboxProxy(SandboxConfig(type="container"), sandbox_predicate=lambda t: True,
+                            max_sandboxes=n)
+
+    def _fake(self):
+        made = []
+
+        def create(_cfg):
+            sb = MagicMock()
+            sb.running = False
+            sb.endpoint = f"http://127.0.0.1:{9300 + len(made)}"
+
+            def start(*a, **k):
+                sb.running = True
+
+            def stop():
+                sb.running = False
+            sb.start.side_effect = start
+            sb.stop.side_effect = stop
+            made.append(sb)
+            return sb
+        return made, create
+
+    def test_two_projects_share_nothing(self):
+        proxy = self._proxy(2)
+        made, create = self._fake()
+        with patch("acai.worker.sandbox.create_sandbox", side_effect=create):
+            ea = proxy._ensure_started({"project_path": "/clones/a"})
+            eb = proxy._ensure_started({"project_path": "/clones/b"})
+            assert proxy._ensure_started({"project_path": "/clones/a"}) == ea
+            assert proxy._ensure_started({"project_path": "/clones/b"}) == eb
+        assert ea != eb and len(made) == 2
+        assert all(sb.running for sb in made)        # nobody was restarted
+        proxy.stop()
+        assert not any(sb.running for sb in made)
+
+    def test_limit_stops_least_recently_used(self):
+        proxy = self._proxy(2)
+        made, create = self._fake()
+        with patch("acai.worker.sandbox.create_sandbox", side_effect=create):
+            proxy._ensure_started({"project_path": "/clones/a"})
+            proxy._ensure_started({"project_path": "/clones/b"})
+            proxy._ensure_started({"project_path": "/clones/c"})
+        assert [sb.running for sb in made] == [False, True, True]
+
+    def test_default_keeps_one(self):
+        proxy = self._proxy(1)
+        made, create = self._fake()
+        with patch("acai.worker.sandbox.create_sandbox", side_effect=create):
+            proxy._ensure_started({"project_path": "/clones/a"})
+            proxy._ensure_started({"project_path": "/clones/b"})
+        assert [sb.running for sb in made] == [False, True]
+
+    def test_gone_project_is_stopped_first(self, tmp_path):
+        proxy = self._proxy(2)
+        made, create = self._fake()
+        a, b, c = (tmp_path / n for n in "abc")
+        for d in (a, b, c):
+            d.mkdir()
+        with patch("acai.worker.sandbox.create_sandbox", side_effect=create):
+            proxy._ensure_started({"project_path": str(a)})   # a: least recently used
+            proxy._ensure_started({"project_path": str(b)})
+            b.rmdir()                                          # b's run ended
+            proxy._ensure_started({"project_path": str(c)})
+        # plain LRU would stop a, whose run may still be thinking
+        assert [sb.running for sb in made] == [True, False, True]

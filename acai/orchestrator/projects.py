@@ -11,7 +11,8 @@ import os
 import subprocess
 import textwrap
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from typing import Any
 from datetime import datetime, timezone
 
 
@@ -36,6 +37,9 @@ class Project:
     #: the server claims and runs tickets for this project's ACAI roles
     #: (acai/tracker/dispatch.py); off: only ``acai tracker agent`` runs them
     auto_run: bool = False
+    #: per-project overrides of the system ``sandbox:`` config (keys in
+    #: SANDBOX_OVERRIDE_KEYS, see :func:`clean_sandbox_overrides`); empty = inherit
+    sandbox: dict = field(default_factory=dict)
     created_at: str = ""
 
     def __post_init__(self):
@@ -43,6 +47,66 @@ class Project:
             self.id = uuid.uuid4().hex[:12]
         if not self.created_at:
             self.created_at = datetime.now(timezone.utc).isoformat()
+
+
+#: sandbox settings a project may override, with their type
+SANDBOX_OVERRIDE_KEYS: dict[str, type] = {
+    "image": str,           # an image built FROM localhost/acai-sandbox (it runs ACAI's tool server)
+    "containerfile": str,   # build the image from this file (tag = acai-sandbox-<project>:<hash>)
+    "memory_limit": str,
+    "network": bool,
+    "gpu": bool,
+    "env": dict,            # merged over the system env
+    "readonly_paths": list,  # added to the system mounts
+    "writable_paths": list,
+}
+
+
+def clean_sandbox_overrides(data: Any) -> dict:
+    """Validate a project's ``sandbox`` overrides.
+
+    Unknown keys are dropped; empty strings, ``None`` and empty lists/dicts
+    mean "inherit the system value" and are dropped too. Paths must be
+    absolute. Raises ``ValueError`` on a wrong type.
+    """
+    if not data:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("sandbox must be an object")
+    out: dict = {}
+    for key, typ in SANDBOX_OVERRIDE_KEYS.items():
+        if key not in data or data[key] is None or data[key] == "":
+            continue
+        val = data[key]
+        if typ is bool:
+            if isinstance(val, str):
+                val = val.strip().lower() in ("1", "true", "yes", "on")
+            out[key] = bool(val)
+        elif typ is str:
+            val = str(val).strip()
+            if val:
+                out[key] = val
+        elif typ is dict:
+            if not isinstance(val, dict):
+                raise ValueError(f"sandbox.{key} must be an object")
+            env = {str(k).strip(): str(v) for k, v in val.items() if str(k).strip()}
+            if env:
+                out[key] = env
+        elif typ is list:
+            if isinstance(val, str):
+                val = val.splitlines()
+            if not isinstance(val, list):
+                raise ValueError(f"sandbox.{key} must be a list")
+            paths = [str(p).strip() for p in val if str(p).strip()]
+            bad = [p for p in paths if not os.path.isabs(p)]
+            if bad:
+                raise ValueError(f"sandbox.{key}: not absolute: {', '.join(bad)}")
+            if paths:
+                out[key] = paths
+    cf = out.get("containerfile")
+    if cf and not os.path.isabs(cf):
+        raise ValueError("sandbox.containerfile must be an absolute path")
+    return out
 
 
 class ProjectStore:

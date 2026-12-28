@@ -1,0 +1,169 @@
+{
+  "id": "project-learn",
+  "name": "Project Learn",
+  "description": "Read a project's recent ticket runs, find what agents keep rediscovering (files, searches, errors, review notes) and update the project guide (workspace/projects/<p>/AGENTS.md) that every agent on the project reads. The message (or the Project Digest node's project) names the project.",
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "label": "Start"
+      }
+    },
+    {
+      "id": "digest",
+      "type": "project_digest",
+      "position": {
+        "x": 260,
+        "y": 0
+      },
+      "data": {
+        "label": "Project Digest",
+        "new_only": true,
+        "min_runs": 3,
+        "min_tickets": 2
+      }
+    },
+    {
+      "id": "enough",
+      "type": "condition",
+      "position": {
+        "x": 520,
+        "y": 0
+      },
+      "data": {
+        "label": "New Runs?",
+        "expression": "value > 0"
+      }
+    },
+    {
+      "id": "librarian",
+      "type": "background_agent",
+      "position": {
+        "x": 780,
+        "y": -80
+      },
+      "data": {
+        "label": "Librarian",
+        "agent": "librarian",
+        "phase": "librarian"
+      }
+    },
+    {
+      "id": "save",
+      "type": "save_project_guide",
+      "position": {
+        "x": 1040,
+        "y": -80
+      },
+      "data": {
+        "label": "Save Project Guide"
+      }
+    },
+    {
+      "id": "output",
+      "type": "output",
+      "position": {
+        "x": 1300,
+        "y": 0
+      },
+      "data": {
+        "label": "Output"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "start",
+      "sourceHandle": "exec_out",
+      "target": "digest",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e2",
+      "source": "digest",
+      "sourceHandle": "exec_out",
+      "target": "enough",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e3",
+      "source": "digest",
+      "sourceHandle": "data_count",
+      "target": "enough",
+      "targetHandle": "data_value",
+      "type": "data"
+    },
+    {
+      "id": "e4",
+      "source": "enough",
+      "sourceHandle": "exec_true",
+      "target": "librarian",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e5",
+      "source": "digest",
+      "sourceHandle": "data_context",
+      "target": "librarian",
+      "targetHandle": "data_context",
+      "type": "data"
+    },
+    {
+      "id": "e6",
+      "source": "librarian",
+      "sourceHandle": "exec_out",
+      "target": "save",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e7",
+      "source": "librarian",
+      "sourceHandle": "data_response",
+      "target": "save",
+      "targetHandle": "data_reply",
+      "type": "data"
+    },
+    {
+      "id": "e8",
+      "source": "digest",
+      "sourceHandle": "data_project_out",
+      "target": "save",
+      "targetHandle": "data_project",
+      "type": "data"
+    },
+    {
+      "id": "e9",
+      "source": "digest",
+      "sourceHandle": "data_runs",
+      "target": "save",
+      "targetHandle": "data_runs",
+      "type": "data"
+    },
+    {
+      "id": "e10",
+      "source": "save",
+      "sourceHandle": "exec_out",
+      "target": "output",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    },
+    {
+      "id": "e11",
+      "source": "enough",
+      "sourceHandle": "exec_false",
+      "target": "output",
+      "targetHandle": "exec_in",
+      "type": "exec"
+    }
+  ]
+}

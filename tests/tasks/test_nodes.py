@@ -893,8 +893,11 @@ def _loop_graph(graph=None):
                  "_hooked_llm_call", "ask_user", "run_tool_round",
                  "_parallel_calls", "parallel_safe", "take_steering", "_run_batches",
                  "plan_tool_batches", "file_targets", "_tool_def", "start_early",
-                 "_take_early", "cancel_early", "_hook_ctx", "_with_events"):
+                 "_take_early", "cancel_early", "_hook_ctx", "_with_events", "_is_ticket_run",
+                 "_run_batch"):
         setattr(graph, name, types.MethodType(getattr(TaskGraph, name), graph))
+    graph._last_work = {}
+    graph._allowed_tools = None
     graph._agent_hooks = None
     graph._early = {}
     graph._early_hooks = None
@@ -912,6 +915,7 @@ def _loop_graph(graph=None):
     graph._agent_max_iterations = 20
     graph._context_window = 128000
     graph._max_output_tokens = 4096
+    graph._token_scale = 1.0
     return graph
 
 
@@ -2779,3 +2783,13 @@ class TestNodeToolLimit:
         assert [e for e in events if e.get("event_type") == "x_tool_limit"]
         assert g.dispatches == 4  # initial + 3 follow-ups
         assert "text" in outputs
+
+
+def test_rounds_left_note_once_before_the_cap():
+    from acai.tasks.graph import _rounds_left_note
+    notes = [d for d in range(1, 30) if _rounds_left_note(30, d)]
+    assert notes == [27]
+    assert "3 tool rounds left" in _rounds_left_note(30, 27)
+    assert [d for d in range(1, 8) if _rounds_left_note(8, d)] == [6]
+    assert not any(_rounds_left_note(5, d) for d in range(6))
+    assert _rounds_left_note(0, 1) == ""

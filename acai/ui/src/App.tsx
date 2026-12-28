@@ -42,6 +42,7 @@ function App() {
               <Route path="/conversations/:convId" element={<ConversationsPage />} />
               <Route path="/projects" element={<ProjectsPage />} />
               <Route path="/projects/:name" element={<ProjectView />} />
+              <Route path="/projects/:name/tickets/:taskId" element={<ProjectView />} />
               <Route path="/agents" element={<AgentsPage />} />
               <Route path="/agents/:agentName" element={<AgentsPage />} />
               <Route path="/knowledge" element={<KnowledgePage />} />

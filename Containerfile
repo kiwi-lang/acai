@@ -19,6 +19,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
     && rm -rf /var/lib/apt/lists/*
 
+# gdb: code_run_tests reruns a crashed test under gdb for its backtrace
+RUN apt-get update && apt-get install -y --no-install-recommends gdb \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /opt/acai
 COPY pyproject.toml README.md ./
 COPY acai/ acai/

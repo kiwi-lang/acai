@@ -15,9 +15,12 @@ Project isolation
 
 Sandboxes are scoped to a **project**.  The project path is carried
 in ``context["project_path"]`` (resolved by the orchestrator from
-``Project.path``).  When a tool call arrives for a different project,
-the running sandbox is stopped and a fresh one is started with the
-new project's worktree mounted.
+``Project.path``).  The proxy keeps up to ``max_sandboxes`` of them
+(``worker.max_sandboxes``, default 1), one per project path: a tool call
+for another project starts a sandbox with that project's worktree mounted,
+and stops the least recently used one when the limit is reached (with 1,
+the running one: concurrent tracker runs then restart each other's
+sandbox, so ``tracker.max_runs`` > 1 needs as many sandboxes).
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import time
 from typing import TYPE_CHECKING, Callable
 
 import aiohttp
@@ -47,12 +52,65 @@ def _dir_identity(path: str) -> tuple[int, int] | None:
     return (st.st_dev, st.st_ino)
 
 
+
+def effective_config(default: SandboxConfig, overrides: dict | None, project_path: str = "") -> SandboxConfig:
+    """*default* with a project's sandbox overrides (``Project.sandbox``) applied.
+
+    ``env`` is merged over the system env, the mount lists are added to the
+    system ones, the other keys replace. A ``containerfile`` without an
+    ``image`` gets the tag ``acai-sandbox-<project dir>:<file hash>``, so
+    editing the file builds a new image (and recycles the sandbox).
+    """
+    if not overrides:
+        return default
+    import dataclasses
+    import hashlib
+    import re
+
+    from acai.orchestrator.projects import clean_sandbox_overrides
+
+    try:
+        o = clean_sandbox_overrides(overrides)
+    except ValueError:
+        log.warning("ignoring invalid sandbox overrides of %s: %r", project_path, overrides)
+        return default
+    kw: dict = {k: o[k] for k in ("image", "containerfile", "memory_limit", "network", "gpu") if k in o}
+    if "env" in o:
+        kw["env"] = {**(default.env or {}), **o["env"]}
+    for k in ("readonly_paths", "writable_paths"):
+        if k in o:
+            kw[k] = list(dict.fromkeys([*(getattr(default, k) or []), *o[k]]))
+    cf = o.get("containerfile")
+    if cf and "image" not in o:
+        try:
+            with open(cf, "rb") as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()[:10]
+        except OSError:
+            digest = "missing"
+        slug = re.sub(r"[^a-z0-9_.-]+", "-", os.path.basename(project_path.rstrip("/")).lower()) or "project"
+        kw["image"] = f"acai-sandbox-{slug}:{digest}"
+    return dataclasses.replace(default, **kw)
+
+
+def _key_of(sb: object, default: str) -> str:
+    """The config key a sandbox was started with (*default* when unknown)."""
+    val = getattr(sb, "__dict__", {}).get("_acai_cfg_key")
+    return val if isinstance(val, str) else default
+
+
+def config_key(cfg: SandboxConfig) -> str:
+    """What a running sandbox depends on: a change means a new container."""
+    import dataclasses
+    import json
+
+    return json.dumps(dataclasses.asdict(cfg), sort_keys=True, default=str)
+
 class SandboxProxy:
     """Manages a sandbox and proxies qualifying tool calls to it.
 
-    One sandbox is active at a time, scoped to a single project.
-    If a tool call arrives for a different project, the running
-    sandbox is torn down and a new one is started.
+    Each sandbox is scoped to a single project.  ``_sandbox`` /
+    ``_active_project`` are the one used last; the others wait in
+    ``_parked`` (project path -> (sandbox, dir identity, last use)).
 
     Parameters
     ----------
@@ -67,9 +125,16 @@ class SandboxProxy:
         self,
         default_config: SandboxConfig,
         sandbox_predicate: Callable[[str], bool] | None = None,
+        max_sandboxes: int | None = None,
     ):
+        if max_sandboxes is None:
+            from acai.orchestrator.config import option
+            max_sandboxes = option("worker.max_sandboxes", int, 1) or 1
         self._default_config = default_config
         self._sandbox_predicate = sandbox_predicate
+        self.max_sandboxes = max(1, int(max_sandboxes))
+        self._parked: dict[str, tuple] = {}
+        self._lock = threading.Lock()
         self._sandbox: Sandbox | None = None
         self._effective_config: SandboxConfig | None = None
         self._active_project: str | None = None
@@ -97,12 +162,18 @@ class SandboxProxy:
             return os.path.abspath(path)
         return os.path.abspath(os.environ.get("ACAI_WORKSPACE", os.getcwd()))
 
-    def _ensure_started(self, ctx: dict) -> None:
-        """Start the sandbox if not already running for the current project.
+    def _ensure_started(self, ctx: dict) -> str | None:
+        """Make the sandbox of the call's project the current one, starting it
+        if needed; returns its endpoint.
 
-        If the sandbox is running but for a *different* project, it is
-        stopped first — sandboxes must not leak across projects.
+        A sandbox never serves another project: with ``max_sandboxes`` 1 the
+        running one is stopped first, else it is parked for its next call.
         """
+        with self._lock:
+            self._select(ctx)
+            return self.endpoint
+
+    def _select(self, ctx: dict) -> None:
         from acai.worker.sandbox import create_sandbox
 
         if self._default_config.type == "none":
@@ -111,6 +182,25 @@ class SandboxProxy:
         project_path = self._resolve_project_path(ctx)
         ident = _dir_identity(project_path)
 
+        cfg = effective_config(self._default_config, ctx.get("sandbox"), project_path)
+        key = config_key(cfg)
+
+        if self._active_project != project_path and project_path in self._parked:
+            sb, sb_ident, _ = self._parked.pop(project_path)
+            if sb.running and _key_of(sb, key) != key:
+                log.info("sandbox settings of %s changed, recycling its parked sandbox", project_path)
+                sb.stop()
+            elif sb.running:
+                self._park_current()
+                self._sandbox, self._active_project, self._active_ident = sb, project_path, sb_ident
+            else:
+                sb.stop()
+
+        if (self.running and self._active_project == project_path
+                and _key_of(self._sandbox, key) != key):
+            log.info("sandbox settings of %s changed, recycling sandbox", project_path)
+            self._stop_current()
+
         if self.running and self._active_project == project_path:
             if self._active_ident is None or ident is None or ident == self._active_ident:
                 return
@@ -118,35 +208,72 @@ class SandboxProxy:
             # again): the container's bind mount still shows the old,
             # deleted one, so every write would fail
             log.info("project dir %s was recreated, recycling sandbox", project_path)
-            self.stop()
+            self._stop_current()
 
         if self.running and self._active_project != project_path:
-            log.info(
-                "project changed (%s → %s), recycling sandbox",
-                self._active_project, project_path,
-            )
-            self.stop()
+            if self.max_sandboxes > 1:
+                self._park_current()
+            else:
+                log.info(
+                    "project changed (%s → %s), recycling sandbox",
+                    self._active_project, project_path,
+                )
+                self._stop_current()
 
-        self._effective_config = self._default_config
-        self._sandbox = create_sandbox(self._default_config)
+        self._effective_config = cfg
+        self._sandbox = create_sandbox(cfg)
+        self._sandbox._acai_cfg_key = key
 
         session_id = ctx.get("conversation", "default")
         agent_name = ctx.get("agent_name", "")
 
         log.info(
-            "lazy-starting sandbox  backend=%s  project=%s  agent=%s  session=%s",
-            self._default_config.type, project_path, agent_name, session_id,
+            "lazy-starting sandbox  backend=%s  image=%s  project=%s  agent=%s  session=%s",
+            cfg.type, cfg.image, project_path, agent_name, session_id,
         )
         self._sandbox.start(
             project_path,
-            sandbox_config=self._default_config,
+            sandbox_config=cfg,
             session_id=session_id,
             agent_name=agent_name,
         )
         self._active_project = project_path
         self._active_ident = ident
 
+    def _park_current(self) -> None:
+        """Keep the current sandbox for later, stopping the ones beyond
+        ``max_sandboxes`` (the new one counts): those whose project directory
+        is gone first, then the least recently used."""
+        if self._sandbox is not None and self._active_project is not None:
+            self._parked[self._active_project] = (self._sandbox, self._active_ident, time.time())
+            self._sandbox = None
+            self._effective_config = None
+            self._active_project = None
+            self._active_ident = None
+        while len(self._parked) >= self.max_sandboxes:
+            # finished runs first (their task clone is deleted), then the least
+            # recently used: a run thinking for long must keep its sandbox
+            oldest = min(self._parked,
+                         key=lambda k: (os.path.isdir(k), self._parked[k][2]))
+            sb, _, _ = self._parked.pop(oldest)
+            log.info("sandbox limit %d reached, stopping the one of %s",
+                     self.max_sandboxes, oldest)
+            try:
+                sb.stop()
+            except Exception:
+                log.exception("stopping the sandbox of %s failed", oldest)
+
     def stop(self) -> None:
+        """Stop every sandbox."""
+        for path, (sb, _, _) in list(self._parked.items()):
+            try:
+                sb.stop()
+            except Exception:
+                log.exception("stopping the sandbox of %s failed", path)
+        self._parked.clear()
+        self._stop_current()
+
+    def _stop_current(self) -> None:
         if self._sandbox is not None:
             self._sandbox.stop()
             self._sandbox = None
@@ -188,7 +315,7 @@ class SandboxProxy:
         import asyncio
 
         try:
-            await asyncio.to_thread(self._ensure_started, context or {})
+            ep = await asyncio.to_thread(self._ensure_started, context or {})
         except Exception as exc:
             log.error("sandbox startup failed: %s", exc)
             err_msg = f"Sandbox startup failed: {exc}"
@@ -197,7 +324,6 @@ class SandboxProxy:
                 yield "event: done\ndata: {}\n\n"
             return StreamingResponse(_startup_error(), media_type="text/event-stream")
 
-        ep = self.endpoint
         if ep is None:
             async def _not_running():
                 yield f"event: error\ndata: {json.dumps({'tool': tool_name, 'error': 'Sandbox is not running after startup attempt'})}\n\n"

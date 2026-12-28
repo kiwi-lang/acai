@@ -18,7 +18,8 @@
     "search",
     "meta",
     "filesystem",
-    "code"
+    "code",
+    "tracker"
   ],
   "tool_permissions": [
     "read",
@@ -37,7 +38,8 @@
     "code:lint",
     "code:read",
     "code:test",
-    "code:typecheck"
+    "code:typecheck",
+    "tracker:create"
   ],
   "uses_sandbox": true,
   "max_iterations": 30,

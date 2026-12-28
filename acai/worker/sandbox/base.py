@@ -105,6 +105,7 @@ def create_sandbox(cfg: SandboxConfig) -> Sandbox:
             container_port=port,
             runtime=runtime,
             rootless=cfg.rootless,
+            containerfile=getattr(cfg, "containerfile", "") or "",
         )
 
     if canonical == "bubblewrap":

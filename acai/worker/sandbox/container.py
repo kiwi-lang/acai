@@ -94,8 +94,10 @@ class ContainerSandbox(Sandbox):
         container_port: int = 9200,
         runtime: str | None = None,
         rootless: bool | None = None,
+        containerfile: str = "",
     ):
         self.container_port = container_port
+        self.containerfile = containerfile
         self.runtime = runtime or _detect_runtime()
         if rootless is None:
             self.rootless = _is_rootless(self.runtime)
@@ -184,29 +186,58 @@ class ContainerSandbox(Sandbox):
     # ------------------------------------------------------------------
 
     def _ensure_image(self) -> None:
-        """Build the sandbox image automatically if it doesn't exist.
+        """Make sure ``self.image`` exists, building or pulling it if needed.
 
-        Checks the local image store for ``self.image``.  If missing,
-        looks for a ``Containerfile`` in the acai repo root and
-        builds it with streaming output so long builds remain visible
-        in the logs.
+        * ``containerfile`` set: build it (context = the file's directory).
+          Such a file should start ``FROM localhost/acai-sandbox`` (the image
+          runs ACAI's tool server), so that base is built first when missing.
+        * the default image (``acai-sandbox``): build acai's ``Containerfile``.
+        * any other image: pull it. Never build acai's Containerfile under a
+          project's tag.
         """
-        proc = subprocess.run(
-            [self.runtime, "image", "inspect", self.image],
-            capture_output=True, text=True,
-        )
-        if proc.returncode == 0:
+        if self._image_exists(self.image):
             return
+        if self.containerfile:
+            if not os.path.isfile(self.containerfile):
+                raise RuntimeError(f"Sandbox containerfile {self.containerfile!r} does not exist")
+            self._ensure_default_image()
+            self._build(self.image, self.containerfile, os.path.dirname(self.containerfile))
+            return
+        if self._is_default_image(self.image):
+            self._ensure_default_image(self.image)
+            return
+        log.info("sandbox image %r not found locally, pulling it", self.image)
+        proc = subprocess.run([self.runtime, "pull", self.image], capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Sandbox image {self.image!r} not found and could not be pulled: "
+                f"{proc.stderr.strip()[-500:]}. Build it FROM localhost/acai-sandbox "
+                f"(it must run ACAI's tool server), or set the project's containerfile.")
 
+    def _image_exists(self, image: str) -> bool:
+        proc = subprocess.run([self.runtime, "image", "inspect", image],
+                              capture_output=True, text=True)
+        return proc.returncode == 0
+
+    @staticmethod
+    def _is_default_image(image: str) -> bool:
+        name = image.rsplit("/", 1)[-1]
+        return name in ("acai-sandbox", "acai-sandbox:latest")
+
+    def _ensure_default_image(self, tag: str = "") -> None:
+        """Build acai's own image from its repo ``Containerfile`` when missing."""
+        tag = tag or ("localhost/acai-sandbox" if self.runtime == "podman" else "acai-sandbox")
+        if self._image_exists(tag):
+            return
         repo_root = _find_repo_root()
         if repo_root is None:
             raise RuntimeError(
-                f"Sandbox image {self.image!r} not found and could not "
+                f"Sandbox image {tag!r} not found and could not "
                 f"locate Containerfile to auto-build it."
             )
+        self._build(tag, os.path.join(repo_root, "Containerfile"), repo_root)
 
-        containerfile = os.path.join(repo_root, "Containerfile")
-        tag = self.image
+    def _build(self, tag: str, containerfile: str, context: str) -> None:
         log.info(
             "sandbox image %r not found — building from %s  (this may take a minute)",
             tag, containerfile,
@@ -215,7 +246,7 @@ class ContainerSandbox(Sandbox):
             self.runtime, "build",
             "-t", tag,
             "-f", containerfile,
-            repo_root,
+            context,
         ]
         build_proc = subprocess.Popen(
             build_cmd,
@@ -275,6 +306,8 @@ class ContainerSandbox(Sandbox):
                 cmd += ["-v", f"{p}:{p}:ro"]
             for p in sandbox_config.writable_paths:
                 cmd += ["-v", f"{p}:{p}"]
+            for k, v in (sandbox_config.env or {}).items():
+                cmd += ["-e", f"{k}={v}"]
 
         cmd.append(self.image)
         return cmd

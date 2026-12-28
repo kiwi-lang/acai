@@ -186,7 +186,26 @@ export interface Project {
     checks?: string;
     /** the server runs this project's ACAI roles by itself */
     auto_run?: boolean;
+    /** overrides of the system sandbox config; a missing key inherits it */
+    sandbox?: ProjectSandbox;
+    /** the system sandbox values (read-only, shown as placeholders) */
+    sandbox_defaults?: ProjectSandbox & { type?: string };
     created_at: string;
+}
+
+export interface ProjectSandbox {
+    /** image built FROM localhost/acai-sandbox (it runs ACAI's tool server) */
+    image?: string;
+    /** build the image from this file (absolute path) */
+    containerfile?: string;
+    memory_limit?: string;
+    network?: boolean;
+    gpu?: boolean;
+    /** merged over the system env */
+    env?: Record<string, string>;
+    /** added to the system mounts */
+    readonly_paths?: string[];
+    writable_paths?: string[];
 }
 
 // Kept for ChatComponent compatibility

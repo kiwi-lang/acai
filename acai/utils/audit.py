@@ -44,6 +44,7 @@ class NullAuditTrail:
     request_id: str = ""
 
     def set_meta(self, **kwargs: Any) -> None: ...
+    def offer(self, agent: str, tools: Any) -> None: ...
     def record(self, event: str, *, phase: str = "", **data: Any) -> None: ...
     def save_payload(self, label: str, payload: Any) -> None: ...
     def observe(self, event: dict) -> None: ...
@@ -106,7 +107,12 @@ class AuditTrail:
             "git": None,
             "nodes": [],
             "waiting": False,
+            # tool statistics per agent (acai.utils.tool_stats)
+            "agent": "",
+            "offered": {},
+            "by_agent": {},
         }
+        self._starts: dict[str, float] = {}
         self._feedback: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------
@@ -117,12 +123,21 @@ class AuditTrail:
         """Attach top-level metadata (conversation, agent, endpoint, …)."""
         self._meta.update(kwargs)
 
+    def offer(self, agent: str, tools: Any) -> None:
+        """Note the tools *agent* was given (tool statistics; no event row)."""
+        names = sorted({str(t) for t in tools or () if t})
+        prev = self._tally["offered"].get(agent)
+        self._tally["offered"][agent] = sorted(set(prev) | set(names)) if prev else names
+        self._tally["agent"] = agent
+
     # ------------------------------------------------------------------
     # Event recording
     # ------------------------------------------------------------------
 
     def record(self, event: str, *, phase: str = "", **data: Any) -> None:
         """Append a single timestamped event."""
+        if event == "prepare.start" and data.get("agent"):
+            self._tally["agent"] = str(data["agent"])
         if event == "error" and len(self._tally["errors"]) < 20:
             self._tally["errors"].append(str(data.get("error", ""))[:500])
         self.events.append({
@@ -150,13 +165,18 @@ class AuditTrail:
         if not isinstance(data, dict):
             data = {}
         t = self._tally
-        if etype == "tool_end" or etype.endswith("_tool_end"):
+        if etype == "tool_start" or etype.endswith("_tool_start"):
+            if data.get("call_id"):
+                self._starts[str(data["call_id"])] = time.monotonic()
+        elif etype == "tool_end" or etype.endswith("_tool_end"):
             t["tool_calls"] += 1
             name = str(data.get("tool_name", "") or "?")
             stats = t["tools"].setdefault(name, {"calls": 0, "errors": 0})
             stats["calls"] += 1
             preview = str(data.get("result_preview", "") or "")
-            if preview.startswith("[Tool error]"):
+            failed = preview.startswith("[Tool error]")
+            self._tally_agent_tool(data, name, preview, failed)
+            if failed:
                 t["tool_errors"] += 1
                 stats["errors"] += 1
                 if data.get("node_id"):
@@ -181,6 +201,28 @@ class AuditTrail:
             t["compressed"] += 1
         elif etype in ("git_finalize", "git"):
             t["git"] = data
+
+    def _tally_agent_tool(self, data: dict, name: str, preview: str, failed: bool) -> None:
+        """Per-agent tool statistics of one ``tool_end`` (see :mod:`acai.utils.tool_stats`)."""
+        t = self._tally
+        agent = str(data.get("agent") or t["agent"] or self._meta.get("agent") or "?")
+        name = str(data.get("resolved") or name)
+        s = t["by_agent"].setdefault(agent, {}).setdefault(name, {
+            "calls": 0, "errors": 0, "blocked": 0, "ms": 0.0, "result_chars": 0,
+            "in_batch": 0, "aliased": 0})
+        s["calls"] += 1
+        if "is not permitted for this agent" in preview[:200]:
+            s["blocked"] += 1
+        elif failed:
+            s["errors"] += 1
+        t0 = self._starts.pop(str(data.get("call_id") or ""), None)
+        if t0 is not None:
+            s["ms"] = round(s["ms"] + (time.monotonic() - t0) * 1000, 1)
+        s["result_chars"] += int(data.get("result_chars") or len(preview))
+        if data.get("batch"):
+            s["in_batch"] += 1
+        if data.get("resolved"):
+            s["aliased"] += 1
 
     def set_feedback(self, rating: int, comment: str = "") -> None:
         """Attach user feedback (+1 / -1) to this run."""
@@ -214,6 +256,9 @@ class AuditTrail:
             "git": t["git"],
             "nodes": t["nodes"],
             "meta": self._meta,
+            "offered": t["offered"],
+            "tools_by_agent": t["by_agent"],
+            "started_at": self._wall_start,
         }
         if self._feedback is not None:
             out["feedback"] = self._feedback
@@ -321,6 +366,10 @@ class AuditTrail:
         except Exception:
             log.warning("audit: failed to write %s", log_path, exc_info=True)
             return
+
+        from acai.utils import tool_stats
+
+        tool_stats.ingest_safe(self.output_dir, outcome, self._wall_start)
 
         self._update_latest_symlink()
 

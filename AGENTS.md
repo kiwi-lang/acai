@@ -85,12 +85,19 @@ embeddings.
 - Dispatcher (`tracker/dispatch.py`, started with the app; `ACAI_TRACKER_DISPATCH=0` disables it): for
   projects with `auto_run` (definition.json, project page Workflow inspector) it claims tickets for every
   `runner: acai` role with `auto` (default true) and runs them in the server (`run_ticket_in_server` →
-  `_prepare_task_run`, the body shared with `POST /tasks/{id}/run`): one run per role, `max_runs` in all (`ACAI_TRACKER_MAX_RUNS`, default 1: one sandbox per worker), roles further down the `next` chain first (`role_depths`), a role's `takes` in listed order (`WorkQueue.claim`),
+  `_prepare_task_run`, the body shared with `POST /tasks/{id}/run`): `tracker.per_role` runs per role and `tracker.max_runs` in all (acai.yaml or `ACAI_TRACKER_*`, both default 1; lython runs 2/2 since 2026-12-28), roles further down the `next` chain first (`role_depths`), a role's `takes` in listed order (`WorkQueue.claim`). More than one run needs `worker.max_sandboxes` ≥ runs: `SandboxProxy` keeps one sandbox per project path up to that limit (default 1 = the old behaviour, where a call for another clone stopped the running sandbox, so two runs restarted each other's mid-command); beyond it, sandboxes whose clone is gone go first, then the least recently used,
   every 30 s and on each ticket move (`TrackerService.subscribe`). A failed run pauses the role 5 min
   (`run_ticket_in_server` raises on a failed/released run). A run that loses its LLM / worker
   (`server._is_infra_error`) releases the ticket back with its partial work pushed, instead of `error_state`.
   A final reply cut by the output-token limit (`finish_reason: length` → `truncated` event, `Acc.truncated`)
-  gets up to 3 continuation turns (`graph._MAX_CONTINUATIONS`), then the run fails. Sandboxes get
+  gets up to 3 continuation turns (`graph._MAX_CONTINUATIONS`), then the run fails. A turn's folded `<tool_history>` is capped at `ACAI_HISTORY_TOOL_BLOCK_CHARS` (40000; newest calls kept),
+  and `enforce_context_limit` cuts the middle of the largest messages when few huge ones overflow (`_shrink_largest`):
+  a ~500-call solver turn once folded into 9 messages of ~259k tokens and the worker rejected it. A run released
+  by a restart resumes from its checkpoint: `_resume_from_checkpoint(work)` restores the work dict that `prepare()`
+  sets (without it the tool calls lost `project_path` and ran in the workspace, and the role's `max_iterations`
+  fell back to 20); a loop stopped at its limit clears the checkpoint before yielding the error (callers stop
+  there, and the role's wrap-up turn then resumed the loop); a fresh task clone drops the ticket's old checkpoint.
+  Sandboxes get
   `--memory-swap` = `memory_limit`: a runaway is OOM-killed in its container, not swap-thrashing the host
   (system PSI trips the LLM server's memwatch). Claims
   are signed `acai-dispatch:<role>`; on startup those left in a working state (server killed) are released
@@ -116,6 +123,54 @@ embeddings.
   sandbox mounts `tools/` read-only and `tools/conan` writable, memory 12G). Until arm64 is fixed upstream,
   the script compiles through `tools/cxx-noavx` (drops `-mavx2`).
 - The sandbox proxy's 300 s cap per tool call grows with the tool's own `timeout`/`timeout_s` argument.
+- lython checks (`Project.checks`) = `tools/lython-check.sh <clone>`: build (all compiler errors listed) + ctest
+  (failed tests rerun with output), run by the solver's `codebase-solve` blueprint. Builds use the shared
+  `tools/ccache` (`CCACHE_BASEDIR` = the clones' parent, so a new clone hits master's objects); static `ccache`
+  and `rg` live in `tools/bin`, on the sandbox PATH via acai.yaml `sandbox.env` (container backends pass it
+  as `-e`). `POST /agent/tracker/restart[?now=1&timeout=s]` stops dispatching, waits for the runs in flight,
+  then restarts the service (`DELETE` cancels).
+- Project guide (`acai/improve/project_guide.py`, blueprint `project-learn`, nodes in `tasks/nodes_learn.py`):
+  `project_digest` reads the saved ticket runs (`workspace/projects/<p>/<ticket>/conv_N.json`) not yet in
+  `guide-state.json` plus review notes / comments / plans, and counts per ticket what repeats (files read,
+  searches, non-generic commands, errors of commands that ran something); the workflow-local `librarian`
+  agent (read-only code tools) checks it in the main checkout and replies with the whole updated guide;
+  `save_project_guide` writes `workspace/projects/<p>/AGENTS.md` (refused if < 200 chars, no heading, or
+  under half the old one), keeping `guide-history/<stamp>.before.md` + `.diff`. `resolve_task` loads the
+  guide into every agent's project instructions (before the repo's AGENTS.md; `context_sources: ["-"]`
+  turns both off). Trigger `workspace/triggers/lython-learn.json`: nightly 05:30 UTC; fewer than 3 new runs
+  = no model call.
+- Agent tools for fewer turns (from the 2026-12-28 run review, ~660 calls per ticket): `code_show_symbol`
+  (definition by name via the brace scanner `tools/_lib/cscan.py`, also behind `code_file_outline`'s line
+  ranges), `code_batch` (a list of calls expanded by `TaskGraph._run_batch`: each inner call goes through
+  `execute_tool_call`, so allow-list, hooks and sandbox apply; no conversation rows of its own),
+  `filesystem_edit_file(edits=[...])` / `filesystem_apply_patch` (`tools/_lib/textedit.py`: tolerant match
+  tiers, closest-lines hint, numbered result), `code_build` / `code_run_tests` (`tools/_lib/diagnostics.py`:
+  every compiler / link error, ctest failures, gdb backtrace of a crashed test; gdb is in the sandbox image
+  since 2026-12-28). A run that ends on an unfinished reply (no `STATE:` line, short or ending with ":") gets
+  up to 2 nudges (`graph._MAX_NUDGES`) instead of finishing. Every tool loop with a cap of 6+ gets one
+  "[harness] N tool rounds left" user message 3 rounds (2 under a cap of 10) before it (`_rounds_left_note`).
+- `tracker_file_ticket` (`tools/tracker.py`, coder + planner, resource `tracker:create`): an agent files a
+  problem off its ticket as a new ticket (default state, label `found-by-agent`, `ext.source` = the ticket
+  worked, a note on that ticket). Ticket id and role reach it through the tool context (`ticket`, `role`,
+  set in `TaskGraph` from `work["ticket"]`). Open tickets with a similar title are not filed twice; at most
+  3 per source ticket.
+- Tool usage statistics per agent (`utils/tool_stats.py`): `AuditTrail` tallies, per agent, the tools it was
+  offered (`audit.offer`, called from `_resolve_tools`) and each call's errors, refusals ("not permitted"), time,
+  result size (`tool_end.result_chars`), batch membership and aliases (`tool_end.resolved`). `finalize` folds the
+  outcome into `{audit_dir}/tool_stats.db` (survives `acai audit clear`; idempotent by run id). Read it with
+  `acai audit tool-stats [--agent coder --days 7 --json --backfill]` or `GET /tool-stats`. Suggestions: `defer`
+  (offered in ≥10 runs, called in <5 %: move it to an on-demand set, don't delete it), `fix` (≥20 calls,
+  ≥20 % fail), `add` (asked for, not offered), `trim` (results ≥8000 chars on average). Runs before 2026-12-28
+  (backfilled) have no offered lists or timing.
+- Per-project sandbox (`Project.sandbox`, Edit Project modal → Sandbox): overrides of the system `sandbox:`
+  config, keys `image`, `containerfile`, `memory_limit`, `network`, `gpu`, `env` (merged over the system env),
+  `readonly_paths` / `writable_paths` (added to the system mounts); validated by
+  `projects.clean_sandbox_overrides` (PATCH /projects/{name} → 400 on bad input). The graph sends them as
+  `ctx["sandbox"]`; `sandbox_proxy.effective_config` merges them and a config change recycles that project's
+  sandbox. A project image must be `FROM localhost/acai-sandbox` (the container runs ACAI's tool server). A
+  `containerfile` alone is built as `acai-sandbox-<dir>:<sha10 of the file>` (rebuilt when it changes; the
+  base image is built first if missing). An image that is neither the default nor from a containerfile is pulled,
+  never built from acai's Containerfile.
 
 ## Runtime
 

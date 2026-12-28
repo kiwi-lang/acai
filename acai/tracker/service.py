@@ -11,9 +11,11 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 
 from acai.queue.work import WorkQueue
+from acai.tracker import context as ctxmod
 from acai.tracker import forge
 from acai.tracker import workflow as wfmod
 from acai.tracker.workflow import Role, Workflow, WorkflowError
@@ -31,6 +33,13 @@ class TrackerError(ValueError):
 
 class NoChanges(TrackerError):
     """The ticket's branch has no commit over its base (or was never pushed)."""
+
+    def __init__(self, message: str):
+        super().__init__(message, 409)
+
+
+class BranchConflict(TrackerError):
+    """The forge's copy of the ticket's branch conflicts with the local one."""
 
     def __init__(self, message: str):
         super().__init__(message, 409)
@@ -59,6 +68,9 @@ class TrackerService:
         self.projects = projects            # ProjectStore
         self.projects_dir = projects_dir
         self.workspace = workspace or os.path.dirname(os.path.abspath(projects_dir))
+        self._pr_synced: dict[str, float] = {}   # project → last sync_prs
+        # fn(task) called (in a thread) when a ticket enters a terminal state
+        self.on_terminal: list = []
         self._git_lock = threading.Lock()   # one git/gh operation per project repo at a time
         #: called with (project, state) when a ticket lands in a state
         #: (dispatcher wake-ups, MCP waits); any thread
@@ -265,6 +277,9 @@ class TrackerService:
             if task_id:
                 raise TrackerError(f"task {task_id} is not eligible (dependencies?)", 409)
             return None
+        if claimed.error_log:
+            # a new run starts: the last run's error stays in the history notes
+            self.queue.update(claimed.id, error_log="")
         if role.git == "branch" and not (claimed.ext or {}).get("branch"):
             self.queue.merge_ext(claimed.id,
                                  branch=wfmod.branch_name(role, claimed.id, claimed.title))
@@ -314,6 +329,12 @@ class TrackerService:
             raise TrackerError("pass outcome= (the next state) or to=")
         if to not in wf.states:
             raise TrackerError(f"unknown state {to!r}")
+        if wf.working_only(to) and to != frm:
+            # only a claim puts a ticket there: moved by hand nobody would pick it up
+            owners = [r for r in wf.roles.values() if r.working == to and r.takes]
+            hint = (f"; to have {owners[0].name} work it, move it to {owners[0].takes[0]!r}"
+                    if owners else "")
+            raise TrackerError(f"{to!r} only holds tickets a role works on{hint}", 409)
         self.queue.update(task_id, status=to, assigned_to="")
         self.queue.merge_ext(task_id, role=None, claimed_by=None, claimed_at=None,
                              claimed_from=None)
@@ -324,7 +345,27 @@ class TrackerService:
             self.queue.add_note(task_id, comment, author=author, role=role_name,
                                 kind="review" if role_name.startswith("review") else "comment")
         self._changed(task.project, to)
-        return self.queue.get(task_id)
+        done = self.queue.get(task_id)
+        st_to, st_from = wf.states.get(to), wf.states.get(frm)
+        if st_to is not None and st_to.terminal and not (st_from is not None and st_from.terminal):
+            self._run_terminal_hooks(done)
+        return done
+
+    def _run_terminal_hooks(self, task) -> None:
+        def run():
+            for fn in list(self.on_terminal):
+                try:
+                    fn(task)
+                except Exception:
+                    log.exception("terminal hook failed for %s", task.id)
+        if self.on_terminal:
+            threading.Thread(target=run, name=f"terminal-{task.id[:8]}", daemon=True).start()
+
+    def terminal_tasks(self, project: str) -> list:
+        """The tickets of *project* in a terminal state."""
+        wf = self.workflow(project)
+        return [t for t in self.queue.list(project=project)
+                if (st := wf.states.get(t.status)) is not None and st.terminal]
 
     def release(self, task_id: str, author: str = "", reason: str = "") -> object:
         """Give a claimed ticket back (to the first state its role takes)."""
@@ -363,6 +404,15 @@ class TrackerService:
             result: dict = {"branch": branch, "base": base, "commits": ahead}
             if mode == "none":
                 return result
+            # commits pushed to the forge's copy of the branch meanwhile ("Update
+            # branch" on the PR): merge them in so the push is a fast-forward
+            try:
+                synced = forge.sync_branch(repo, branch)
+            except forge.BranchConflict as exc:
+                raise BranchConflict(str(exc)) from exc
+            if synced.get("merged"):
+                result["synced"] = synced
+                result["commits"] = forge.commits_ahead(repo, base, branch)
             forge.push_branch(repo, branch)
             result["pushed"] = True
             if mode in ("pr", "draft_pr"):
@@ -370,11 +420,63 @@ class TrackerService:
                 pr = forge.open_pr(repo, branch, base, task.title, body,
                                    draft=(mode == "draft_pr") if draft is None else draft)
                 result["pr"] = pr
-                self.queue.merge_ext(task_id, pr_url=pr.get("url"), pr_number=pr.get("number"))
+                self.queue.merge_ext(task_id, pr_url=pr.get("url"), pr_number=pr.get("number"),
+                                     pr_state=pr.get("state") or "OPEN")
+        if result.get("synced"):
+            self.queue.add_note(task_id, f"merged the forge's new commits on {branch} "
+                                f"before pushing ({result['synced']['head']})",
+                                author="tracker", kind="publish", data=result["synced"])
+        ahead = result["commits"]
         self.queue.add_note(task_id, f"published {branch} ({ahead} commit(s))"
                             + (f": {result['pr']['url']}" if result.get("pr") else ""),
                             author="tracker", kind="publish", data=result)
         return result
+
+    def sync_prs(self, project: str, *, max_age: float = 60.0) -> dict:
+        """Record on each ticket of *project* the state of its pull request
+        (``ext.pr_state``: OPEN, MERGED or CLOSED), read from the forge in one
+        call.  Calls within *max_age* seconds of the last one are skipped."""
+        now = time.monotonic()
+        last = self._pr_synced.get(project)
+        if last is not None and now - last < max_age:
+            return {"skipped": True, "changed": 0}
+        self._pr_synced[project] = now
+        tickets = [t for t in self.queue.list(project=project)
+                   if (t.ext or {}).get("branch") or (t.ext or {}).get("pr_number")]
+        if not tickets:
+            return {"changed": 0}
+        with self._git_lock:
+            prs = forge.list_prs(self.project_path(project))
+        by_number = {p.get("number"): p for p in prs}
+        by_branch: dict[str, dict] = {}
+        for p in prs:   # gh lists newest first: keep a branch's newest PR
+            by_branch.setdefault(p.get("headRefName", ""), p)
+        changed = 0
+        for t in tickets:
+            ext = t.ext or {}
+            pr = by_number.get(ext.get("pr_number")) or by_branch.get(ext.get("branch", ""))
+            if not pr:
+                continue
+            values = {"pr_state": pr.get("state"), "pr_number": pr.get("number"),
+                      "pr_url": pr.get("url")}
+            if any(ext.get(k) != v for k, v in values.items()):
+                self.queue.merge_ext(t.id, **values)
+                changed += 1
+        return {"changed": changed, "prs": len(prs)}
+
+    def set_archived(self, task_id: str, archived: bool = True) -> object:
+        """Hide a ticket from the board UI (``ext.archived``), or show it again."""
+        self._task(task_id)
+        self.queue.merge_ext(task_id, archived=True if archived else None)
+        return self.queue.get(task_id)
+
+    def archive_merged(self, project: str) -> list[str]:
+        """Archive every ticket of *project* whose pull request is merged."""
+        ids = [t.id for t in self.queue.list(project=project)
+               if (t.ext or {}).get("pr_state") == "MERGED" and not (t.ext or {}).get("archived")]
+        for tid in ids:
+            self.queue.merge_ext(tid, archived=True)
+        return ids
 
     def _pr_body(self, task) -> str:
         runs = [n for n in self.queue.notes(task.id) if n.kind == "run"]
@@ -389,6 +491,46 @@ class TrackerService:
     # Task runs (ACAI runner roles)
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Ticket context (what the agent runs learned, see acai.tracker.context)
+    # ------------------------------------------------------------------
+
+    def context(self, task_id: str) -> dict:
+        task = self._task(task_id)
+        ext = task.ext or {}
+        return {"text": ctxmod.read(self.projects_dir, task.project, task_id),
+                "updated_at": ext.get("context_updated_at", ""),
+                "run": ext.get("context_run", 0),
+                # a rebuild releases the lock between runs: still busy then
+                "busy": ctxmod.lock_for(task_id).locked() or ctxmod.progress(task_id) is not None,
+                "progress": ctxmod.progress(task_id)}
+
+    def set_context(self, task_id: str, text: str, author: str = "") -> dict:
+        task = self._task(task_id)
+        with ctxmod.lock_for(task_id):
+            ctxmod.write(self.projects_dir, task.project, task_id, text)
+            self.queue.merge_ext(task_id, context_updated_at=datetime.now(timezone.utc).isoformat(),
+                                 context_by=author or "person")
+        return self.context(task_id)
+
+    def distill_run(self, task_id: str, llm, messages: list[dict], *, run: int = 0,
+                    role: str = "", end_state: str = "") -> str:
+        """Fold one run's conversation into the ticket's context (blocking:
+        call it from a thread).  Returns the new context."""
+        task = self._task(task_id)
+        with ctxmod.lock_for(task_id):
+            current = ctxmod.read(self.projects_dir, task.project, task_id)
+            new = ctxmod.distill(llm, title=task.title, description=task.description or "",
+                                 current=current, role=role, end_state=end_state,
+                                 messages=messages)
+            if new != current:
+                ctxmod.write(self.projects_dir, task.project, task_id, new)
+            self.queue.merge_ext(task_id, context_updated_at=datetime.now(timezone.utc).isoformat(),
+                                 context_run=run, context_by="distill")
+        log.info("context of %s: run %s distilled (%d -> %d chars)", task_id, run,
+                 len(current), len(new))
+        return new
+
     def run_prompt(self, task, role: Role, worktree: str) -> str:
         """The user message of an ACAI agent working *role* on *task*."""
         ext = task.ext or {}
@@ -399,11 +541,18 @@ class TrackerService:
         if labels:
             lines += [f"Labels: {', '.join(labels)}", ""]
         lines += [f"## Your role: {role.name}", "", role.goal.strip(), ""]
+        context = ctxmod.read(self.projects_dir, task.project, task.id)
+        if context.strip():
+            lines += ["## What earlier runs on this ticket learned", "",
+                      "Notes kept from the earlier agent runs (facts, decisions, what is done, "
+                      "dead ends, what is open). Trust them, but check a fact before you "
+                      "build on it if the code may have moved.", "", context.strip(), ""]
         history = [n for n in self.queue.notes(task.id)
                    if n.kind in ("comment", "plan", "review", "run")]
         if history:
             lines += ["## Ticket history (oldest first)", ""]
-            for n in history[-12:]:
+            # with a context, the latest notes are enough (reviews, the last summary)
+            for n in history[-(6 if context.strip() else 12):]:
                 who = n.author or "?"
                 lines += [f"### {n.kind} by {who}" + (f" ({n.role})" if n.role else ""), "",
                           n.body.strip(), ""]

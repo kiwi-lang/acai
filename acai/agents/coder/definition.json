@@ -26,7 +26,8 @@
     "shell",
     "tasks",
     "ui",
-    "web"
+    "web",
+    "tracker"
   ],
   "tool_permissions": [
     "read",
@@ -63,7 +64,8 @@
     "tasks:update",
     "ui:notify",
     "web:fetch",
-    "web:search"
+    "web:search",
+    "tracker:create"
   ],
   "uses_sandbox": true,
   "max_iterations": 40,

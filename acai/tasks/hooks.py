@@ -661,7 +661,8 @@ class ToolOutputHook(LoopHooks):
 
         name, _ = tool_call_parts(call)
         limit = int(self.config.get("max_chars", 12000))
-        if name == tool_output.TOOL_NAME or not isinstance(result, str) or len(result) <= limit:
+        if name in (tool_output.TOOL_NAME, "code_batch") or not isinstance(result, str) or len(result) <= limit:
+            # a batch's calls went through this hook one by one
             return None
         graph = ctx.graph
         workspace = getattr(getattr(graph, "config", None), "workspace", "") or ""

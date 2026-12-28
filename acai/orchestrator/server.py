@@ -680,6 +680,25 @@ def create_router(config: AcaiConfig | None = None,
                 continue
         return results
 
+    @router.get("/tool-stats")
+    def tool_stats_report(request: Request):
+        """Per-agent tool usage and suggestions (``acai.utils.tool_stats``).
+
+        Query: ``agent``, ``project``, ``days``.  Not under ``/audit/``: that
+        prefix is taken by ``/audit/{audit_id}``.
+        """
+        from acai.utils import tool_stats
+
+        q = request.query_params
+        if not os.path.isdir(config.audit.dir):
+            return {"agents": {}}
+        conn = tool_stats.connect(tool_stats.db_path(config.audit.dir))
+        try:
+            return tool_stats.report(conn, agent=q.get("agent", ""), project=q.get("project", ""),
+                                     days=float(q.get("days", "0") or 0))
+        finally:
+            conn.close()
+
     @router.post("/audit/{audit_id}/feedback")
     async def audit_feedback(audit_id: str, request: Request):
         """Attach user feedback (rating +1/-1, optional comment) to a run.
@@ -824,6 +843,18 @@ def create_router(config: AcaiConfig | None = None,
             why = "LLM unavailable" if final.get("infrastructure") else "run failed"
             raise RuntimeError(f"{why} ({task_id})")
 
+    def _distill_in_background(task_id: str, messages: list[dict], **kw) -> None:
+        """Fold a finished run into the ticket's context (acai.tracker.context)
+        in a thread: the model call takes a minute and must not hold the run."""
+        def go():
+            try:
+                from acai.provider.registry import create_llm
+                tracker_service.distill_run(task_id, create_llm(config.active_provider()),
+                                            messages, **kw)
+            except Exception:
+                log.exception("context distillation of %s failed", task_id)
+        threading.Thread(target=go, name=f"distill-{task_id[:8]}", daemon=True).start()
+
     def _prepare_task_run(task_id: str, requeue_on_cancel: bool = False):
         """Set up a task run: a JSONResponse (refused) or ``(events, conv_id)``,
         the run itself as an async generator of events."""
@@ -880,6 +911,14 @@ def create_router(config: AcaiConfig | None = None,
             if os.path.isdir(clone_path):
                 log.info("reusing existing task clone for %s: %s", task_id, clone_path)
             else:
+                # a checkpoint without its clone describes edits that are gone:
+                # resuming it made the agent believe its work was done
+                try:
+                    if chat.load_checkpoint(f"ephemeral-task-{task_id}") is not None:
+                        chat.clear_checkpoint(f"ephemeral-task-{task_id}")
+                        log.info("dropped the checkpoint of %s: its clone is gone", task_id)
+                except Exception:
+                    log.exception("checkpoint cleanup for %s", task_id)
                 try:
                     _sp.run(
                         ["git", "clone", project_path, clone_path],
@@ -963,6 +1002,15 @@ def create_router(config: AcaiConfig | None = None,
         # Use an ephemeral conversation for live execution so messages
         # are persisted during the run but never show in the UI.
         conv_id = f"ephemeral-task-{task_id}"
+        from datetime import datetime, timezone
+        _claim = (queue.get(task_id) or task).ext or {}
+        run_meta = {
+            "role": track_role.name if track_role is not None else "",
+            "agent": agent_name, "claimed_by": _claim.get("claimed_by", ""),
+            "provider": config.active_provider().name,
+            "from_state": _claim.get("claimed_from", "") or task.status,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
         queue.update(task_id, conversation=conv_id)
         chat.append(conv_id, {"role": "user", "content": message})
 
@@ -1252,10 +1300,20 @@ def create_router(config: AcaiConfig | None = None,
                 try:
                     final_messages = chat.read(conv_id)
                     if final_messages and project_name:
+                        _after = queue.get(task_id)
                         saved = chat.save_task_conversation(
                             project_name, task_id, final_messages,
+                            meta={**run_meta,
+                                  "ended_at": datetime.now(timezone.utc).isoformat(),
+                                  "end_state": _after.status if _after else ""},
                         )
                         log.info("saved task conversation: %s", saved)
+                        if track_role is not None:
+                            _distill_in_background(
+                                task_id, final_messages,
+                                run=len(chat.task_history(project_name, task_id)),
+                                role=track_role.name,
+                                end_state=_after.status if _after else "")
                     chat.delete(conv_id)
                 except Exception:
                     log.warning("failed to persist task conversation for %s", task_id, exc_info=True)
@@ -1611,9 +1669,47 @@ def create_router(config: AcaiConfig | None = None,
     from acai.orchestrator.routes.tracker import create_tracker_router
     from acai.tracker.dispatch import Dispatcher
     dispatcher = Dispatcher(tracker_service, run_ticket_in_server)
+
+    # a ticket that reaches a terminal state (done) loses its clones, sandbox
+    # container and run checkpoint; the branch and PR stay
+    from acai.tracker import cleanup as _cleanup
+
+    def _hard_clean(task) -> None:
+        try:
+            path = tracker_service.project_path(task.project)
+        except Exception:
+            return
+        removed = _cleanup.hard_clean(task.id, path, chat)
+        if removed.get("clones") or removed.get("container"):
+            queue.add_note(task.id, "cleaned up: "
+                           + ", ".join([os.path.basename(c) for c in removed["clones"]]
+                                       + ([removed["container"]] if removed["container"] else [])),
+                           author="tracker", kind="cleanup", data=removed)
+
+    tracker_service.on_terminal.append(_hard_clean)
+
+    def _sweep_terminal() -> None:
+        """Clean what terminal tickets left behind before this server ran."""
+        for proj in projects.list():
+            try:
+                done = tracker_service.terminal_tasks(proj.name)
+            except Exception:
+                continue
+            for t in done:
+                try:
+                    _hard_clean(t)
+                except Exception:
+                    log.exception("sweep of %s", t.id)
+
+    threading.Thread(target=_sweep_terminal, name="tracker-sweep", daemon=True).start()
     router.tracker_dispatcher = dispatcher   # started with the app (see _start_background_services)
+    def _context_llm():
+        from acai.provider.registry import create_llm
+        return create_llm(config.active_provider())
+
     router.include_router(create_tracker_router(tracker_service, _task_json, chat,
-                                                dispatcher=dispatcher))
+                                                dispatcher=dispatcher,
+                                                llm_factory=_context_llm))
 
     return router, queue, events, chat, config, tracker, _socketio_ref, lb
 

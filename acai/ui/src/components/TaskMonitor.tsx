@@ -46,6 +46,8 @@ interface TaskMonitorProps {
     onStatusChange?: (status: string) => void;
     onDone?: () => void;
     autoStart?: boolean;
+    /** show this saved run (1-based) instead of the live / last one */
+    run?: number;
 }
 
 /* ─── Helpers ────────────────────────────────────────────────────── */
@@ -73,7 +75,7 @@ function truncateArgs(args: Record<string, unknown>, maxLen = 120): string {
 
 /* ─── Component ──────────────────────────────────────────────────── */
 
-const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = false }: TaskMonitorProps) => {
+const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = false, run }: TaskMonitorProps) => {
     const [logs, setLogs] = useState<LogEntry[]>([]);
     const [status, setStatus] = useState(initialStatus || task.status);
     const [running, setRunning] = useState(false);
@@ -305,7 +307,7 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
         if (autoStart && !running && logs.length === 0) {
             startRun();
         } else if (!autoStart) {
-            watch();
+            watch(run || 0);
         }
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [autoStart]);

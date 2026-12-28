@@ -36,11 +36,11 @@ class TestReadFile:
 
     def test_line_start_and_limit(self, sample_file):
         content = read_file(sample_file, line_start=5, line_limit=3)
-        assert content == "Line 5\nLine 6\nLine 7\n"
+        assert content == "Line 5\nLine 6\nLine 7\n\n--- lines 5-7 of 20 ---\n"
 
     def test_offset_alias(self, sample_file):
         content = read_file(sample_file, offset=10, limit=2)
-        assert content == "Line 10\nLine 11\n"
+        assert content.startswith("Line 10\nLine 11\n") and "lines 10-11 of 20" in content
 
     def test_truncation_at_max_lines(self, sample_file):
         content = read_file(sample_file, max_lines=5)
@@ -63,11 +63,18 @@ class TestEditFile:
 
     def test_replace_one_occurrence(self, tmp_path):
         f = tmp_path / "edit.txt"
-        f.write_text("hello world hello world")
+        f.write_text("hello world\nbye world")
         result = json.loads(edit_file(str(f), "hello", "goodbye"))
         assert result["ok"] is True
         assert result["replacements"] == 1
-        assert f.read_text() == "goodbye world hello world"
+        assert f.read_text() == "goodbye world\nbye world"
+
+    def test_ambiguous_match_is_refused(self, tmp_path):
+        f = tmp_path / "edit.txt"
+        f.write_text("hello world hello world")
+        result = json.loads(edit_file(str(f), "hello", "goodbye"))
+        assert "2 places" in result["error"]
+        assert f.read_text() == "hello world hello world"
 
     def test_replace_all_occurrences(self, tmp_path):
         f = tmp_path / "edit.txt"

@@ -2686,3 +2686,4 @@ class ReadReplyNode(NodeType):
 from acai.tasks import nodes_agent, nodes_context, nodes_hitl, nodes_hooks, nodes_tracker  # noqa: E402,F401
 from acai.tasks import nodes_llm  # noqa: E402,F401
 from acai.tasks import nodes_flow  # noqa: E402,F401
+from acai.tasks import nodes_learn  # noqa: E402,F401

@@ -3,9 +3,11 @@
 For each project whose ``auto_run`` is on, every ACAI role (``runner:
 acai``, ``auto: true``) with a ticket waiting in a state it takes gets that
 ticket claimed and run in the server (the same run as ``POST
-/tasks/{id}/run``, with no HTTP client attached), one run per role at a
-time and ``max_runs`` in all (default 1: Qwen works one ticket after the
-other, and a worker has a single sandbox).  Roles further down the chain go
+/tasks/{id}/run``, with no HTTP client attached), ``per_role`` runs per
+role at a time (``tracker.per_role``, default 1) and ``max_runs`` in all
+(``tracker.max_runs``, default 1; both read from ``acai.yaml`` or
+ACAI_TRACKER_*).  Each run gets its own sandbox, so more runs cost memory (12 GB cap
+each) and share the LLM server's KV cache.  Roles further down the chain go
 first (``depth``: the solver before the planner), so a ticket is finished
 before new work starts.  It looks every ``interval`` seconds and as soon as
 a ticket lands somewhere (:meth:`TrackerService.subscribe`).
@@ -19,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import time
 
 log = logging.getLogger(__name__)
@@ -48,19 +49,23 @@ def role_depths(wf) -> dict[str, int]:
 
 class Dispatcher:
     def __init__(self, service, run_ticket, *, interval: float = 30.0, max_runs: int = 0,
-                 backoff: float = 300.0, name: str = NAME):
+                 backoff: float = 300.0, name: str = NAME, per_role: int = 0):
         self.service = service              # TrackerService
         self.run_ticket = run_ticket        # async (task_id) -> None, runs to the end
         self.interval = interval
-        self.max_runs = max_runs or int(os.environ.get("ACAI_TRACKER_MAX_RUNS", "1"))
+        from acai.orchestrator.config import option   # env ACAI_TRACKER_*, or acai.yaml tracker:
+        self.max_runs = max_runs or option("tracker.max_runs", int, 1) or 1
+        self.per_role = per_role or option("tracker.per_role", int, 1) or 1
         self.backoff = backoff
         self.name = name
-        self.runs: dict[tuple[str, str], dict] = {}     # (project, role) -> run info
-        self._tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self.runs: dict[tuple[str, str, str], dict] = {}  # (project, role, task) -> info
+        self._tasks: dict[tuple[str, str, str], asyncio.Task] = {}
         self._held: dict[tuple[str, str], tuple[float, str]] = {}  # until, why
         self._wake: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._main: asyncio.Task | None = None
+        self.draining = False                # no new runs: a restart waits for the ones in flight
+        self._drain: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
 
@@ -150,56 +155,97 @@ class Dispatcher:
             out.extend((p.name, r.name) for r in mine)
         return out
 
+    async def drain(self, timeout: float = 0) -> bool:
+        """Start no more runs and wait for the ones in flight (all of them, or *timeout* s).
+
+        True when none is left. A server restart goes through this so it does
+        not kill a run half way (lython 80f219 lost two runs to restarts, 2026-12-28).
+        """
+        self.draining = True
+        start = time.time()
+        while self._tasks:
+            if timeout and time.time() - start > timeout:
+                return False
+            await asyncio.wait(list(self._tasks.values()), timeout=5)
+        return True
+
+    def restart_when_idle(self, exit_fn, timeout: float = 0) -> None:
+        """Drain, then call *exit_fn* (the server exits for systemd to restart it)."""
+        if self._drain is not None and not self._drain.done():
+            return
+
+        async def go():
+            done = await self.drain(timeout)
+            log.warning("dispatch: drained (%s), restarting", "idle" if done else "timeout")
+            exit_fn()
+
+        self._drain = asyncio.ensure_future(go())
+
+    def cancel_restart(self) -> bool:
+        was = self.draining
+        if self._drain is not None:
+            self._drain.cancel()
+            self._drain = None
+        self.draining = False
+        self.wake()
+        return was
+
     async def tick(self) -> int:
         """One pass: start a run for every free role with a ticket waiting."""
         started = 0
+        if self.draining:
+            return 0
         now = time.time()
         for key in self.candidates():
-            if len(self._tasks) >= self.max_runs:
-                break
-            if key in self._tasks:
-                continue
-            held = self._held.get(key)
-            if held and held[0] > now:
-                continue
-            project, role = key
-            try:
-                task = await asyncio.to_thread(
-                    self.service.claim, project, role, self.agent_name(role))
-            except Exception as exc:
-                self._hold(key, f"claim failed: {exc}")
-                continue
-            if task is None:
-                continue
-            self.runs[key] = {"project": project, "role": role, "task_id": task.id,
-                              "title": task.title, "since": time.time()}
-            self._tasks[key] = asyncio.create_task(self._run(key, task.id),
-                                                   name=f"tracker-run-{task.id[:8]}")
-            started += 1
+            while len(self._tasks) < self.max_runs and self.running(key) < self.per_role:
+                held = self._held.get(key)
+                if held and held[0] > now:
+                    break
+                project, role = key
+                try:
+                    task = await asyncio.to_thread(
+                        self.service.claim, project, role, self.agent_name(role))
+                except Exception as exc:
+                    self._hold(key, f"claim failed: {exc}")
+                    break
+                if task is None:
+                    break
+                run = (project, role, task.id)
+                self.runs[run] = {"project": project, "role": role, "task_id": task.id,
+                                  "title": task.title, "since": time.time()}
+                self._tasks[run] = asyncio.create_task(self._run(run, task.id),
+                                                       name=f"tracker-run-{task.id[:8]}")
+                started += 1
         return started
+
+    def running(self, key: tuple[str, str]) -> int:
+        """Runs of a (project, role) in flight."""
+        return sum(1 for run in self._tasks if run[:2] == key)
 
     def _hold(self, key, why: str) -> None:
         log.warning("dispatch: %s/%s paused %.0fs: %s", *key, self.backoff, why)
         self._held[key] = (time.time() + self.backoff, why)
 
-    async def _run(self, key, task_id: str) -> None:
+    async def _run(self, run, task_id: str) -> None:
         try:
-            log.info("dispatch: %s/%s runs %s", *key, task_id)
+            log.info("dispatch: %s/%s runs %s", *run[:2], task_id)
             await self.run_ticket(task_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.exception("dispatch: run of %s failed", task_id)
-            self._hold(key, f"run of {task_id} failed: {exc}")
+            self._hold(run[:2], f"run of {task_id} failed: {exc}")
         finally:
-            self._tasks.pop(key, None)
-            self.runs.pop(key, None)
+            self._tasks.pop(run, None)
+            self.runs.pop(run, None)
             self.wake()
 
     def status(self) -> dict:
         now = time.time()
         return {
             "max_runs": self.max_runs,
+            "draining": self.draining,
+            "per_role": self.per_role,
             "interval": self.interval,
             "roles": [f"{p}/{r}" for p, r in self.candidates()],
             "runs": list(self.runs.values()),

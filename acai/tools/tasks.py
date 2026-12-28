@@ -32,6 +32,26 @@ def _require_client():
     return client
 
 
+_TICKET_STATE_REFUSED = (
+    "refused: {id} is a tracker ticket; its state is not set with tasks tools. "
+    "Finish your run instead: end the final reply with a `STATE: <state>` line "
+    "(e.g. STATE: review). The tracker then pushes the branch, updates the PR "
+    "and moves the ticket."
+)
+
+
+def _is_ticket(client, task_id: str) -> bool:
+    """Tracker tickets move only through the tracker (finish / transition),
+    which publishes the branch and records the transition.  A raw status
+    PATCH skips both (lython 4ec75646, 2026-12-28: a solver set its own
+    ticket to review twice with nothing pushed, and the reviewer looped)."""
+    try:
+        task = client.get(f"/tasks/{task_id}")
+    except Exception:
+        return False
+    return isinstance(task, dict) and task.get("kind") == "ticket"
+
+
 @tool(permissions=("write",), resources=("tasks:create",))
 def create(
     title: str,
@@ -106,6 +126,8 @@ def update(
 
     try:
         client = _require_client()
+        if "status" in fields and _is_ticket(client, task_id):
+            return json.dumps({"error": _TICKET_STATE_REFUSED.format(id=task_id)})
         result = client.patch(f"/tasks/{task_id}", fields)
         return json.dumps(result)
     except Exception as exc:
@@ -166,6 +188,8 @@ def mark_ready(task_id: str) -> str:
     """
     try:
         client = _require_client()
+        if _is_ticket(client, task_id):
+            return json.dumps({"error": _TICKET_STATE_REFUSED.format(id=task_id)})
         result = client.patch(f"/tasks/{task_id}", {"status": "ready"})
         return json.dumps(result)
     except Exception as exc:

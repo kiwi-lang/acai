@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import threading
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -17,6 +20,8 @@ from acai.tracker import forge
 from acai.tracker import workflow as wfmod
 from acai.tracker.service import TrackerError, TrackerService, note_json
 from acai.tracker.workflow import WorkflowError
+
+log = logging.getLogger(__name__)
 
 
 async def _body(request: Request) -> dict:
@@ -36,7 +41,8 @@ def _err(exc: Exception) -> JSONResponse:
 
 
 def create_tracker_router(service: TrackerService, task_json, chat=None,
-                          dispatcher=None) -> APIRouter:
+                          dispatcher=None, llm_factory=None) -> APIRouter:
+    """*llm_factory*: builds the model client that distills ticket contexts."""
     router = APIRouter(prefix="/tracker", tags=["tracker"])
 
     @router.get("/dispatch")
@@ -45,6 +51,27 @@ def create_tracker_router(service: TrackerService, task_json, chat=None,
         if dispatcher is None:
             return {"enabled": False, "runs": [], "roles": [], "held": []}
         return {"enabled": dispatcher._main is not None, **dispatcher.status()}
+
+    @router.post("/restart")
+    async def restart_server(now: bool = False, timeout: float = 0):
+        """Restart the server once the ticket runs in flight are done (``now``: at once).
+
+        New runs stop at once; the server then exits with the restart code and
+        systemd starts it again (``Restart=on-failure`` + ``RestartForceExitStatus``).
+        ``timeout`` (s, 0 = none) bounds the wait. ``DELETE /tracker/restart`` cancels it.
+        """
+        from acai.orchestrator.updater import restart_service
+        if dispatcher is None or now or not dispatcher.runs:
+            import asyncio as _aio
+            _aio.get_running_loop().call_later(0.5, restart_service)
+            return {"restarting": True, "waiting_for": []}
+        dispatcher.restart_when_idle(restart_service, timeout)
+        return {"restarting": True, "waiting_for": list(dispatcher.runs.values())}
+
+    @router.delete("/restart")
+    async def cancel_restart():
+        """Cancel a pending restart: the dispatcher starts runs again."""
+        return {"cancelled": bool(dispatcher and dispatcher.cancel_restart())}
 
     def tj(task) -> dict:
         d = task_json(task)
@@ -158,6 +185,25 @@ def create_tracker_router(service: TrackerService, task_json, chat=None,
             columns.setdefault(t.status, []).append(d)
         return {"project": project, "workflow": wf.name, "columns": columns}
 
+    @router.post("/projects/{project}/prs/sync")
+    async def sync_prs(project: str, request: Request):
+        """Read the state of the tickets' pull requests from the forge
+        (at most once a minute unless ``force``)."""
+        data = await _body(request)
+        try:
+            return await asyncio.to_thread(service.sync_prs, project,
+                                           max_age=0 if data.get("force") else 60.0)
+        except (TrackerError, forge.ForgeError) as exc:
+            return _err(exc)
+
+    @router.post("/projects/{project}/archive")
+    def archive_merged(project: str):
+        """Archive (hide from the board) every ticket whose PR is merged."""
+        try:
+            return {"archived": service.archive_merged(project)}
+        except TrackerError as exc:
+            return _err(exc)
+
     @router.post("/projects/{project}/tasks", status_code=201)
     async def create(project: str, request: Request):
         data = await _body(request)
@@ -268,6 +314,15 @@ def create_tracker_router(service: TrackerService, task_json, chat=None,
             return _err(exc)
         return tj(task)
 
+    @router.post("/tasks/{task_id}/archive")
+    async def archive(task_id: str, request: Request):
+        """``{"archived": false}`` shows an archived ticket again."""
+        data = await _body(request)
+        try:
+            return tj(service.set_archived(task_id, data.get("archived", True) is not False))
+        except TrackerError as exc:
+            return _err(exc)
+
     @router.post("/tasks/{task_id}/publish")
     async def publish(task_id: str, request: Request):
         data = await _body(request)
@@ -303,6 +358,114 @@ def create_tracker_router(service: TrackerService, task_json, chat=None,
         return {"live": False, "conversation": "", "runs": len(runs), "run": idx,
                 "messages": chat.read_task_conversation(runs[idx - 1])}
 
+    @router.get("/tasks/{task_id}/conversations")
+    def conversations(task_id: str):
+        """Every agent run of the ticket, oldest first: role, agent, when,
+        the state it ended in, its size; ``live`` names a run going now.
+        Runs saved before run metadata existed get their role and start
+        from the ticket's last claim note before the run was saved."""
+        task = service.queue.get(task_id)
+        if task is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if chat is None:
+            return JSONResponse({"error": "no chat store"}, status_code=500)
+        runs = chat.task_runs(task.project, task_id) if task.project else []
+        # only roles acai runs save a conversation (an external reviewer's claim
+        # in the middle of a run is not that run)
+        try:
+            wf = service.workflow(task.project)
+            acai_roles = {name for name, r in wf.roles.items() if r.runner == "acai"}
+        except Exception:
+            acai_roles = None
+        claims = [n for n in service.queue.notes(task_id, kind="transition")
+                  if " claimed by " in (n.body or "")
+                  and (acai_roles is None or n.role in acai_roles)]
+        out = []
+        for r in runs:
+            meta = dict(r["meta"])
+            if not meta.get("role"):
+                saved = datetime.fromtimestamp(r["saved_at"], timezone.utc)
+                prior = [n for n in claims if _note_time(n) and _note_time(n) <= saved]
+                if prior:
+                    n = prior[-1]
+                    meta.setdefault("role", n.role or "")
+                    meta.setdefault("claimed_by", n.author or "")
+                    meta.setdefault("started_at", _note_time(n).isoformat())
+                meta.setdefault("ended_at", saved.isoformat())
+                meta["inferred"] = True
+            out.append({"run": r["run"], "messages": r["messages"],
+                        "tool_calls": r["tool_calls"], **meta})
+        live = None
+        conv = task.conversation or ""
+        if conv:
+            try:
+                msgs = chat.read(conv) or []
+            except Exception:
+                msgs = []
+            if msgs:
+                ext = task.ext or {}
+                live = {"run": len(runs) + 1, "messages": len(msgs), "conversation": conv,
+                        "role": ext.get("role", ""), "claimed_by": ext.get("claimed_by", ""),
+                        "started_at": ext.get("claimed_at", "")}
+        return {"runs": out, "live": live}
+
+    @router.get("/tasks/{task_id}/context")
+    def get_context(task_id: str):
+        """What the agent runs on the ticket learned (``text``, markdown)."""
+        try:
+            return service.context(task_id)
+        except TrackerError as exc:
+            return _err(exc)
+
+    @router.put("/tasks/{task_id}/context")
+    async def put_context(task_id: str, request: Request):
+        """Replace the ticket's context by hand (``{"text": ...}``)."""
+        data = await _body(request)
+        try:
+            return await asyncio.to_thread(service.set_context, task_id,
+                                           str(data.get("text", "")), data.get("author", ""))
+        except TrackerError as exc:
+            return _err(exc)
+
+    @router.post("/tasks/{task_id}/context/rebuild")
+    async def rebuild_context(task_id: str):
+        """Rebuild the context from every saved run, oldest first, in the
+        background (one model call per run); ``GET .../context`` shows
+        ``busy`` until it is done."""
+        task = service.queue.get(task_id)
+        if task is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if chat is None:
+            return JSONResponse({"error": "no chat store"}, status_code=500)
+        runs = chat.task_runs(task.project, task_id) if task.project else []
+        if not runs:
+            return JSONResponse({"error": "no saved run to build it from"}, status_code=409)
+        from acai.tracker import context as ctxmod
+        if llm_factory is None:
+            return JSONResponse({"error": "no model configured for the context"}, status_code=500)
+        if ctxmod.lock_for(task_id).locked() or ctxmod.progress(task_id) is not None:
+            return JSONResponse({"error": "the context is being built already"}, status_code=409)
+
+        def go():
+            try:
+                llm = llm_factory()
+                service.set_context(task_id, "", "rebuild")
+                for i, r in enumerate(runs):
+                    ctxmod.set_progress(task_id, i, len(runs), r["run"])
+                    meta = r["meta"] or {}
+                    service.distill_run(task_id, llm, chat.read_task_conversation(r["path"]),
+                                        run=r["run"], role=meta.get("role", ""),
+                                        end_state=meta.get("end_state", ""))
+            except Exception:
+                log.exception("context rebuild of %s failed", task_id)
+            finally:
+                ctxmod.clear_progress(task_id)
+
+        ctxmod.set_progress(task_id, 0, len(runs), runs[0]["run"])
+
+        threading.Thread(target=go, name=f"context-{task_id[:8]}", daemon=True).start()
+        return {"started": True, "runs": len(runs)}
+
     @router.get("/tasks/{task_id}/diff")
     async def diff(task_id: str, request: Request):
         """``git diff base...branch`` of the ticket in the project repo
@@ -328,3 +491,16 @@ def create_tracker_router(service: TrackerService, task_json, chat=None,
             return _err(exc)
 
     return router
+
+
+def _note_time(note):
+    """A note's created_at as an aware datetime (stored naive UTC)."""
+    t = getattr(note, "created_at", None)
+    if t is None:
+        return None
+    if isinstance(t, str):
+        try:
+            t = datetime.fromisoformat(t)
+        except ValueError:
+            return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)

@@ -145,12 +145,14 @@ class TestCodeSearch:
             assert result["truncated"] is False
 
     def test_search_with_glob(self):
-        with patch("acai.tools.code.subprocess.run") as mock_run:
+        with patch("acai.tools.search._ripgrep", return_value=None), \
+             patch("acai.tools.code.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="", returncode=1)
             search("pattern", file_glob="*.py")
-            cmd = mock_run.call_args[0][0]
+            cmd = mock_run.call_args_list[0][0][0]
             assert "--include" in cmd
             assert "*.py" in cmd
+            assert "-E" in cmd
 
     def test_search_truncation(self):
         with patch("acai.tools.code.subprocess.run") as mock_run:
