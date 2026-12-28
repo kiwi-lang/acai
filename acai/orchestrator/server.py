@@ -978,6 +978,31 @@ def create_router(config: AcaiConfig | None = None,
         else:
             queue.update(task_id, worktree=clone_path)
 
+        branch_role = (track_role is not None and track_role.git == "branch"
+                       and bool(clone_path) and clone_path != project_path)
+        if branch_role:
+            # ACAI, not the agent, brings the base branch in (acai.tracker.branchwork)
+            from acai.tracker import branchwork as _bw
+            _ext0 = (queue.get(task_id) or task).ext or {}
+            _base = _ext0.get("base") or tracker_service.base_branch(project_name)
+            try:
+                merged = _bw.merge_base(clone_path, _base)
+            except Exception as exc:
+                log.exception("merge of %s into %s failed", _base, task_id)
+                merged = {"merged": False, "conflicts": [], "error": str(exc)}
+            queue.merge_ext(task_id, merge_conflicts=merged["conflicts"] or None)
+            if merged.get("merged"):
+                queue.add_note(task_id, f"ACAI merged {_base} into the branch "
+                               f"({merged.get('head', '')}) before the run.",
+                               author="acai", kind="comment")
+            elif merged["conflicts"] and not merged.get("in_progress"):
+                queue.add_note(task_id, f"ACAI merged {_base} into the branch: conflicts in "
+                               + ", ".join(merged["conflicts"][:20])
+                               + ". The run resolves the markers.", author="acai",
+                               kind="comment")
+            elif merged["error"]:
+                log.warning("merge of %s into %s: %s", _base, task_id, merged["error"])
+
         agent_name = task.agent or "coder"
         description = task.description or ""
         message = task.title
@@ -1036,6 +1061,8 @@ def create_router(config: AcaiConfig | None = None,
         }
         if track_role is not None and track_role.max_iterations:
             work["max_iterations"] = track_role.max_iterations
+        if branch_role:
+            work["exclude_tools"] = list(_bw.EXCLUDED_TOOLS)
         if track_role is not None:
             # what a role blueprint reads with its Ticket node
             _ext = (queue.get(task_id) or task).ext or {}
@@ -1065,6 +1092,14 @@ def create_router(config: AcaiConfig | None = None,
             """
             if not cwd or not os.path.isdir(cwd):
                 return None
+            try:
+                from acai.tracker import branchwork as _bwc
+                if _bwc.merging(cwd):
+                    # a merge with conflicts left: the next run goes on with it
+                    log.info("task %s: merge in progress, partial work not committed", tid)
+                    return None
+            except Exception:
+                pass
             try:
                 status = _sp.run(
                     ["git", "status", "--porcelain"],
@@ -1212,14 +1247,37 @@ def create_router(config: AcaiConfig | None = None,
                     else:
                         # the agent may have committed everything itself:
                         # _finalize_git then had nothing to commit or push
-                        if track_role.git == "branch" and clone_path != project_path:
-                            _commit_and_push(effective_path, task_id,
-                                             f"{task.title}\n\nTask: {task_id}")
+                        summary = _last_reply(conv_id)
+                        if branch_role:
+                            # the project checks' review report and the agent's reasons
+                            # for what it acknowledged, for the reviewer
+                            _gitdir = os.path.join(effective_path, ".git")
+                            _parts = []
+                            for _fn, _title in (("acai-review.md", ""),
+                                                ("acai-allow", "Acknowledged by the agent:")):
+                                try:
+                                    with open(os.path.join(_gitdir, _fn), encoding="utf-8") as _fh:
+                                        _txt = _fh.read().strip()
+                                except OSError:
+                                    _txt = ""
+                                if _txt:
+                                    _parts.append((_title + "\n" if _title else "") + _txt[:6000])
+                            if _parts:
+                                queue.add_note(task_id, "\n\n".join(_parts), author="acai-checks",
+                                               kind="comment")
+                            committed = await asyncio.to_thread(
+                                _bw.commit_work, effective_path,
+                                _bw.commit_message(task.title, summary, task_id))
+                            if committed["error"]:
+                                raise RuntimeError(f"ACAI could not commit the work: "
+                                                   f"{committed['error']}")
+                            if committed["commit"]:
+                                queue.merge_ext(task_id, merge_conflicts=None)
                             _push_branch(effective_path, task_id)
                         picked = work.get("ticket_result") or {}
                         result = await asyncio.to_thread(
                             tracker_service.finish, task_id, True,
-                            summary=_last_reply(conv_id), agent=agent_name,
+                            summary=summary, agent=agent_name,
                             state=str(picked.get("state") or picked.get("outcome") or ""),
                             note=str(picked.get("note") or ""))
                         _cleanup_clone(clone_path, task_id)

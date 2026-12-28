@@ -322,7 +322,9 @@ def test_builtin_templates_are_valid():
     cb = wfmod.load_template("", "codebase")
     assert cb.source == "builtin"
     assert cb.roles["solver"].blueprint == "codebase-solve"
-    assert cb.roles["solver"].next == "review" and cb.error_state == "blocked"
+    assert cb.roles["solver"].next == "ci" and cb.error_state == "blocked"
+    assert cb.roles["ci"].runner == "software" and cb.roles["ci"].next == "review"
+    assert cb.roles["solver"].targets == ["ci", "blocked"]
     # every node of the graph view is placed: the Entry node and the roles
     assert set(cb.layout) == {"entry"} | {f"role:{r}" for r in cb.roles}
     # the solver's blueprint exists in the workflow library

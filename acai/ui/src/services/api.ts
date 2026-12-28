@@ -251,7 +251,7 @@ export async function updateTask(id: string, fields: Partial<Task>): Promise<Tas
 
 // Ticket tracker (project workflows)
 export interface WorkflowRole {
-    goal: string; runner: 'acai' | 'external'; agent: string; model: string;
+    goal: string; runner: 'acai' | 'external' | 'software'; agent: string; model: string;
     takes: string[]; working: string; git: string; branch: string; publish: string;
     /** the state a ticket goes to when the agent names none */
     next: string;
@@ -262,6 +262,14 @@ export interface WorkflowRole {
     checks: string;
     /** run by the server when the project's auto_run is on (default true) */
     auto?: boolean;
+    /** states this role may send a ticket to ([] = any; the error state always) */
+    targets?: string[];
+    /** runner software: what ACAI does (ci | conflicts) */
+    action?: string;
+    /** runner software: the state when the action finds a problem ('' = error state) */
+    fail?: string;
+    /** action ci: minutes to wait for the checks (0 = 90) */
+    wait?: number;
 }
 export interface ProjectWorkflow {
     id?: string; source?: string;

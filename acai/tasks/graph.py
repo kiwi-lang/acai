@@ -397,6 +397,58 @@ class ToolLoopResult:
     def text(self) -> str:
         return self.acc.text if self.acc is not None else ""
 
+_TEXT_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.S)
+_XML_FUNC_RE = re.compile(r"<function=([\w.\-]+)>\s*(.*?)\s*(?:</function>|$)", re.S)
+_XML_PARAM_RE = re.compile(r"<parameter=([\w.\-]+)>\n?(.*?)\n?</parameter>", re.S)
+
+
+def _xml_value(raw: str):
+    v = raw.strip("\n")
+    t = v.strip()
+    if t[:1] in "[{" or t in ("true", "false", "null") or re.fullmatch(r"-?\d+(\.\d+)?", t):
+        try:
+            return json.loads(t)
+        except ValueError:
+            pass
+    return v
+
+
+def recover_text_tool_calls(text: str) -> tuple[list[dict], str]:
+    """Tool calls written in a reply's text (``<tool_call>`` blocks, in the
+    Qwen XML form ``<function=name><parameter=p>v</parameter></function>`` or
+    the Hermes JSON form ``{"name": ..., "arguments": {...}}``).  Returns the
+    OpenAI-style calls and the text without them."""
+    calls: list[dict] = []
+    for i, m in enumerate(_TEXT_CALL_RE.finditer(text or "")):
+        body = m.group(1)
+        name, args = "", None
+        fm = _XML_FUNC_RE.search(body)
+        if fm:
+            name = fm.group(1)
+            args = {pm.group(1): _xml_value(pm.group(2))
+                    for pm in _XML_PARAM_RE.finditer(fm.group(2))}
+        else:
+            try:
+                obj = json.loads(body)
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict) and obj.get("name"):
+                name = str(obj["name"])
+                args = obj.get("arguments") or obj.get("parameters") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {}
+        if not name or not isinstance(args, dict):
+            continue
+        calls.append({"id": f"call_text_{i}", "type": "function",
+                      "function": {"name": name, "arguments": json.dumps(args)}})
+    if not calls:
+        return [], text
+    return calls, _TEXT_CALL_RE.sub("", text).strip()
+
+
 class Acc:
     """Accumulate a stream of token/reasoning events so we can use the results.
 
@@ -433,6 +485,14 @@ class Acc:
         async for event in self._stream:
             self._accumulate(event)
             yield event
+        if not self.tool_calls and "<tool_call>" in self.text:
+            # the model wrote its tool calls as text and the server's parser
+            # missed them (Qwen4, lython 5a7009/1b8a3b 2026-12-28): the run
+            # ended on a reply that was only calls.  Run them instead.
+            calls, rest = recover_text_tool_calls(self.text)
+            if calls:
+                log.warning("recovered %d tool call(s) written as text", len(calls))
+                self.tool_calls, self.text = calls, rest
 
     def _announce_before(self, idx: int) -> None:
         """Calls are streamed in index order: a new index completes the earlier ones."""
@@ -633,6 +693,11 @@ class TaskGraph:
                 )
                 if td.get("function", {}).get("name") in wanted
             ]
+        # tools the run must not have (a tracker branch role: ACAI does git itself)
+        excluded = set((getattr(self, "_last_work", None) or {}).get("exclude_tools") or ())
+        if excluded:
+            tool_defs = [td for td in tool_defs
+                         if td.get("function", {}).get("name") not in excluded]
         if not tool_defs:
             self._allowed_tools = set()
             self.audit.offer(agent_def.name, ())
@@ -1294,6 +1359,10 @@ class TaskGraph:
 
         wt = work.get("worktree", "") if work else ""
         if not wt:
+            return None
+        if not message and (work or {}).get("ticket"):
+            # a tracker ticket run: the server commits once the run is over,
+            # with the agent's summary as the message (acai.tracker.branchwork)
             return None
 
         try:
@@ -2061,8 +2130,14 @@ class TaskGraph:
                     carried = ""
                 continue
 
-            if _tool_round >= max_iterations:
-                log.warning("tool loop hit max_iterations=%d, stopping", max_iterations)
+            looping = (hctx.state.get("loop_guard") or {}).get("stop", "")
+            if _tool_round >= max_iterations or looping:
+                if looping:
+                    log.warning("tool loop stopped by the loop guard: %s", looping)
+                    self.audit.record("turn.loop_stop", phase="tool", reason=looping,
+                                      round=_tool_round)
+                else:
+                    log.warning("tool loop hit max_iterations=%d, stopping", max_iterations)
                 result.limit_hit = True
                 # cleared before the events: a caller that stops at the error
                 # closes this generator there, and a checkpoint left behind made
@@ -2075,6 +2150,7 @@ class TaskGraph:
                 }}
                 if persist:
                     yield self._error_event(
+                        f"Tool loop stopped: {looping}" if looping else
                         f"Tool loop exceeded maximum iterations ({max_iterations})"
                     )
                 break

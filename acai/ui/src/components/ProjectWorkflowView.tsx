@@ -695,7 +695,7 @@ const ProjectWorkflowView = ({ project, tasks, agents, onWorkflowChanged, onProj
                 ) : (
                     <VStack align="stretch" gap={3}>
                         <HStack justify="space-between">
-                            <Badge colorPalette={sel.role.runner === 'acai' ? 'purple' : 'teal'}>role</Badge>
+                            <Badge colorPalette={sel.role.runner === 'acai' ? 'purple' : sel.role.runner === 'software' ? 'orange' : 'teal'}>role</Badge>
                             <Button size="xs" variant="ghost" color="var(--text-error)" onClick={() => deleteRole(sel.name)}>Delete</Button>
                         </HStack>
                         <Box><Label>Name</Label>
@@ -704,9 +704,16 @@ const ProjectWorkflowView = ({ project, tasks, agents, onWorkflowChanged, onProj
                         </Box>
                         <Box><Label>Who plays it</Label>
                             <Select value={sel.role.runner} onChange={v => edit(w => { w.roles[sel.name].runner = v as any; })}
-                                options={[['acai', 'An ACAI agent (runs here)'], ['external', 'Outside agent or person (MCP / UI)']]} />
+                                options={[['acai', 'An ACAI agent (runs here)'], ['external', 'Outside agent or person (MCP / UI)'],
+                                    ['software', 'ACAI itself, no model (CI gate, conflict watch)']]} />
                         </Box>
-                        {sel.role.runner === 'acai' ? (
+                        {sel.role.runner === 'software' ? (
+                            <Box><Label>What ACAI does</Label>
+                                <Select value={sel.role.action || ''} onChange={v => edit(w => { w.roles[sel.name].action = v; })}
+                                    options={[['', '—'], ['ci', 'wait for the PR\'s CI: green → next, red → fail state'],
+                                        ['conflicts', 'watch approved PRs: conflict with base → fail state']]} />
+                            </Box>
+                        ) : sel.role.runner === 'acai' ? (
                             <Box><Label>Agent</Label>
                                 <Select value={sel.role.agent} onChange={v => edit(w => { w.roles[sel.name].agent = v; })}
                                     options={[...(agents.some(a => a.id === sel.role.agent) ? [] : [[sel.role.agent, sel.role.agent] as [string, string]]),
@@ -739,7 +746,7 @@ const ProjectWorkflowView = ({ project, tasks, agents, onWorkflowChanged, onProj
                                 })}
                             </HStack>
                         </Box>
-                        <Box><Label>While it works, the ticket is in (the ⏵ badge)</Label>
+                        {sel.role.runner !== 'software' && <Box><Label>While it works, the ticket is in (the ⏵ badge)</Label>
                             <Select value={sel.role.working} onChange={v => {
                                 if (v !== '__new__') { edit(w => { w.roles[sel.name].working = v; }); return; }
                                 const n = window.prompt(`State for tickets ${sel.name} is working on`, `${sel.name}_working`);
@@ -750,7 +757,7 @@ const ProjectWorkflowView = ({ project, tasks, agents, onWorkflowChanged, onProj
                                     w.roles[sel.name].working = st;
                                 });
                             }} options={[...stateOpts, ['__new__', '+ new state…']]} />
-                        </Box>
+                        </Box>}
                         <Box><Label>Next state when the agent names none</Label>
                             <Select value={sel.role.next} onChange={v => edit(w => { w.roles[sel.name].next = v; })}
                                 options={[['', `— (the error state, ${wf.error_state})`], ...targetOpts]} />
@@ -759,12 +766,36 @@ const ProjectWorkflowView = ({ project, tasks, agents, onWorkflowChanged, onProj
                                 "STATE: &lt;state&gt;", outside agents call finish(state).
                             </Text>
                         </Box>
-                        <Box><Label>Git</Label>
+                        {sel.role.runner !== 'software' && <Box><Label>May send tickets to (none checked: any; the error state always)</Label>
+                            <HStack flexWrap="wrap" gap={2}>
+                                {targetsOf(wf).map(st => (
+                                    <HStack key={st} gap={1}>
+                                        <input type="checkbox" checked={(sel.role.targets || []).includes(st)}
+                                            onChange={e => edit(w => {
+                                                const cur = w.roles[sel.name].targets || [];
+                                                w.roles[sel.name].targets = e.target.checked ? [...cur, st] : cur.filter(x => x !== st);
+                                            })} />
+                                        <Text fontSize="xs" color="var(--text-secondary)">{st}</Text>
+                                    </HStack>
+                                ))}
+                            </HStack>
+                        </Box>}
+                        {sel.role.runner === 'software' && <>
+                            <Box><Label>When the action finds a problem, the ticket goes to</Label>
+                                <Select value={sel.role.fail || ''} onChange={v => edit(w => { w.roles[sel.name].fail = v; })}
+                                    options={[['', `— (the error state, ${wf.error_state})`], ...targetOpts]} />
+                            </Box>
+                            {sel.role.action === 'ci' && <Box><Label>Minutes to wait for CI (0: 90)</Label>
+                                <Input {...inputProps} type="number" value={sel.role.wait || 0}
+                                    onChange={e => edit(w => { w.roles[sel.name].wait = Math.max(0, parseInt(e.target.value || '0', 10)); })} />
+                            </Box>}
+                        </>}
+                        {sel.role.runner !== 'software' && <Box><Label>Git</Label>
                             <Select value={sel.role.git} onChange={v => edit(w => {
                                 w.roles[sel.name].git = v;
                                 if (v !== 'branch') w.roles[sel.name].publish = 'none';
                             })} options={[['none', 'none (works in the project dir)'], ['scratch', 'scratch clone (thrown away)'], ['branch', 'clone on a ticket branch']]} />
-                        </Box>
+                        </Box>}
                         {sel.role.git === 'branch' && <>
                             <Box><Label>Branch name ({'{id8}'}, {'{slug}'}, {'{role}'})</Label>
                                 <Input {...inputProps} fontFamily="mono" value={sel.role.branch}

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 
 log = logging.getLogger(__name__)
@@ -170,7 +171,8 @@ def open_pr(repo: str, branch: str, base: str, title: str, body: str,
 def pr_status(repo: str, branch: str) -> dict | None:
     """State, review decision and CI checks of the branch's pull request."""
     out = _run(["gh", "pr", "view", branch, "--json",
-                "number,url,state,isDraft,reviewDecision,mergeable,statusCheckRollup"],
+                "number,url,state,isDraft,reviewDecision,mergeable,headRefOid,baseRefName,"
+                "statusCheckRollup"],
                repo, check=False)
     if not out:
         return None
@@ -192,3 +194,47 @@ def pr_status(repo: str, branch: str) -> dict | None:
 
 def comment_pr(repo: str, branch: str, body: str) -> None:
     _run(["gh", "pr", "comment", branch, "--body", body], repo)
+
+
+#: check conclusions that do not fail a pull request
+CHECK_OK = ("SUCCESS", "SKIPPED", "NEUTRAL")
+
+
+def failed_log(repo: str, url: str, max_lines: int = 60) -> str:
+    """The lines that matter of a failed GitHub Actions job (its URL ends in
+    ``/job/<id>``): the errors and test failures of ``gh run view --log-failed``,
+    each once, then the end of the log."""
+    m = re.search(r"/job/(\d+)", url or "")
+    if not m:
+        return ""
+    out = _run(["gh", "run", "view", "--job", m.group(1), "--log-failed"], repo,
+               timeout=180, check=False)
+    lines = []
+    for raw in out.splitlines():
+        # "<job>\t<step>\t<timestamp> <text>": keep the text
+        text = raw.split("\t", 2)[-1]
+        text = re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s?", "", text)
+        lines.append(text)
+    keys = re.compile(r"(error|Error|ERROR|FAILED|Failed|failed|FAIL|Assertion|assert|"
+                      r"SUMMARY: \w+Sanitizer|WARNING: ThreadSanitizer|LeakSanitizer|"
+                      r"Segmentation|SIGSEGV|SIGABRT|terminate called|Traceback)")
+    hits, seen = [], set()
+    for ln in lines:
+        if keys.search(ln) and ln.strip() not in seen:
+            seen.add(ln.strip())
+            hits.append(ln.rstrip())
+    tail = [ln.rstrip() for ln in lines[-15:]]
+    picked = hits[:max_lines]
+    if len(hits) > max_lines:
+        picked.append(f"[... {len(hits) - max_lines} more matching lines]")
+    return "\n".join(picked + ["-- end of the log --"] + tail)
+
+
+def conflicting_files(repo: str, base: str, branch: str) -> list[str]:
+    """Files *branch* conflicts in when merged with ``origin/<base>`` (after a fetch)."""
+    git(repo, "fetch", "--quiet", "origin", timeout=300, check=False)
+    res = _rc(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
+               f"origin/{base}", f"origin/{branch}"], repo)
+    if res.returncode != 1:
+        return []
+    return [x for x in res.stdout.splitlines()[1:] if x]

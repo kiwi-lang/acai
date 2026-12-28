@@ -84,7 +84,9 @@ DEFAULT_ID = "codebase"
 BUILTIN_DIR = os.path.join(os.path.dirname(__file__), "workflows")
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
-RUNNERS = ("acai", "external")
+RUNNERS = ("acai", "external", "software")
+#: what a ``runner: software`` role does (no model: ACAI's own code, acai.tracker.software)
+SOFTWARE_ACTIONS = ("ci", "conflicts")
 GIT_MODES = ("none", "scratch", "branch")
 PUBLISH_MODES = ("none", "push", "pr", "draft_pr")
 
@@ -119,10 +121,29 @@ class Role:
     #: the server's dispatcher runs this (acai) role by itself when the
     #: project's ``auto_run`` is on; False: only by hand / ``acai tracker agent``
     auto: bool = True
+    #: states this role may send a ticket to ([]: any state).  The error
+    #: state is always allowed (a failed run goes there).
+    targets: list[str] = field(default_factory=list)
+    #: ``runner: software``: what ACAI does with the tickets in ``takes``
+    #: (``ci``: wait for the pull request's CI checks; ``conflicts``: watch
+    #: approved pull requests for conflicts with the base branch)
+    action: str = ""
+    #: ``runner: software``: the state a ticket goes to when the action finds
+    #: a problem (red CI, a conflict); "": the workflow's error state
+    fail: str = ""
+    #: ``action: ci``: minutes to wait for the checks before handing the
+    #: ticket on anyway (0: 90)
+    wait: int = 0
+
+    def allows(self, state: str, error_state: str = "") -> bool:
+        """This role may send a ticket to *state*."""
+        return not self.targets or state in self.targets or (bool(error_state)
+                                                              and state == error_state)
 
 
 ROLE_FIELDS = ("goal", "runner", "agent", "model", "takes", "working", "git", "branch",
-               "publish", "next", "max_iterations", "blueprint", "checks", "auto")
+               "publish", "next", "max_iterations", "blueprint", "checks", "auto",
+               "targets", "action", "fail", "wait")
 
 
 @dataclass
@@ -165,6 +186,12 @@ class Workflow:
     def targets(self) -> list[str]:
         """States an agent may move a ticket to (not the working-only ones)."""
         return [s for s in self.states if not self.working_only(s)]
+
+    def targets_for(self, role: Role | None) -> list[str]:
+        """The states *role* may send a ticket to (its ``targets``, the error state)."""
+        if role is None:
+            return self.targets()
+        return [s for s in self.targets() if role.allows(s, self.error_state)]
 
     def resolve(self, role: Role | None, word: str) -> str:
         """The state *word* names when finishing *role*: a state, ``ok`` (the
@@ -267,8 +294,22 @@ def parse(data: dict, path: str = "") -> Workflow:
         unknown = set(v) - known
         if unknown:
             raise WorkflowError(f"role {name!r}: unknown keys {sorted(unknown)}")
-        role = Role(name=name, takes=list(takes), **v)
+        targets = v.pop("targets", None) or []
+        if isinstance(targets, str):
+            targets = [t.strip() for t in targets.split(",") if t.strip()]
+        role = Role(name=name, takes=list(takes), targets=list(targets), **v)
         role.auto = role.auto not in (False, "false", "no", 0, "0", "off")
+        if role.runner == "software":
+            if role.action not in SOFTWARE_ACTIONS:
+                raise WorkflowError(f"role {name!r}: a software role needs an action, one of "
+                                    f"{SOFTWARE_ACTIONS}")
+            if not role.takes:
+                raise WorkflowError(f"role {name!r}: a software role needs states it takes")
+            # never claimed: the tickets stay in the state it takes while it works
+            role.working = role.takes[0]
+            role.git, role.publish = "none", "none"
+        elif role.action:
+            raise WorkflowError(f"role {name!r}: action is for runner: software")
         if role.runner not in RUNNERS:
             raise WorkflowError(f"role {name!r}: runner must be one of {RUNNERS}")
         if role.git not in GIT_MODES:
@@ -281,7 +322,8 @@ def parse(data: dict, path: str = "") -> Workflow:
             raise WorkflowError(f"role {name!r}: bad blueprint id {role.blueprint!r}")
         if role.runner == "acai" and not role.agent:
             raise WorkflowError(f"role {name!r}: an acai role needs an agent")
-        for s in [*role.takes, role.working, *([role.next] if role.next else [])]:
+        for s in [*role.takes, role.working, *([role.next] if role.next else []),
+                  *role.targets, *([role.fail] if role.fail else [])]:
             if s not in states:
                 raise WorkflowError(f"role {name!r}: unknown state {s!r}")
         roles[name] = role

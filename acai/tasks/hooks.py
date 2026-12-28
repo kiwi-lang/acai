@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -573,14 +574,46 @@ class WorkflowHook(LoopHooks):
         return out.get("result") if isinstance(out.get("result"), str) else None
 
 
-class LoopGuardHook(LoopHooks):
-    """Stop an agent from repeating the same tool call (doom loops).
+#: tools that change files: a call of one starts a new "epoch" (results may differ after it)
+_WRITE_TOOL_PARTS = ("edit_file", "write_file", "apply_patch", "delete_file", "make_directory",
+                     "move_file", "copy_file", "rename", "git_commit", "git_checkout", "git_merge",
+                     "git_reset", "git_stash", "git_apply", "notebook_edit", "create_file")
+#: shell commands that may write (redirections to /dev/null and 2>&1 are taken out first)
+_SHELL_WRITE_RE = re.compile(
+    r"(>|\btee\b|\bsed\s+(-[a-zA-Z]*\s+)*-i|\bperl\s+-[a-zA-Z]*i|\bmv\b|\bcp\b|\brm\b|"
+    r"\bpatch\b|\btouch\b|\bmkdir\b|\bpython[0-9.]*\b|\bnode\b|\bpip\b|\bnpm\b|"
+    r"\bgit\s+(apply|checkout|commit|merge|reset|stash|restore|am|cherry-pick|rebase|pull|switch)\b)")
+_SHELL_NULL_RE = re.compile(r"[0-9&]?>\s*/dev/null|[0-9]?>&[0-9]")
 
-    A call is the same when its tool and arguments are equal.  After
-    ``warn_after`` identical calls in a row that gave the same result
-    (default 3), the result carries a note asking the model to change
-    approach; after ``block_after`` (default 5) the call is not run and the
-    model gets the note instead (event ``loop_detected``).  Calls whose
+
+def call_may_write(name: str, args: dict) -> bool:
+    """True when a tool call may change files (an edit, or a shell command that may write)."""
+    low = (name or "").lower()
+    if any(p in low for p in _WRITE_TOOL_PARTS):
+        return True
+    if low.startswith("shell") or "bash" in low or "run_script" in low or low.endswith("_exec"):
+        text = " ".join(str(args.get(k) or "") for k in ("command", "script", "cmd", "code"))
+        return bool(_SHELL_WRITE_RE.search(_SHELL_NULL_RE.sub(" ", text)))
+    return False
+
+
+class LoopGuardHook(LoopHooks):
+    """Stop an agent from repeating tool calls (doom loops).
+
+    A call is the same when its tool and arguments are equal.  The guard
+    remembers every call of the loop, not only the last one: small models
+    cycle (A, B, A, B, ...) as often as they repeat one call.  Calls are
+    counted per *epoch*: a call that may change files (an edit, a shell
+    command that may write) starts a new one, so a build or a test run after
+    an edit is never a repeat.
+
+    Within one epoch, the ``warn_after``-th identical call with the same
+    result (default 2) carries a note; from the ``block_after``-th (default 3)
+    the call is not run and the model gets the earlier result back with the
+    note (event ``loop_detected``).  After ``stop_after`` blocked calls in
+    the loop (default 12) the guard asks the loop to stop
+    (``ctx.state["loop_guard"]["stop"]``): the run ends as if it hit its
+    tool-round cap, and a ticket run gets its wrap-up turn.  Calls whose
     result changes (polling a job, waiting on a file) are never blocked.
 
     The tool loop adds this hook by default; ``{"name": "loop_guard",
@@ -595,45 +628,68 @@ class LoopGuardHook(LoopHooks):
         return name + "\x00" + json.dumps(args, sort_keys=True, default=str)
 
     def _state(self, ctx: HookContext) -> dict:
-        return ctx.state.setdefault("loop_guard", {"sig": "", "result": None, "count": 0})
+        return ctx.state.setdefault("loop_guard", {"epoch": 0, "seen": {}, "blocked": 0,
+                                                   "stop": ""})
+
+    def _repeat_of(self, st: dict, sig: str) -> dict | None:
+        e = st["seen"].get(sig)
+        return e if e is not None and e["epoch"] == st["epoch"] else None
 
     def preview(self, ctx, call):
         st = self._state(ctx)
-        block = int(self.config.get("block_after", 5))
-        if block > 0 and st["sig"] == self.signature(call) and st["count"] >= block - 1:
+        block = int(self.config.get("block_after", 3))
+        e = self._repeat_of(st, self.signature(call))
+        if block > 0 and e is not None and e["count"] >= block - 1:
             return "deny"
         return "allow"
 
     async def before_tool_execution(self, ctx, call):
         st = self._state(ctx)
-        block = int(self.config.get("block_after", 5))
-        if block > 0 and st["sig"] == self.signature(call) and st["count"] >= block - 1:
-            st["count"] += 1
-            name, _ = tool_call_parts(call)
-            ctx.emit("warning", {"kind": "loop_detected", "tool": name, "count": st["count"],
-                                 "message": f"{name} called {st['count']} times with the same "
-                                            "arguments and result; not run"})
-            return ToolDecision.skip(
-                f"[Loop guard] Not run: you called {name} with these exact arguments "
-                f"{st['count'] - 1} times in a row and got the same result each time. "
-                "Use that result, or try a different approach.")
-        return None
+        block = int(self.config.get("block_after", 3))
+        e = self._repeat_of(st, self.signature(call))
+        if block <= 0 or e is None or e["count"] < block - 1:
+            return None
+        e["count"] += 1
+        st["blocked"] += 1
+        name, _ = tool_call_parts(call)
+        stop_after = int(self.config.get("stop_after", 12))
+        if stop_after > 0 and st["blocked"] >= stop_after and not st["stop"]:
+            st["stop"] = (f"{st['blocked']} repeated tool calls were refused (the last: {name}); "
+                          "the run is looping")
+        ctx.emit("warning", {"kind": "loop_detected", "tool": name, "count": e["count"],
+                             "blocked": st["blocked"],
+                             "message": f"{name} called {e['count']} times with the same "
+                                        "arguments since the last file change; not run"})
+        earlier = e["result"]
+        if len(earlier) > 3000:
+            earlier = earlier[:3000] + "\n[... cut: the rest is the same as before]"
+        return ToolDecision.skip(
+            f"[Loop guard] Not run: you already called {name} with these exact arguments "
+            f"{e['count'] - 1} times since your last file change, and it gave the same result "
+            "each time. Its result is below. Do not call it again: use it, or try something "
+            f"else (another file, another search, or write your answer).\n\n{earlier}")
 
     async def after_tool_execution(self, ctx, call, result):
         st = self._state(ctx)
-        sig = self.signature(call)
-        if result.startswith("[Loop guard]"):
+        if not isinstance(result, str) or result.startswith("[Loop guard]"):
             return None
-        if sig == st["sig"] and result == st["result"]:
-            st["count"] += 1
+        name, args = tool_call_parts(call)
+        if call_may_write(name, args):
+            st["epoch"] += 1
+            return None
+        sig = self.signature(call)
+        digest = hash(result)
+        e = self._repeat_of(st, sig)
+        if e is not None and e["hash"] == digest:
+            e["count"] += 1
         else:
-            st.update(sig=sig, result=result, count=1)
-        warn = int(self.config.get("warn_after", 3))
-        if warn > 0 and st["count"] >= warn:
-            name, _ = tool_call_parts(call)
-            return (f"{result}\n\n[Loop guard] This is the same result as your last "
-                    f"{st['count'] - 1} identical {name} calls. Do not repeat it: use the "
-                    "result or change approach.")
+            e = st["seen"][sig] = {"hash": digest, "epoch": st["epoch"], "count": 1,
+                                   "result": result}
+        warn = int(self.config.get("warn_after", 2))
+        if warn > 0 and e["count"] >= warn:
+            return (f"{result}\n\n[Loop guard] You already ran this exact {name} call "
+                    f"{e['count'] - 1} time(s) since your last file change and got this same "
+                    "result. Do not repeat it: use the result or change approach.")
         return None
 
 

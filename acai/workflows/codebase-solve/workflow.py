@@ -26,7 +26,7 @@ ROUNDS = 4
 
 FEEDBACK = (
     "'The checks failed (exit code ' + str(exit_code) + '). Find the cause, fix it, "
-    "commit, run the checks again, then reply with your summary and STATE line.\\n\\n```\\n' "
+    "run the checks again, then reply with your summary and STATE line.\\n\\n```\\n' "
     "+ (stdout + '\\n' + stderr).strip()[-6000:] + '\\n```'"
 )
 

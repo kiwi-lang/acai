@@ -56,7 +56,8 @@ embeddings.
   `finish(state=...)`. No pick → the role's `next`; a failed run, failed publish or no pick without `next` →
   the workflow's `error_state`. Agents may move a ticket to any state except working-only ones. Old files
   with `outcomes` convert on load (`ok`/`approve` → `next`, `error` → `error_state`).
-- A role: `goal`, `runner` (`acai` = an ACAI agent, `external` = Claude Code through the MCP or a person),
+- A role: `goal`, `runner` (`acai` = an ACAI agent, `external` = Claude Code through the MCP or a person,
+  `software` = ACAI's own code: `action`, `fail`, `wait`), `targets` (states it may pick),
   `agent`, `takes` (states it claims from), `working`, `git` (`none` | `scratch` | `branch`), `branch` template
   (`{id8}`, `{slug}`), `publish` (`none` | `push` | `pr` | `draft_pr`), `next` (default next state),
   `max_iterations`, `blueprint` (the run graph: an `acai/workflows` id, edited in the Workflows editor; empty =
@@ -172,6 +173,39 @@ embeddings.
   base image is built first if missing). An image that is neither the default nor from a containerfile is pulled,
   never built from acai's Containerfile.
 
+- Less trial and error, from the 2026-12-28 review of a full lython day (18.5k calls, 2.2 review rounds per PR,
+  18 % of calls the 6th+ identical repeat). What a program can check is not left to an agent:
+  - **Role `targets`**: the states a role may send a ticket to (empty = any; the error state always). Enforced in
+    `finish()` (a bad pick falls back to `next`, with a note), in `transition(outcome=)` (TrackerError) and the role
+    MCP; `run_prompt` lists only those. Before it, the lython solver approved its own PRs (`STATE: done`, #36, #39).
+  - **`runner: software`** roles (`tracker/software.py`, played by the dispatcher every pass, `SoftwareRoles.tick`
+    in a thread; never claimed: `working` = `takes[0]`; all projects, `auto: false` turns one off). `action: ci`
+    waits for the PR's checks on the pushed head (`forge.pr_status` + `headRefOid`): green → `next`, a failure →
+    `fail` with the error lines of each failed job (`forge.failed_log`, `gh run view --job --log-failed`), no checks
+    after 10 min or still running after `wait` min (default 90) → `next` with a note. `action: conflicts` watches
+    tickets in its state (`done`) with an open PR: `mergeable == CONFLICTING` → `fail` with the files
+    (`forge.conflicting_files`). `codebase` and lython: solver → `ci` (software) → `review`; `done` watched.
+  - **Git by ACAI** (`tracker/branchwork.py`): a `git: branch` run starts with `origin/<base>` merged into the
+    ticket branch (`merge_base`; conflicts are left in progress with their markers, listed in `ext.merge_conflicts`
+    and in the prompt's "Merge conflicts to resolve first"); the agent only edits; at the end ACAI commits with the
+    agent's summary as the message (`commit_work` + `commit_message`, refuses while a marker is left, concludes a
+    merge) and pushes. `_finalize_git` skips ticket runs; partial-work commits skip a merge in progress. Branch-role
+    runs are not offered `branchwork.EXCLUDED_TOOLS` (`work["exclude_tools"]`, filtered in `_resolve_tools`).
+  - **Loop guard** (`hooks.LoopGuardHook`, on every tool loop): remembers every (tool, args) of the loop, per
+    *epoch* (a call that may write starts a new one: edit tools, shell commands matching `_SHELL_WRITE_RE`). Within
+    an epoch the 2nd identical call with the same result gets a note, the 3rd+ is not run (the earlier result comes
+    back with the note), and after `stop_after` (12) refused calls the loop stops like at its cap
+    (`ctx.state["loop_guard"]["stop"]`, audit `turn.loop_stop`) and a ticket run gets its wrap-up turn.
+  - **Text tool calls**: a reply whose calls came back as text (`<tool_call><function=…>` or Hermes JSON) and no
+    parsed call has them recovered (`graph.recover_text_tool_calls`, in `Acc`) and run.
+  - **lython review checks** (`workspace/tools/lython-review.py`, run by `lython-check.sh` after ctest passes; report
+    in `<clone>/.git/acai-review.md`, attached to the ticket as an `acai-checks` note with `.git/acai-allow`):
+    conflict markers, `# > ` case headers, deleted `# >> error::` expectations, `#if`/`#endif` balance, blank line
+    before RST titles, `lython lint --quiet` over tests/rvm vs master, code change without a test, and the
+    branch's tests run on master's code (must fail somewhere). Master is one tree, `tools/lython-base/tree`, synced
+    in place to the merge base (only changed files rewritten) and built with `CCACHE_BASEDIR=tools/lython-base`
+    (warm: about a minute), under a flock. An intended finding is acknowledged by the agent with
+    `<check>: <why>` in `.git/acai-allow` (reviewer sees it). `LYTHON_CHECK_NO_REVIEW=1` or a ctest regex skips them.
 ## Runtime
 
 - systemd `acai.service`: `/opt/acai/.venv/bin/acai uber --host 0.0.0.0 --port 5050 --extern_llm 1` with

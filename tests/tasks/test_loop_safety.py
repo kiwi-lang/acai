@@ -67,14 +67,54 @@ async def _guard_round(hook, ctx, call, result):
 async def test_loop_guard_warns_then_blocks():
     hook, ctx = LoopGuardHook(), HookContext(graph=None)
     call = tool_call("shell_bash", {"command": "ls"})
-    results = [await _guard_round(hook, ctx, call, "a.txt") for _ in range(6)]
-    assert results[:2] == ["a.txt", "a.txt"]
-    assert "[Loop guard]" in results[2] and results[2].startswith("a.txt")
-    assert results[4].startswith("[Loop guard] Not run") and results[5].startswith("[Loop guard] Not run")
+    results = [await _guard_round(hook, ctx, call, "a.txt") for _ in range(4)]
+    assert results[0] == "a.txt"
+    assert "[Loop guard]" in results[1] and results[1].startswith("a.txt")
+    # not run: the earlier result comes back with the note
+    assert results[2].startswith("[Loop guard] Not run") and results[2].endswith("a.txt")
+    assert results[3].startswith("[Loop guard] Not run")
     assert any(e["data"].get("kind") == "loop_detected" for e in ctx.events)
-    # another call resets the count
-    assert await _guard_round(hook, ctx, tool_call("shell_bash", {"command": "pwd"}), "/x") == "/x"
-    assert await _guard_round(hook, ctx, call, "a.txt") == "a.txt"
+
+
+@pytest.mark.asyncio
+async def test_loop_guard_catches_cycles():
+    """A, B, A, B, ...: an interleaved repeat is still a repeat (lython f96231, 2026-12-28)."""
+    hook, ctx = LoopGuardHook(), HookContext(graph=None)
+    a = tool_call("shell_run", {"command": "grep -rn Module src/ast/nodes.h | head -3"})
+    b = tool_call("read_file", {"path": "nodes.h", "line_start": 857, "limit": 10})
+    out = []
+    for _ in range(3):
+        out.append(await _guard_round(hook, ctx, a, "hit"))
+        out.append(await _guard_round(hook, ctx, b, "lines"))
+    assert out[:2] == ["hit", "lines"]
+    assert out[4].startswith("[Loop guard] Not run") and out[5].startswith("[Loop guard] Not run")
+
+
+@pytest.mark.asyncio
+async def test_loop_guard_edit_starts_a_new_epoch():
+    hook, ctx = LoopGuardHook(), HookContext(graph=None)
+    build = tool_call("code_build", {"command": "ninja"})
+    edit = tool_call("filesystem_edit_file", {"path": "a.cpp", "old": "x", "new": "y"})
+    sed = tool_call("shell_run", {"command": "sed -i s/x/y/ a.cpp"})
+    grep = tool_call("shell_run", {"command": "grep -n x a.cpp 2>&1 >/dev/null | head"})
+    assert await _guard_round(hook, ctx, build, "ok") == "ok"
+    assert await _guard_round(hook, ctx, edit, "edited") == "edited"
+    assert await _guard_round(hook, ctx, build, "ok") == "ok"          # after an edit: new
+    assert await _guard_round(hook, ctx, sed, "") == ""
+    assert await _guard_round(hook, ctx, build, "ok") == "ok"          # sed -i writes
+    assert await _guard_round(hook, ctx, grep, "1:x") == "1:x"
+    assert "[Loop guard]" in await _guard_round(hook, ctx, grep, "1:x")  # grep does not write
+
+
+@pytest.mark.asyncio
+async def test_loop_guard_stops_a_looping_run():
+    hook, ctx = LoopGuardHook({"stop_after": 3}), HookContext(graph=None)
+    call = tool_call("read_file", {"path": "a"})
+    for _ in range(4):
+        await _guard_round(hook, ctx, call, "same")
+    assert ctx.state["loop_guard"]["stop"] == ""   # 2 run, 2 refused
+    await _guard_round(hook, ctx, call, "same")
+    assert "looping" in ctx.state["loop_guard"]["stop"]
 
 
 @pytest.mark.asyncio
@@ -113,10 +153,29 @@ async def test_tool_loop_stops_a_doom_loop(graph_deps):
     result = ToolLoopResult()
     events = [ev async for ev in graph.tool_loop({"messages": [{"role": "user", "content": "go"}]},
                                                  result=result, max_iterations=20)]
-    assert len(ran) == 4  # the 5th and 6th identical calls were not run
+    assert len(ran) == 2  # the 3rd to 6th identical calls were not run
     assert "warning" in types(events)
     assert result.acc.text == "ok, stopping"
     assert len(llm.payloads) == 7
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_ends_a_looping_run(graph_deps):
+    """Past stop_after refused calls the loop ends like at its round cap."""
+    graph = make_graph(graph_deps)
+
+    async def dispatch_tool(name, args, **kw):
+        return "same"
+
+    graph.dispatch_tool = dispatch_tool
+    same = ("", [tool_call("t", {"q": 1})])
+    ScriptedLLM([same] * 40 + [("never", [])]).install(graph)
+    result = ToolLoopResult()
+    events = [ev async for ev in graph.tool_loop({"messages": [{"role": "user", "content": "go"}]},
+                                                 result=result, max_iterations=100)]
+    assert result.limit_hit
+    assert "tool_limit" in types(events)
+    assert result.rounds < 20
 
 
 @pytest.mark.asyncio
@@ -169,3 +228,19 @@ def test_tool_output_read_bad_input(tmp_path):
     assert "/" in ref and ".." not in ref
     assert tool_output.read(str(tmp_path), ref).endswith("hello")
     assert json.dumps(tool_output.tool_def())
+
+
+def test_recover_text_tool_calls():
+    from acai.tasks.graph import recover_text_tool_calls
+    text = ("I'll start by exploring.<tool_call>\n<function=filesystem_list_directory>\n"
+            "<parameter=path>\n/opt/x\n</parameter>\n</function>\n</tool_call><tool_call>\n"
+            "<function=code_file_outline>\n<parameter=path>\n/opt/x/a.h\n</parameter>\n"
+            "<parameter=depth>\n2\n</parameter>\n</function>\n</tool_call>")
+    calls, rest = recover_text_tool_calls(text)
+    assert [c["function"]["name"] for c in calls] == ["filesystem_list_directory", "code_file_outline"]
+    assert json.loads(calls[0]["function"]["arguments"]) == {"path": "/opt/x"}
+    assert json.loads(calls[1]["function"]["arguments"]) == {"path": "/opt/x/a.h", "depth": 2}
+    assert rest == "I'll start by exploring."
+    calls, _ = recover_text_tool_calls('<tool_call>{"name": "t", "arguments": {"q": 1}}</tool_call>')
+    assert calls[0]["function"]["name"] == "t"
+    assert recover_text_tool_calls("no calls here") == ([], "no calls here")

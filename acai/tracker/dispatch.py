@@ -66,6 +66,9 @@ class Dispatcher:
         self._main: asyncio.Task | None = None
         self.draining = False                # no new runs: a restart waits for the ones in flight
         self._drain: asyncio.Task | None = None
+        from acai.tracker.software import SoftwareRoles
+        self.software = SoftwareRoles(service)   # runner: software roles (CI gate, conflicts)
+        self._software: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
 
@@ -89,7 +92,7 @@ class Dispatcher:
 
     async def stop(self) -> None:
         self.service.unsubscribe(self.wake)
-        tasks = [t for t in [self._main, *self._tasks.values()] if t is not None]
+        tasks = [t for t in [self._main, self._software, *self._tasks.values()] if t is not None]
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -190,9 +193,25 @@ class Dispatcher:
         self.wake()
         return was
 
+    def _software_pass(self) -> None:
+        """Play the software roles in the background (gh calls are slow); one pass at a time."""
+        if self._software is not None and not self._software.done():
+            return
+
+        async def go():
+            try:
+                moves = await asyncio.to_thread(self.software.tick)
+                if moves:
+                    log.info("dispatch: software roles moved %d ticket(s)", len(moves))
+            except Exception:
+                log.exception("dispatch: software roles failed")
+
+        self._software = asyncio.ensure_future(go())
+
     async def tick(self) -> int:
         """One pass: start a run for every free role with a ticket waiting."""
         started = 0
+        self._software_pass()
         if self.draining:
             return 0
         now = time.time()

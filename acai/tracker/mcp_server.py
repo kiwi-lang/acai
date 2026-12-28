@@ -155,6 +155,10 @@ def build_role_server(project: str, role: str, url: str = "", agent: str = ""):
         raise SystemExit(f"no role {role!r} in {project}'s workflow ({', '.join(wf['roles'])})")
     r = wf["roles"][role]
     targets: dict = wf.get("targets") or {s: "" for s in wf["states"]}
+    allowed = r.get("targets") or []
+    if allowed:   # the role may only send tickets to these (and the error state)
+        targets = {st: o for st, o in targets.items()
+                   if st in allowed or st == wf.get("error_state")}
     takes = r.get("takes") or []
     target_doc = "; ".join(
         f"{st}" + (f" ({wf['states'][st].get('description')})" if wf["states"][st].get("description") else "")

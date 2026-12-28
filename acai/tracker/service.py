@@ -232,7 +232,7 @@ class TrackerService:
             out["next_roles"] = [r.name for r in wf.roles_taking(task.status)]
             # where the ticket can go: every state an agent may pick, and its owner
             out["targets"] = {st: (wf.owner(st).name if wf.owner(st) else "")
-                              for st in wf.targets()}
+                              for st in wf.targets_for(wf.roles.get(ext.get("role", "")))}
             role = wf.roles.get(ext.get("role", ""))
             if role is not None and task.status == role.working:
                 out["next"] = role.next
@@ -262,6 +262,9 @@ class TrackerService:
         role = wf.role(role_name)
         if not role.takes:
             raise TrackerError(f"role {role_name!r} takes no tickets")
+        if role.runner == "software":
+            raise TrackerError(f"role {role_name!r} is ACAI's own code ({role.action}); "
+                               "nobody claims its tickets")
         if task_id:
             task = self._task(task_id)
             if task.project != project:
@@ -324,7 +327,10 @@ class TrackerService:
                 raise TrackerError(str(exc)) from exc
             if wf.working_only(to):
                 raise TrackerError(f"{to!r} only holds tickets a role works on; pick one of "
-                                   f"{', '.join(wf.targets())}")
+                                   f"{', '.join(wf.targets_for(role))}")
+            if not role.allows(to, wf.error_state):
+                raise TrackerError(f"{role.name} may not send a ticket to {to!r}; pick one of "
+                                   f"{', '.join(wf.targets_for(role))}")
         if not to:
             raise TrackerError("pass outcome= (the next state) or to=")
         if to not in wf.states:
@@ -559,9 +565,23 @@ class TrackerService:
         if role.git == "branch":
             lines += ["## Where you work", "",
                       f"You are in a clone of the project at `{worktree}`, on branch "
-                      f"`{ext.get('branch', '')}` (based on `{ext.get('base', '')}`). "
-                      "Commit your changes there with clear messages; the branch is "
-                      "published when you finish. Do not push and do not switch branches.", ""]
+                      f"`{ext.get('branch', '')}` (based on `{ext.get('base', '')}`, which ACAI "
+                      "merged in before this run). Edit the files and leave your changes in "
+                      "the working tree: when you finish, ACAI commits them (your final "
+                      "summary is the commit message), pushes the branch, opens or updates "
+                      "the pull request and waits for CI. Do not run git commit, merge, "
+                      "rebase, checkout, stash, reset or push, and do not switch branches.", ""]
+            conflicts = ext.get("merge_conflicts") or []
+            if conflicts:
+                lines += ["## Merge conflicts to resolve first", "",
+                          f"Merging `{ext.get('base', '')}` into the branch conflicted. These "
+                          "files hold conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`):", "",
+                          *[f"- `{f}`" for f in conflicts[:30]], "",
+                          "Resolve each conflict by editing the file: keep what both sides "
+                          "meant (never drop the base branch's changes; keep the blank lines "
+                          "around headings and between sections), remove every marker, then "
+                          "build and run the tests. ACAI concludes the merge when it commits; "
+                          "it refuses while a marker is left.", ""]
         elif worktree:
             lines += ["## Where you work", "",
                       f"You are in a scratch clone of the project at `{worktree}`. "
@@ -575,7 +595,7 @@ class TrackerService:
         wf = self.workflow(task.project)
         lines += ["## Where the ticket goes next", "",
                   "You decide. The states (and the role that takes tickets there):", ""]
-        for st in wf.targets():
+        for st in wf.targets_for(role):
             owner = wf.owner(st)
             desc = wf.states[st].description
             lines.append(f"- `{st}`" + (f": {desc}" if desc else "")
@@ -615,9 +635,12 @@ class TrackerService:
                 target = wf.resolve(role, picked)
                 if wf.working_only(target):
                     raise WorkflowError(f"{target!r} only holds tickets a role works on")
+                if not role.allows(target, wf.error_state):
+                    raise WorkflowError(f"{role.name} may only pick "
+                                        f"{', '.join(wf.targets_for(role))}")
             except WorkflowError as exc:
                 problems.append(f"the agent picked {picked!r}: {exc}")
-                target = role.next or wf.error_state
+                target = role.next if role.next and role.allows(role.next) else wf.error_state
         else:
             target = role.next or wf.error_state
             if not role.next:

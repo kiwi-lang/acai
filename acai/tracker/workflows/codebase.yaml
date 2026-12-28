@@ -5,6 +5,9 @@
 # `checks` command, see the codebase-solve blueprint) and opens a pull request,
 # an outside reviewer (Claude Code through the tracker MCP, or a person in the
 # UI) approves or asks for changes.  Merging the PR stays with the maintainer.
+# ACAI itself (runner: software) waits for the PR's CI before the review and
+# sends approved PRs that conflict with the base branch back to the solver;
+# ACAI also does the solver's git (merge the base in, commit, push).
 name: codebase
 description: Plan, implement on a branch with build and test checks, open a PR, review.
 default_state: backlog
@@ -18,8 +21,10 @@ states:
     description: Planned and actionable, waiting for a solver
   in_progress:
     description: A solver is implementing it on the ticket branch
+  ci:
+    description: Pull request open, ACAI waits for its CI checks
   review:
-    description: Pull request open, waiting for a reviewer
+    description: Pull request open, CI green, waiting for a reviewer
   reviewing:
     description: A reviewer is reading the pull request
   changes_requested:
@@ -55,6 +60,7 @@ roles:
       and plan the first part only. Then move it to ready; if it cannot be done (unclear,
       or already fixed), say so plainly and move it to blocked.
     next: ready
+    targets: [ready, blocked]
   solver:
     runner: acai
     agent: coder
@@ -69,9 +75,21 @@ roles:
       Implement the ticket, following the plan and the review notes in its history (the
       latest review matters most). Keep the change focused on this ticket, add a test for
       the behavior you change, and build and run the tests near your change before you
-      finish. Commit with a message that says what and why; never commit build output.
-      Move it to review when it is done, to blocked when you cannot finish it.
+      finish. Leave the changes in the working tree: ACAI commits them with your summary
+      as the message, pushes and waits for CI. Move it to ci when it is done, to blocked
+      when you cannot finish it.
+    next: ci
+    targets: [ci, blocked]
+  ci:
+    runner: software
+    action: ci
+    takes: [ci]
     next: review
+    fail: changes_requested
+    wait: 90
+    goal: |
+      ACAI waits for the pull request's CI checks on the pushed commit: green goes to
+      review, a failure goes back to the solver with the error lines of the failed jobs.
   reviewer:
     runner: external
     model: claude
@@ -83,6 +101,16 @@ roles:
       Approve (done), or request changes (changes_requested) with specific, actionable
       notes (file, line, what to change). Send it to blocked only when the approach is
       wrong; say why.
+    targets: [done, changes_requested, blocked]
+  conflicts:
+    runner: software
+    action: conflicts
+    takes: [done]
+    fail: changes_requested
+    goal: |
+      ACAI watches approved pull requests that are not merged yet: when one conflicts with
+      the base branch, it goes back to the solver, whose next run starts with the base
+      merged in and only resolves the conflict markers.
   triage:
     runner: external
     takes: [blocked]
@@ -98,3 +126,5 @@ layout:
   role:reviewer: {x: 380, y: 380}
   role:triage: {x: 380, y: 570}
   role:refiner: {x: 380, y: 760}
+  role:ci: {x: 380, y: 950}
+  role:conflicts: {x: 380, y: 1140}

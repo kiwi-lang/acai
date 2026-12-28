@@ -1,0 +1,186 @@
+"""Software roles: workflow roles played by ACAI's own code, not by a model.
+
+A ``runner: software`` role takes tickets like any role, but nobody claims
+them: the dispatcher looks at the tickets in the role's ``takes`` states on
+each pass and moves them when there is something to decide.  What is
+checkable by a program is not left to an agent (lython, 2026-12-28: about a
+third of the review rounds were red CI or conflicts a program could see).
+
+Actions (``action:``):
+
+``ci``
+    Wait for the CI checks of the ticket's pull request, on the commit that
+    was pushed.  All green: the role's ``next`` (the reviewer).  A check
+    failed: ``fail`` (back to the solver) with the failing jobs and the error
+    lines of their logs as a note.  No checks after a few minutes, or still
+    running after ``wait`` minutes: ``next`` with a note saying so.
+
+``conflicts``
+    Watch the tickets in its state (``done``: approved, waiting for the
+    maintainer) whose pull request is still open.  When GitHub reports a
+    conflict with the base branch: ``fail`` (back to the solver) with the
+    files.  The solver's next run starts with the base branch merged in by
+    ACAI and only resolves the conflict markers.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timezone
+
+from acai.tracker import forge
+
+log = logging.getLogger(__name__)
+
+AUTHOR = "acai-software"
+#: no check reported this long after the push: CI is not configured / not triggered
+NO_CHECKS_AFTER = 10 * 60
+#: how often one ticket is looked at (gh calls)
+POLL = 60.0
+
+
+def _since(service, task_id: str, state: str) -> float:
+    """When the ticket last entered *state* (epoch seconds; now when unknown)."""
+    for n in reversed(service.queue.notes(task_id)):
+        if n.kind == "transition" and (n.data or {}).get("to") == state:
+            ts = n.created_at
+            if isinstance(ts, str):
+                try:
+                    ts = datetime.fromisoformat(ts)
+                except ValueError:
+                    break
+            if isinstance(ts, datetime):
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                return ts.timestamp()
+            break
+    return time.time()
+
+
+class SoftwareRoles:
+    """Plays the ``runner: software`` roles of every project (``auto: false`` turns one off)."""
+
+    def __init__(self, service, *, poll: float = POLL):
+        self.service = service
+        self.poll = poll
+        self._last: dict[str, float] = {}       # task id -> last look
+
+    def roles(self) -> list[tuple[str, object, object]]:
+        """(project, workflow, role) of every software role to play.  Projects
+        whose ``auto_run`` is off are played too: a solver run by hand still
+        finishes into the CI gate, and nobody else would move it on."""
+        out = []
+        for p in self.service.projects.list():
+            try:
+                wf = self.service.workflow(p.name)
+            except Exception:
+                continue
+            for r in wf.roles.values():
+                if r.runner == "software" and r.auto and r.takes:
+                    out.append((p.name, wf, r))
+        return out
+
+    def tick(self) -> list[dict]:
+        """One pass (blocking: run it in a thread).  Returns the moves made."""
+        moves = []
+        now = time.time()
+        for project, wf, role in self.roles():
+            tickets = [t for t in self.service.queue.list(project=project)
+                       if t.status in role.takes and not (t.ext or {}).get("archived")]
+            if role.action == "conflicts" and tickets:
+                try:
+                    self.service.sync_prs(project)
+                except Exception:
+                    log.exception("software: PR sync of %s failed", project)
+            for t in tickets:
+                if now - self._last.get(t.id, 0) < self.poll:
+                    continue
+                self._last[t.id] = now
+                try:
+                    move = getattr(self, f"_{role.action}")(project, wf, role, t)
+                except Exception:
+                    log.exception("software %s on %s failed", role.action, t.id)
+                    continue
+                if move:
+                    moves.append(move)
+        return moves
+
+    # ------------------------------------------------------------------
+
+    def _move(self, task, role, to: str, comment: str) -> dict:
+        self.service.transition(task.id, to=to, author=f"{AUTHOR}:{role.name}",
+                                role_name=role.name, comment=comment)
+        log.info("software %s: %s -> %s", role.action, task.id, to)
+        return {"task": task.id, "action": role.action, "to": to}
+
+    def _ci(self, project: str, wf, role, task) -> dict | None:
+        ext = task.ext or {}
+        branch = ext.get("branch")
+        ok_state = role.next or wf.error_state
+        fail_state = role.fail or wf.error_state
+        if not branch:
+            return self._move(task, role, ok_state, "No branch: no CI to wait for.")
+        repo = self.service.project_path(project)
+        pr = forge.pr_status(repo, branch)
+        if not pr or pr.get("state") != "OPEN":
+            return self._move(task, role, ok_state,
+                              "No open pull request for the branch: no CI to wait for.")
+        head = pr.get("headRefOid") or ""
+        local = forge.git(repo, "rev-parse", f"refs/heads/{branch}", check=False)
+        since = _since(self.service, task.id, task.status)
+        waited = time.time() - since
+        if local and head and local != head and waited < NO_CHECKS_AFTER:
+            return None                       # the forge has not seen the push yet
+        checks = pr.get("checks") or []
+        if not checks:
+            if waited < NO_CHECKS_AFTER:
+                return None
+            return self._move(task, role, ok_state,
+                              f"CI: no check was reported on {head[:8]} after "
+                              f"{waited / 60:.0f} min; nothing to wait for.")
+        pending = [c for c in checks if (c.get("status") or "").upper() != "COMPLETED"]
+        failed = [c for c in checks if (c.get("status") or "").upper() == "COMPLETED"
+                  and (c.get("conclusion") or "").upper() not in forge.CHECK_OK]
+        limit = (role.wait or 90) * 60
+        if failed and not pending or failed and waited >= limit:
+            parts = [f"CI failed on {head[:8]} (PR #{pr.get('number')}): "
+                     + ", ".join(c["name"] for c in failed)
+                     + ". The lines that matter of each failed job are below; fix the cause "
+                       "and finish again (CI runs again on the new push).", ""]
+            budget = 7000
+            for c in failed[:4]:
+                logtext = forge.failed_log(repo, c.get("url", ""))
+                block = f"### {c['name']} ({c.get('conclusion', '').lower()})\n```\n{logtext}\n```"
+                parts.append(block[:max(500, budget // max(1, min(len(failed), 4)))])
+            return self._move(task, role, fail_state, "\n".join(parts))
+        if pending:
+            if waited < limit:
+                return None
+            names = ", ".join(c["name"] for c in pending)
+            return self._move(task, role, ok_state,
+                              f"CI: still running after {waited / 60:.0f} min on {head[:8]} "
+                              f"({names}); handed on. Check CI before approving.")
+        names = ", ".join(c["name"] for c in checks
+                          if (c.get("conclusion") or "").upper() == "SUCCESS")
+        return self._move(task, role, ok_state, f"CI green on {head[:8]}: {names}.")
+
+    def _conflicts(self, project: str, wf, role, task) -> dict | None:
+        ext = task.ext or {}
+        branch = ext.get("branch")
+        if not branch or ext.get("pr_state") != "OPEN":
+            return None
+        repo = self.service.project_path(project)
+        pr = forge.pr_status(repo, branch)
+        if not pr or pr.get("state") != "OPEN" or pr.get("mergeable") != "CONFLICTING":
+            return None
+        base = pr.get("baseRefName") or ext.get("base") or self.service.base_branch(project, wf)
+        files = forge.conflicting_files(repo, base, branch)
+        listed = "\n".join(f"- {f}" for f in files[:30]) or "- (see the pull request)"
+        return self._move(task, role, role.fail or wf.error_state,
+                          f"PR #{pr.get('number')} conflicts with {base} (master moved since "
+                          f"the approval). Conflicting files:\n{listed}\n\nACAI merges {base} "
+                          "into the branch when the next run starts and leaves the conflict "
+                          "markers in these files: resolve each one keeping what both sides "
+                          "meant (do not drop master's changes, keep blank lines around "
+                          "headings), build, run the tests, and finish. Change nothing else.")
