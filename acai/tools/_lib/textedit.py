@@ -93,6 +93,23 @@ def _indent(line: str) -> str:
     return line[: len(line) - len(line.lstrip())]
 
 
+def reindent(new: str, gave: str, have: str) -> str:
+    """*new* written for the indentation *gave*, moved to *have* (the
+    indentation of the text actually found): lines starting with *gave* keep
+    their relative indentation, other non-blank lines get *have*."""
+    if have == gave:
+        return new
+    out = []
+    for l in new.split("\n"):
+        if l.startswith(gave):
+            out.append(have + l[len(gave):])
+        elif l.strip():
+            out.append(have + l.lstrip())
+        else:
+            out.append(l)
+    return "\n".join(out)
+
+
 def find(content: str, old: str, new: str) -> Found | None:
     """The spans of *old* in *content* under the first tier that finds any."""
     spans = _exact(content, old)
@@ -112,18 +129,7 @@ def find(content: str, old: str, new: str) -> Found | None:
         # re-indent the replacement like the text found
         first_found = content[spans[0].start:].split("\n", 1)[0]
         first_old = next((l for l in old.split("\n") if l.strip()), "")
-        have, gave = _indent(first_found), _indent(first_old)
-        adapted = new
-        if have != gave:
-            out = []
-            for l in new.split("\n"):
-                if l.startswith(gave):
-                    out.append(have + l[len(gave):])
-                elif l.strip():
-                    out.append(have + l.lstrip())
-                else:
-                    out.append(l)
-            adapted = "\n".join(out)
+        adapted = reindent(new, _indent(first_old), _indent(first_found))
         return Found(spans, "indentation ignored", adapted)
     return None
 
@@ -343,7 +349,7 @@ def apply_update(content: str, lines: list[str], path: str) -> tuple[str, list[t
             cursor = at + len(new)
             continue
         pos = None
-        for key in (lambda s: s, lambda s: s.rstrip(), lambda s: s.strip()):
+        for tier, key in enumerate((lambda s: s, lambda s: s.rstrip(), lambda s: s.strip())):
             ko = [key(x) for x in old]
             for i in range(cursor, len(file_lines) - len(old) + 1):
                 if all(key(file_lines[i + j]) == ko[j] for j in range(len(old))):
@@ -355,6 +361,12 @@ def apply_update(content: str, lines: list[str], path: str) -> tuple[str, list[t
             raise EditError(f"{path}: hunk {n}: its context and - lines are not in the file "
                             f"(after line {cursor + 1})",
                             closest_lines=closest_lines(content, "\n".join(old)))
+        if tier == 2:
+            # matched ignoring indentation (the hunk's lines were off by some spaces):
+            # write the new lines with the file's indentation, as edit_file does
+            j = next((k for k, x in enumerate(old) if x.strip()), 0)
+            new = reindent("\n".join(new), _indent(old[j]), _indent(file_lines[pos + j])
+                           ).split("\n")
         file_lines[pos:pos + len(old)] = new
         ranges.append((pos + 1, pos + max(len(new), 1)))
         cursor = pos + len(new)

@@ -141,3 +141,20 @@ def test_patch_that_does_not_apply_changes_nothing(tmp_path):
     r = json.loads(apply_patch(patch, cwd=str(tmp_path)))
     assert r["applied"] == "none" and "hunk 1" in r["error"]
     assert p.read_text() == CPP and not (tmp_path / "new.h").exists()
+
+
+def test_patch_off_by_one_space_is_written_with_the_files_indentation(tmp_path):
+    # the hunk's - and + lines carry one stray space each ("-     return x;"): the match
+    # ignores indentation, and the added lines take the file's indentation, not the stray space
+    p = _file(tmp_path, "int g(int x) {\n    if (x) {\n        return x;\n    }\n}\n", "g.cpp")
+    patch = """*** Begin Patch
+*** Update File: g.cpp
+@@
+-         return x;
++         int y = x + 1;
++         return y;
+*** End Patch"""
+    r = json.loads(apply_patch(patch, cwd=str(tmp_path)))
+    assert r.get("ok"), r
+    assert p.read_text() == ("int g(int x) {\n    if (x) {\n        int y = x + 1;\n"
+                             "        return y;\n    }\n}\n")
