@@ -55,6 +55,23 @@ def picked_state(reply: str) -> str:
     return found[-1].strip().lower() if found else ""
 
 
+_DEPENDS_LINE = re.compile(r"^[\s>*_`#-]*DEPENDS(?:[\s_-]*ON)?[*_`]*\s*[:=](.*)$", re.M | re.I)
+_TICKET_ID = re.compile(r"\b[0-9a-f]{6,32}\b", re.I)
+
+
+def depends_ids(reply: str) -> list[str]:
+    """The ticket ids (or id prefixes, 6+ hex digits) named on the
+    ``DEPENDS: <id>, <id>`` lines of an agent's reply, in order, once each.
+    ``DEPENDS: none`` names none."""
+    out: list[str] = []
+    for line in _DEPENDS_LINE.findall(reply or ""):
+        for tid in _TICKET_ID.findall(line):
+            tid = tid.lower()
+            if tid not in out:
+                out.append(tid)
+    return out
+
+
 _PART_LINE = re.compile(r"^[\s>*_`#-]*PART[*_`]*\s*(\((?:parallel|independent)\))?\s*\d*\s*[:.][\s*_`]*(.+?)[\s*_`]*$",
                         re.M | re.I)
 
@@ -264,6 +281,15 @@ class TrackerService:
             role = wf.roles.get(ext.get("role", ""))
             if role is not None and task.status == role.working:
                 out["next"] = role.next
+        waiting = []
+        for dep_id in self._dep_list(task):
+            dep = self.queue.get(dep_id)
+            if dep is None or not self._settled(dep):
+                waiting.append({"id": dep_id, "title": dep.title if dep else "(missing)",
+                                "state": dep.status if dep else ""})
+        if waiting:
+            # no role claims the ticket until these are merged or done
+            out["waiting_for"] = waiting
         if with_pr and ext.get("branch") and task.project:
             try:
                 out["pr"] = forge.pr_status(self.project_path(task.project), ext["branch"])
@@ -578,10 +604,11 @@ class TrackerService:
         return sorted(kids, key=lambda t: t.created_at)
 
     def split(self, task_id: str, parts: list[dict], *, preamble: str = "", state: str = "",
-              author: str = "") -> list:
+              author: str = "", depends_on: list[str] | None = None) -> list:
         """Make child tickets of *task_id*, one per part, in *state*.  Each part
         waits for the one before it (merged, or done without a PR) unless it
-        is marked parallel.  The shared plan text goes on each child as a note."""
+        is marked parallel, and every part waits for *depends_on* (the tickets
+        the parent waited for).  The shared plan text goes on each child as a note."""
         task = self._task(task_id)
         wf = self.workflow(task.project)
         state = state or wf.default_state
@@ -599,7 +626,8 @@ class TrackerService:
             desc = (f"{part['body']}\n\n" if part.get("body") else "") + (
                 f"Part {i} of {n} of ticket {task.id} ({task.title}). The other parts are "
                 "separate tickets: do only this one.")
-            deps = [prev] if prev and part.get("after_previous", True) else None
+            deps = [*(depends_on or []), *([prev] if prev and part.get("after_previous", True)
+                                           else [])] or None
             child = self.create(task.project, title, desc, state=state,
                                 priority=task.priority or 0,
                                 labels=[*(ext.get("labels") or []), "split"],
@@ -614,6 +642,122 @@ class TrackerService:
                             author=author, kind="comment", data={"children": [c.id for c in made]})
         self.queue.merge_ext(task.id, children=[c.id for c in made])
         return made
+
+    # ------------------------------------------------------------------
+    # Dependencies between tickets (ticket.depends_on: the claim waits for
+    # each one to be merged, or finished with nothing to merge)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def plans(wf: Workflow, role: Role) -> bool:
+        """*role* plans tickets (takes new ones, works off the branch): it
+        names what a ticket depends on."""
+        return wf.default_state in role.takes and role.git != "branch"
+
+    @staticmethod
+    def _dep_list(task) -> list[str]:
+        return [d.strip() for d in (getattr(task, "depends_on", "") or "").split(",") if d.strip()]
+
+    @staticmethod
+    def _settled(task) -> bool:
+        # as WorkQueue._deps_resolved: what the claim waits for
+        ext = task.ext or {}
+        return (task.status == "completed" or ext.get("pr_state") == "MERGED"
+                or bool(ext.get("resolved")))
+
+    def open_tickets(self, project: str, exclude: str = "") -> list:
+        """The tickets of *project* other work may still depend on: not merged,
+        not resolved, not archived (oldest first)."""
+        out = [t for t in self.queue.list(project=project)
+               if t.id != exclude and getattr(t, "kind", "ticket") == "ticket"
+               and not self._settled(t) and not (t.ext or {}).get("archived")]
+        return sorted(out, key=lambda t: t.created_at)
+
+    def set_depends(self, task_id: str, ids: list[str], *, author: str = "") -> dict:
+        """Make *task_id* wait for the tickets *ids* (full ids or prefixes of
+        6+ characters, of the same project), on top of what it already waits
+        for.  Unknown, ambiguous, settled and cycle-making ids are skipped and
+        reported.  Returns ``{"added": [ids], "skipped": [reasons]}``."""
+        task = self._task(task_id)
+        tickets = self.queue.list(project=task.project)
+        by_id = {t.id: t for t in tickets}
+        current = self._dep_list(task)
+        added: list[str] = []
+        skipped: list[str] = []
+
+        def reaches(start: str, goal: str) -> bool:
+            seen, todo = set(), [start]
+            while todo:
+                cur = todo.pop()
+                if cur == goal:
+                    return True
+                if cur in seen or cur not in by_id:
+                    continue
+                seen.add(cur)
+                todo.extend(self._dep_list(by_id[cur]))
+            return False
+
+        for ref in ids:
+            ref = ref.strip().lower()
+            matches = [t for t in tickets if t.id.lower().startswith(ref)] if len(ref) >= 6 else []
+            if len(matches) != 1:
+                skipped.append(f"{ref}: {'no' if not matches else 'more than one'} ticket "
+                               f"of {task.project} has that id")
+                continue
+            dep = matches[0]
+            if dep.id == task.id:
+                skipped.append(f"{ref}: the ticket itself")
+            elif dep.id in current or dep.id in added:
+                continue
+            elif self._settled(dep):
+                skipped.append(f"{dep.id[:12]}: already merged or done")
+            elif reaches(dep.id, task.id):
+                skipped.append(f"{dep.id[:12]}: it waits for this ticket (a cycle)")
+            else:
+                added.append(dep.id)
+                # the graph the next cycle check walks includes this edge
+                by_id[task.id] = task
+                task.depends_on = ",".join(current + added)
+        if added:
+            self.queue.update(task_id, depends_on=",".join(current + added))
+            listed = "\n".join(f"- {d[:12]}: {by_id[d].title}" for d in added)
+            self.queue.add_note(task_id, "waits for these tickets to be merged before it is "
+                                f"worked on:\n{listed}", author=author or "tracker",
+                                kind="comment", data={"depends_on": added})
+        if skipped:
+            self.queue.add_note(task_id, "dependencies not recorded:\n"
+                                + "\n".join(f"- {s}" for s in skipped),
+                                author="tracker", kind="comment")
+        return {"added": added, "skipped": skipped}
+
+    def _depends_section(self, task, limit: int = 80) -> list[str]:
+        """The planner's part of the prompt on dependencies: the other open
+        tickets and how to name the ones this ticket needs merged first."""
+        others = self.open_tickets(task.project, exclude=task.id)
+        current = set(self._dep_list(task))
+        lines = ["", "## Tickets this one depends on", "",
+                 "Several tickets are worked on at the same time, each on its own branch from "
+                 "master. If this ticket builds on code another open ticket adds or changes "
+                 "(a function, a type, a file it creates, behavior it fixes), it must wait "
+                 "for that ticket to be merged. Name each such ticket on a line "
+                 "`DEPENDS: <ticket id>` (several: `DEPENDS: <id>, <id>`), before the STATE "
+                 "line. ACAI holds this ticket until they are merged. Name only real code "
+                 "dependencies, not tickets that merely touch the same area; leave the line "
+                 "out when there are none."]
+        if current:
+            lines += ["", "It already waits for: " + ", ".join(d[:12] for d in current) + "."]
+        if others:
+            lines += ["", "The other open tickets (id, state, title):", ""]
+            for t in others[:limit]:
+                waits = self._dep_list(t)
+                lines.append(f"- {t.id[:12]} [{t.status}] {t.title}"
+                             + (" (waits for " + ", ".join(d[:12] for d in waits) + ")"
+                                if waits else ""))
+            if len(others) > limit:
+                lines.append(f"- … and {len(others) - limit} more")
+        else:
+            lines += ["", "There are no other open tickets."]
+        return lines
 
     def run_prompt(self, task, role: Role, worktree: str) -> str:
         """The user message of an ACAI agent working *role* on *task*."""
@@ -693,6 +837,8 @@ class TrackerService:
                       "to be merged; write `PART (parallel): <title>` for one that does not "
                       "need it. End with `STATE: " + split_at + "`. ACAI makes one ticket per "
                       f"part (in `{nxt}`) and closes this one when they are all done."]
+        if self.plans(wf, role):
+            lines += self._depends_section(task)
         if role.give_up and role.give_up in wf.targets_for(role):
             lines += ["", f"If the ticket is too big to finish in this run, stop early: pick "
                       f"`{role.give_up}` and write what you learned, what works, what is left "
@@ -769,6 +915,10 @@ class TrackerService:
                 self.queue.merge_ext(task_id, gave_up=1)
                 run_health.record("give_up", project=task.project, task_id=task_id,
                                   agent=role.name, detail=f"picked {picked or target}")
+        if ok and self.plans(wf, role) and target != wf.error_state:
+            refs = depends_ids(summary)
+            if refs:
+                self.set_depends(task_id, refs, author=agent or role.name)
         split_at = wf.split_state()
         if ok and split_at and target == split_at:
             preamble, parts = split_parts(summary)
@@ -779,7 +929,8 @@ class TrackerService:
             else:
                 child_state = role.next if role.next in wf.states else wf.default_state
                 kids = self.split(task_id, parts[:8], preamble=preamble, state=child_state,
-                                  author=agent or role.name)
+                                  author=agent or role.name,
+                                  depends_on=self._dep_list(self._task(task_id)))
                 run_health.record("split", project=task.project, task_id=task_id,
                                   agent=role.name,
                                   detail=", ".join(f"{k.id[:8]} {k.title}" for k in kids)[:500])
