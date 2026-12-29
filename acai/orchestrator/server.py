@@ -62,6 +62,10 @@ async def _json_body(request: Request) -> dict:
 # Orchestrator — reaps stuck tasks
 # ------------------------------------------------------------------
 
+#: when this server process started (GET /version)
+_STARTED_AT = time.time()
+
+
 class _InfraError(RuntimeError):
     """A run failed because the LLM / worker could not be reached."""
 
@@ -1757,7 +1761,9 @@ def create_router(config: AcaiConfig | None = None,
         latest = updater.get_latest_version()
         method = updater.install_method()
         result: dict = {"version": updater.RUNNING_VERSION, "install": method["kind"],
-                        "can_update": method["command"] is not None}
+                        "can_update": method["command"] is not None,
+                        # `acai service restart` waits for a new process
+                        "pid": os.getpid(), "started_at": _STARTED_AT}
         if latest:
             result["latest"] = latest
             result["update_available"] = updater.needs_update(latest)

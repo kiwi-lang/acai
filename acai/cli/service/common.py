@@ -73,7 +73,9 @@ def captured_env(extra: list[str], **fixed: str) -> dict[str, str]:
         if key.startswith("ACAI_") and not key.startswith("_") and not any(h in key for h in SECRET_HINTS):
             env[key] = value
     env.update({k: v for k, v in fixed.items() if v is not None})
-    for item in extra:
+    # argklass gives `--env A=1 --env B=2` as [["A=1"], ["B=2"]]
+    flat = [w for item in extra or [] for w in ([item] if isinstance(item, str) else item)]
+    for item in flat:
         key, sep, value = item.partition("=")
         if not sep or not key:
             raise SystemExit(f"acai service: --env {item!r}: expected KEY=VALUE")

@@ -9,10 +9,12 @@ Usage::
     acai service update --check                # say whether an update is out, change nothing
     acai service auto-update                   # a daily timer running `acai service update`
     acai service status                        # versions, units, next update
+    acai service restart                       # ticket runs stop at their next round, resume after
 
 No sudo: the units live in ~/.config/systemd/user. A user service stops when the user logs
 out unless lingering is on (`loginctl enable-linger $USER`; install.sh turns it on).
-An update restarts the server only once the tracker's ticket runs in flight are done.
+A restart (or an update's) stops the tracker's ticket runs at their next tool round; they
+resume where they stopped once the server is back.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ class Service(ParentCommand):
     @classmethod
     def execute(cls, args):
         if vars(args).get(cls.command_field()) is None:
-            print("usage: acai service {serve,update,auto-update,status} ...", file=sys.stderr)
+            print("usage: acai service {serve,restart,update,auto-update,status} ...", file=sys.stderr)
             return 1
         return super().execute(args)
 

@@ -150,3 +150,57 @@ class TestSourceUpdate:
         assert rc == 0
         assert not (checkout / "README").exists()
         rs.assert_not_called()
+
+
+class TestRestart:
+    """`acai service restart`: asks the server, then waits for a new process."""
+
+    def opts(self, **kw):
+        from acai.cli.service.restart import RestartArguments
+        o = RestartArguments(url="http://s/agent")
+        for k, v in kw.items():
+            setattr(o, k, v)
+        return o
+
+    def test_round_restart_follows_to_the_new_pid(self):
+        from acai.cli.service import restart
+        pids = iter([10, 10, None, 11])
+        calls = []
+
+        def http(method, url, timeout=20.0):
+            calls.append((method, url))
+            if url.endswith("/version"):
+                return {"pid": next(pids)}
+            if url.endswith("/tracker/dispatch"):
+                return {"runs": [{"task_id": "t1"}]}
+            return {"restarting": True, "waiting_for": [{"task_id": "t1"}]}
+
+        with patch.object(common, "http_json", side_effect=http), \
+             patch.object(restart.time, "sleep"):
+            assert restart.Restart.execute(self.opts()) == 0
+        posted = [u for m, u in calls if m == "POST"]
+        assert posted == ["http://s/agent/tracker/restart?wait=round&timeout=0"]
+
+    def test_no_answer_falls_back_to_systemctl(self):
+        from acai.cli.service import restart
+        with patch.object(common, "http_json", side_effect=OSError("refused")), \
+             patch.object(common, "is_active", return_value=True), \
+             patch.object(common, "systemctl", return_value=0) as sc:
+            assert restart.Restart.execute(self.opts(no_follow=True)) == 0
+        sc.assert_called_once_with("restart", "acai.service", check=False)
+
+    def test_cancel(self):
+        from acai.cli.service import restart
+        with patch.object(common, "http_json", return_value={"cancelled": True}) as h:
+            assert restart.Restart.execute(self.opts(cancel=True)) == 0
+        h.assert_called_once_with("DELETE", "http://s/agent/tracker/restart")
+
+    def test_unit_lets_runs_stop_at_a_round(self):
+        text = serve.render_unit(["acai", "uber"], {}, "/w", "http://x")
+        assert "KillMode=mixed" in text and "TimeoutStopSec=720" in text
+
+
+def test_captured_env_takes_argklass_append_lists(monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin")
+    env = common.captured_env([["A=1"], ["B=x=y"]], ACAI_PORT="5050")
+    assert env["A"] == "1" and env["B"] == "x=y" and env["ACAI_PORT"] == "5050"

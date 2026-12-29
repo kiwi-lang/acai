@@ -47,7 +47,8 @@ def running_version(url: str) -> str | None:
 
 
 def restart_server(url: str, drain_timeout: float = 0) -> int:
-    """Ask the server to restart when idle; fall back to `systemctl --user restart acai`"""
+    """Ask the server to restart (its ticket runs stop at their next tool round and resume
+    after it); fall back to `systemctl --user restart acai`"""
     try:
         out = common.http_json("POST", f"{url}/tracker/restart?timeout={drain_timeout:g}")
     except Exception as exc:
@@ -62,8 +63,8 @@ def restart_server(url: str, drain_timeout: float = 0) -> int:
         return 0
     waiting = out.get("waiting_for") or []
     if waiting:
-        log(f"restart requested: the server restarts once {len(waiting)} ticket run(s) are done "
-            f"(cancel: curl -X DELETE {url}/tracker/restart)")
+        log(f"restart requested: {len(waiting)} ticket run(s) stop at their next tool round, "
+            f"then the server restarts and they resume (cancel: acai service restart --cancel)")
     else:
         log("restart requested: the server restarts now")
     return 0
