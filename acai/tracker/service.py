@@ -72,8 +72,9 @@ def depends_ids(reply: str) -> list[str]:
     return out
 
 
-_PART_LINE = re.compile(r"^[\s>*_`#-]*PART[*_`]*\s*(\((?:parallel|independent)\))?\s*\d*\s*[:.][\s*_`]*(.+?)[\s*_`]*$",
+_PART_LINE = re.compile(r"^[\s>*_`#-]*PART[*_`]*\s*(\([^)\n]*\))?\s*(\d*)\s*[:.][\s*_]*(.+?)[\s*_]*$",
                         re.M | re.I)
+_PARALLEL = re.compile(r"parallel|independent", re.I)
 
 
 def split_parts(reply: str) -> tuple[str, list[dict]]:
@@ -81,20 +82,45 @@ def split_parts(reply: str) -> tuple[str, list[dict]]:
 
     Returns (the text before the first part, [{title, body, after_previous}]).
     A part's body runs to the next ``PART:`` line (or the ``STATE:`` line).
-    ``PART (parallel): <title>`` does not wait for the part before it."""
+    ``PART (parallel): <title>`` does not wait for the part before it; any other
+    note in brackets (``PART (needs the part before): ...``) is read as waiting.
+
+    A reply often drafts the split before writing it (``PART 1: ...`` lines in
+    its thinking, then the real ``PART: ...`` sections): the parts are the
+    trailing run of PART lines written the same way as the last one, and a
+    PART line with nothing under it is dropped when two parts are left."""
     text = reply or ""
     marks = list(_PART_LINE.finditer(text))
     if not marks:
         return text.strip(), []
-    preamble = text[:marks[0].start()].strip()
-    parts = []
+    plain = [m for m in marks if not m.group(1)]     # "PART (...)" says nothing of the style
+    start = 0
+    if plain:
+        numbered = bool(plain[-1].group(2))
+        for i, m in enumerate(marks):
+            if not m.group(1) and bool(m.group(2)) != numbered:
+                start = i + 1
+            elif numbered and m.group(2) == "1":
+                start = i                           # the numbering starts again
+    marks = marks[start:]
+    spans = []
     for i, m in enumerate(marks):
         end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
         body = _STATE_LINE.sub("", text[m.end():end]).strip()
-        title = m.group(2).strip().strip("*_`").strip()
+        title = m.group(3).strip().strip("*_").strip()
+        if title.count("`") % 2:
+            title = title.strip("`").strip()
         if title:
-            parts.append({"title": title[:200], "body": body,
-                          "after_previous": not m.group(1)})
+            spans.append((m, title, body))
+    full = [x for x in spans if x[2]]
+    if len(full) >= 2:
+        spans = full
+    if not spans:
+        return text.strip(), []
+    preamble = text[:spans[0][0].start()].strip()
+    parts = [{"title": title[:200], "body": body,
+              "after_previous": not (m.group(1) and _PARALLEL.search(m.group(1)))}
+             for m, title, body in spans]
     return preamble, parts
 
 

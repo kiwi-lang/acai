@@ -597,6 +597,25 @@ def _use(svc, wf):
         f.write(yaml.safe_dump(wf))
 
 
+def test_split_parts_ignores_the_draft():
+    from acai.tracker.service import split_parts
+    reply = ("Thinking: 2 parts?\n"
+             "PART 1: the runner\n"
+             "PART 2: the json report\n"
+             "Wait, part 2 needs part 1.\n\n"
+             "## Shared design\nbig design\n\n"
+             "PART: `lython tests` runner\n\nbuild the runner\n\n"
+             "PART (needs the part before): the `--json` report\n\nthe report\n"
+             "STATE: split\n")
+    pre, parts = split_parts(reply)
+    assert [p["title"] for p in parts] == ["`lython tests` runner", "the `--json` report"]
+    assert [p["body"] for p in parts] == ["build the runner", "the report"]
+    assert all(p["after_previous"] for p in parts)
+    assert "big design" in pre and "Wait" in pre
+    _, parts = split_parts("PART (parallel): a\nx\nPART (independent): b\ny\n")
+    assert [p["after_previous"] for p in parts] == [False, False]
+
+
 def test_planner_splits_and_parent_closes(env):
     from acai.tracker.software import SoftwareRoles
     svc, _, _ = env
