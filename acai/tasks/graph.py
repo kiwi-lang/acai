@@ -40,6 +40,7 @@ from typing import Any, AsyncIterator, TYPE_CHECKING
 
 from acai.orchestrator.permissions import answer_kind
 from acai.tasks import batch as _batch
+from acai.tasks import parallel as _parallel
 from acai.tasks.hooks import (HookChain, HookContext, LoopGuardHook, LoopHooks, ToolDecision, build_chain,
                               tool_call_args, tool_call_parts)
 from acai.utils.audit import AuditTrail, NullAuditTrail
@@ -127,6 +128,18 @@ _PATH_ARGS = ("path", "file", "file_path", "notebook_path", "worktree_path")
 #: namespaces whose tools touch files (a read without a path reads the workspace)
 _FILE_NAMESPACES = ("filesystem_", "search_", "code_", "project_", "git_",
                     "python_code_", "notebook_", "make_")
+
+
+_EXEC_KINDS = ("run", "build")
+
+
+def _batch_clash(kind: str, paths: list[str], other: str, other_paths: list[str]) -> bool:
+    """Whether a call of *kind* may not join a batch holding one of *other*:
+    writes and commands never share a batch (an edit then a build keeps its
+    order), two builds neither, and a write not with a call on its file."""
+    if kind in _EXEC_KINDS or other in _EXEC_KINDS:
+        return "write" in (kind, other) or (kind == other == "build")
+    return (kind == "write" or other == "write") and _paths_overlap(paths, other_paths)
 
 
 def _paths_overlap(a: list[str], b: list[str]) -> bool:
@@ -2097,6 +2110,7 @@ class TaskGraph:
                 self.tracker.push(self.stream_id, ev)
 
         _tool_round = 0
+        serial_nudge = _parallel.SerialRunNudge()
         if initial_acc is not None:
             acc = initial_acc
         else:
@@ -2261,6 +2275,15 @@ class TaskGraph:
             for ev in self.take_steering(followup, persist=persist,
                                          added=result.added):
                 yield ev
+
+            # Rounds that each ran one test command: say once or twice that
+            # independent commands sent together run at the same time.
+            nudge = serial_nudge.after_round([tool_call_parts(c) for c in acc.tool_calls])
+            if nudge:
+                msg = {"role": "user", "content": nudge}
+                followup.append(msg)
+                result.added.append(msg)
+                self.audit.record("turn.serial_nudge", phase="tool")
 
             # A few rounds before the cap, say so once: an agent that keeps
             # exploring until the cap ends with no answer at all.
@@ -2500,7 +2523,9 @@ class TaskGraph:
 
     def file_targets(self, call: dict) -> tuple[str, list[str]]:
         """``(kind, paths)``: kind ``read`` (read-only tool), ``write`` (a write
-        tool aimed at a file) or ``""`` (anything else: runs alone)."""
+        tool aimed at a file), ``run`` / ``build`` (a command that changes no
+        file, see :func:`acai.tasks.parallel.exec_kind`) or ``""`` (anything
+        else: runs alone)."""
         if self.parallel_safe(call):
             name, args = tool_call_parts(call)
             paths = [str(args[k]) for k in _PATH_ARGS if args.get(k)]
@@ -2513,6 +2538,9 @@ class TaskGraph:
         if not name or self._is_interaction_tool(name) or self._is_subagent_tool(name):
             return "", []
         td = self._tool_def(name)
+        ek = _parallel.exec_kind(name, args) if td is not None else ""
+        if ek:  # a command that changes no file: runs next to other commands and reads
+            return ek, []
         perms = set(getattr(td, "permissions", ()) or ()) if td is not None else set()
         paths = [str(args[k]) for k in ("path", "notebook_path") if args.get(k)]
         if td is None or "execute" in perms or "write" not in perms or len(paths) != 1:
@@ -2524,8 +2552,11 @@ class TaskGraph:
         """Split a round into batches run one after the other; the calls of a
         batch run at the same time.  A batch holds read-only calls and writes
         aimed at one file each, as long as no write shares a file (or a folder
-        above it) with another call of the batch.  Anything else, and any
-        call a hook would ask the user about, runs alone, in its place."""
+        above it) with another call of the batch; or read-only calls and
+        commands that change no file (at most
+        :data:`~acai.tasks.parallel.EXEC_PARALLEL_LIMIT`, one of them a build).
+        Anything else, and any call a hook would ask the user about, runs
+        alone, in its place."""
         batches: list[list[dict]] = []
         cur: list[tuple[dict, str, list[str]]] = []
 
@@ -2543,8 +2574,10 @@ class TaskGraph:
                 flush()
                 batches.append([call])
                 continue
-            clash = any((kind == "write" or k == "write") and _paths_overlap(paths, p)
-                        for _, k, p in cur)
+            clash = any(_batch_clash(kind, paths, k, p) for _, k, p in cur)
+            if kind in _EXEC_KINDS and \
+                    sum(k in _EXEC_KINDS for _, k, _ in cur) >= _parallel.EXEC_PARALLEL_LIMIT:
+                clash = True
             if clash or len(cur) >= PARALLEL_TOOL_LIMIT:
                 flush()
             cur.append((call, kind, paths))

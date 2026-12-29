@@ -225,6 +225,21 @@ embeddings.
     `loop_detected` (+`capped`) warnings, `turn.loop_stop`, tool-round cap, error text with "context length"),
     `sandbox_proxy` (eviction of a sandbox whose clone still exists), `dispatch.recover` (`run_released`) and
     `TrackerService.finish` (`give_up`, `split`). Server start marks `running` rows `interrupted`.
+  - **Commands in parallel** (2026-12-29 review: tools took 20 h vs ~2.3 h of LLM, 1.5 calls in flight for 3.7
+    agents on 20 cores, 1.03 calls per round). `plan_tool_batches` lets commands that change no file
+    (`acai/tasks/parallel.py` `exec_kind`: `shell_bash`/`shell_run`/`code_run_tests`/`code_lint`/`code_typecheck`
+    whose command has no heredoc, `sed -i`, `cp`/`mv`/`rm`, redirect outside /tmp, mutating git, install, kill…)
+    run together with reads, at most `EXEC_PARALLEL_LIMIT` (4) per batch and one direct build (`make`, `ninja`,
+    `cmake --build`, `code_build`); writes and commands never share a batch, so edit → build keeps its order.
+    Wrapper scripts that build take their own lock (`lython-build.sh`: flock on `build/.lython-build.lock`). The
+    write test is narrower than the loop guard's `_SHELL_WRITE_RE` (that one only starts a new epoch).
+    `SerialRunNudge`: three rounds in a row of one test/run command with no edit between → a `[harness]` note
+    (max 2 per run, audit `turn.serial_nudge`). **Background jobs**: `shell_bash`/`shell_run(background=true)`
+    start a job (`tools/_lib/jobs.py`, in the process that runs the shell tools: the task's sandbox; owned by the
+    run's conversation/task id; max 4 running; default timeout 1 h, group-killed), every later shell result lists
+    the jobs that ended, `shell_wait(job, timeout_s, tail_lines)` collects them. lython: `tools/lython-test.sh
+    <repo> sema vm:"filter" --ctest REGEX` builds once and runs the programs at once in Catch2 shards with
+    ctest's filters (a bare `rvm_test` runs the program cases: 100 s vs 3 s); sandbox env `CTEST_PARALLEL_LEVEL=8`.
 ## Runtime
 
 - systemd `acai.service`: `/opt/acai/.venv/bin/acai uber --host 0.0.0.0 --port 5050 --extern_llm 1` with

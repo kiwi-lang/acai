@@ -19,6 +19,8 @@ PERMS = {
     "read_file": ("read",), "search_grep": ("read",), "memo": ("read",),
     "write_file": ("write",), "make_dir": ("write",), "kb_write": ("write",),
     "shell": ("execute",), "edit_project": ("write", "execute"),
+    "shell_bash": ("execute",), "shell_run_script": ("execute",), "code_build": ("execute",),
+    "code_run_tests": ("execute",), "filesystem_edit_file": ("write",),
 }
 
 
@@ -89,6 +91,34 @@ class TestPlan:
                  tool_call("read_file", {"path": "d"}, "4")]
         assert _ids(g.plan_tool_batches(calls, hooks)) == [["1"], ["2"], ["3", "4"]]
 
+    def test_commands_that_change_no_file_run_together(self, graph_deps):
+        g = _graph(graph_deps)
+        calls = [tool_call("shell_bash", {"command": "./bin/sema_test 2>&1 | tail -5"}, "1"),
+                 tool_call("shell_bash", {"command": "ctest -R vm > /tmp/vm.txt"}, "2"),
+                 tool_call("read_file", {"path": "a.py"}, "3"),
+                 tool_call("code_run_tests", {"command": "./bin/vm_test"}, "4")]
+        assert _ids(g.plan_tool_batches(calls)) == [["1", "2", "3", "4"]]
+
+    def test_edits_and_writing_commands_keep_their_order(self, graph_deps):
+        g = _graph(graph_deps)
+        calls = [tool_call("filesystem_edit_file", {"path": "src/a.cpp"}, "1"),
+                 tool_call("shell_bash", {"command": "lython-build.sh . && ./bin/a_test"}, "2"),
+                 tool_call("shell_bash", {"command": "./bin/b_test"}, "3"),
+                 tool_call("shell_bash", {"command": "sed -i s/a/b/ src/x.cpp"}, "4"),
+                 tool_call("shell_bash", {"command": "./bin/c_test"}, "5"),
+                 tool_call("shell_run_script", {"script": "ls"}, "6"),
+                 tool_call("shell_bash", {"command": "./bin/d_test"}, "7")]
+        assert _ids(g.plan_tool_batches(calls)) == [["1"], ["2", "3"], ["4"], ["5"], ["6"], ["7"]]
+
+    def test_one_build_per_batch_and_command_limit(self, graph_deps):
+        g = _graph(graph_deps)
+        calls = [tool_call("code_build", {"command": "ninja"}, "1"),
+                 tool_call("shell_bash", {"command": "cd b && make -j8"}, "2"),
+                 tool_call("shell_bash", {"command": "./t1"}, "3")]
+        assert _ids(g.plan_tool_batches(calls)) == [["1"], ["2", "3"]]
+        calls = [tool_call("shell_bash", {"command": f"./t{i}"}, str(i)) for i in range(6)]
+        assert [len(b) for b in g.plan_tool_batches(calls)] == [4, 2]
+
     def test_limit(self, graph_deps):
         g = _graph(graph_deps)
         calls = [tool_call("read_file", {"path": f"f{i}"}, str(i)) for i in range(10)]
@@ -122,6 +152,49 @@ async def test_round_runs_separate_writes_together(graph_deps):
     [ev async for ev in g.run_tool_round(calls, outcomes, persist=False)]
     assert active["max"] == 2
     assert [o.result for o in outcomes] == ["write_file:a", "write_file:b"]
+
+
+@pytest.mark.asyncio
+async def test_round_runs_independent_commands_together(graph_deps):
+    g = _graph(graph_deps)
+    active = {"now": 0, "max": 0}
+
+    async def dispatch_tool(name, args, **kw):
+        active["now"] += 1
+        active["max"] = max(active["max"], active["now"])
+        await asyncio.sleep(0.1)
+        active["now"] -= 1
+        return f"{name}:{args['command']}"
+
+    g.dispatch_tool = dispatch_tool
+    calls = [tool_call("shell_bash", {"command": "./bin/a_test"}, "1"),
+             tool_call("shell_bash", {"command": "./bin/b_test"}, "2"),
+             tool_call("shell_bash", {"command": "./bin/c_test"}, "3")]
+    outcomes: list[ToolCallOutcome] = []
+    [ev async for ev in g.run_tool_round(calls, outcomes, persist=False)]
+    assert active["max"] == 3
+    assert [o.result for o in outcomes] == ["shell_bash:./bin/a_test", "shell_bash:./bin/b_test",
+                                            "shell_bash:./bin/c_test"]
+
+
+@pytest.mark.asyncio
+async def test_serial_test_rounds_get_the_nudge_once(graph_deps):
+    from acai.tasks.parallel import NUDGE_TEXT
+
+    g = _graph(graph_deps)
+
+    async def dispatch_tool(name, args, **kw):
+        return "ok"
+
+    g.dispatch_tool = dispatch_tool
+    one = lambda i: ("", [tool_call("shell_bash", {"command": f"./bin/t{i}_test"}, str(i))])
+    replies = [one(i) for i in range(4)] + [("all done", [])]
+    _streaming_llm(g, replies, gap=0)
+    result = ToolLoopResult()
+    [ev async for ev in g.tool_loop({"messages": []}, result=result, persist=False)]
+    notes = [m for m in result.added if m.get("role") == "user"
+             and m.get("content", "").startswith(NUDGE_TEXT[:20])]
+    assert len(notes) == 1, [(m.get("role"), str(m.get("content"))[:60]) for m in result.added]
 
 
 def _streaming_llm(graph, replies, gap=0.2):

@@ -35,6 +35,14 @@ one call that gets everything you need beats five small ones:
 - Edits: ``filesystem_edit_file`` takes several ``edits`` for one file, applied
   together; ``filesystem_apply_patch`` changes several files in one call. A
   failed edit shows the closest lines: fix ``old_string`` from them.
+- Commands run at the same time when you send them as separate calls in the
+  same reply: two test programs, a test and a search, a build and a read. Only
+  calls that change files (edits, ``sed -i``, heredocs, ``cp``) run alone, in
+  order. Never send one independent command per reply.
+- ``shell_bash(command, background=true)`` starts a long run (full test suite,
+  full build) and returns at once: keep reading or editing while it runs. Your
+  next shell call says when it ended; ``shell_wait(job)`` gives its output. Use
+  it instead of ``&`` + ``sleep``.
 - ``code_build`` lists every compiler error at once (file, line, message): fix
   them all before building again. ``code_run_tests`` reports failed tests and,
   on a crash, the gdb backtrace with file:line: read it before adding prints.
