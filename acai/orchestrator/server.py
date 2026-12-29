@@ -871,17 +871,23 @@ def create_router(config: AcaiConfig | None = None,
             why = "LLM unavailable" if final.get("infrastructure") else "run failed"
             raise RuntimeError(f"{why} ({task_id})")
 
-    def _distill_in_background(task_id: str, messages: list[dict], **kw) -> None:
-        """Fold a finished run into the ticket's context (acai.tracker.context)
-        in a thread: the model call takes a minute and must not hold the run."""
-        def go():
-            try:
-                from acai.provider.registry import create_llm
-                tracker_service.distill_run(task_id, create_llm(config.active_provider()),
-                                            messages, **kw)
-            except Exception:
-                log.exception("context distillation of %s failed", task_id)
-        threading.Thread(target=go, name=f"distill-{task_id[:8]}", daemon=True).start()
+    # Finished runs are folded into the ticket's context (acai.tracker.context) by
+    # one background worker, in run order; a run whose model call fails (server
+    # down) stays pending in the ticket and is retried (acai.tracker.context_updater)
+    from acai.tracker.context_updater import ContextUpdater
+
+    def _context_llm():
+        from acai.provider.registry import create_llm
+        return create_llm(config.active_provider())
+
+    context_updater = ContextUpdater(tracker_service, chat, _context_llm)
+    context_updater.start()
+
+    def _distill_in_background(task_id: str, messages: list[dict], *, run: int,
+                               role: str = "", end_state: str = "") -> None:
+        """Queue a finished run (saved as conv_<run>.json) for the ticket's context;
+        the model call takes a minute and must not hold the run."""
+        context_updater.submit(task_id, run, role=role, end_state=end_state)
 
     def _prepare_task_run(task_id: str, requeue_on_cancel: bool = False):
         """Set up a task run: a JSONResponse (refused) or ``(events, conv_id)``,

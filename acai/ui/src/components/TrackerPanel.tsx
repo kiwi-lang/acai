@@ -94,7 +94,9 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
     const notes = view?.notes || [];
     // from the second latest message (plan, review, run summary...: any note but
     // a state move) on; `older` more entries on demand
-    const messageIdx = notes.flatMap((n, i) => (n.kind === 'transition' ? [] : [i]));
+    // state moves and context updates are one-line timeline entries, not messages
+    const isLine = (n: { kind: string }) => n.kind === 'transition' || n.kind === 'context';
+    const messageIdx = notes.flatMap((n, i) => (isLine(n) ? [] : [i]));
     const windowStart = messageIdx.length >= 2 ? messageIdx[messageIdx.length - 2] : (messageIdx[0] ?? 0);
     const firstShown = Math.max(0, windowStart - older);
     const shownNotes = notes.slice(firstShown);
@@ -102,7 +104,7 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
     const pinned = (() => {
         for (let i = firstShown - 1; i >= 0; i--) {
             const n = notes[i];
-            if (n.kind !== 'transition' && noteFlag(n.body)) return n;
+            if (!isLine(n) && noteFlag(n.body)) return n;
         }
         return null;
     })();
@@ -277,7 +279,7 @@ const TrackerPanel = ({ task, project, workflow, onRunRole, onWatch }: {
                     </Button>
                 )}
                 <VStack align="stretch" gap={2}>
-                    {[...(pinned ? [pinned] : []), ...shownNotes].map(n => n.kind === 'transition' ? (
+                    {[...(pinned ? [pinned] : []), ...shownNotes].map(n => isLine(n) ? (
                         <Text key={n.id} fontSize="2xs" color="var(--text-muted)">
                             {new Date(n.created_at + (n.created_at.includes('+') ? '' : 'Z')).toLocaleString()} · {n.author || '?'} · {n.body}
                         </Text>
