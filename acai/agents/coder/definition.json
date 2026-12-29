@@ -8,7 +8,7 @@
   "output_format": "messages",
   "model_overrides": {
     "temperature": 0.7,
-    "max_tokens": 4096
+    "max_tokens": 32768
   },
   "system_template": "system.j2",
   "context_sources": [],
