@@ -27,6 +27,15 @@ Actions (``action:``):
     ``TrackerService.split``).  When every child is finished (its pull
     request merged, or done with nothing to merge): ``next``.  A child sent
     to the error state: ``fail`` (a person looks), once.
+
+Base sync (every ``SYNC_EVERY`` seconds, :meth:`SoftwareRoles.sync_bases`)
+    Not a role: for every project with a branch role, fetch the forge and
+    fast-forward the base branch, then bring each open pull request nobody is
+    working on up to date with it, so branches never drift far from master.
+    A clean merge is made by ACAI (no model) and pushed; a ticket waiting for
+    the reviewer goes back through the CI gate first.  A conflict sends the
+    ticket to the solver right away (the conflicts role's ``fail`` state),
+    instead of after the review.
 """
 
 from __future__ import annotations
@@ -44,6 +53,8 @@ AUTHOR = "acai-software"
 NO_CHECKS_AFTER = 10 * 60
 #: how often one ticket is looked at (gh calls)
 POLL = 60.0
+#: how often the base sync runs (seconds)
+SYNC_EVERY = 15 * 60
 
 
 def _since(service, task_id: str, state: str) -> float:
@@ -67,10 +78,12 @@ def _since(service, task_id: str, state: str) -> float:
 class SoftwareRoles:
     """Plays the ``runner: software`` roles of every project (``auto: false`` turns one off)."""
 
-    def __init__(self, service, *, poll: float = POLL):
+    def __init__(self, service, *, poll: float = POLL, sync_every: float = SYNC_EVERY):
         self.service = service
         self.poll = poll
+        self.sync_every = sync_every
         self._last: dict[str, float] = {}       # task id -> last look
+        self._synced = 0.0                      # last base sync
 
     def roles(self) -> list[tuple[str, object, object]]:
         """(project, workflow, role) of every software role to play.  Projects
@@ -110,7 +123,102 @@ class SoftwareRoles:
                     continue
                 if move:
                     moves.append(move)
+        if self.sync_every and now - self._synced >= self.sync_every:
+            self._synced = now
+            moves.extend(self.sync_bases())
         return moves
+
+    # ------------------------------------------------------------------
+    # Base sync
+    # ------------------------------------------------------------------
+
+    def sync_bases(self) -> list[dict]:
+        """One base sync of every project (blocking).  Returns what it did."""
+        out = []
+        for p in self.service.projects.list():
+            try:
+                wf = self.service.workflow(p.name)
+            except Exception:
+                continue
+            if not any(r.git == "branch" and r.publish != "none" for r in wf.roles.values()):
+                continue
+            try:
+                out.extend(self._sync_project(p.name, wf))
+            except Exception:
+                log.exception("base sync of %s failed", p.name)
+        return out
+
+    @staticmethod
+    def _idle_states(wf) -> set[str]:
+        """States whose tickets wait with an open PR and nobody on them: not a
+        state a model or a person works in, not the CI gate (a push there would
+        race the checks it waits for), not the error or split states."""
+        busy = {r.working for r in wf.roles.values() if r.runner in ("acai", "external")}
+        busy |= {s for r in wf.roles.values() if r.action == "ci" for s in r.takes}
+        busy |= {wf.error_state, wf.split_state()}
+        return {s for s in wf.states if s not in busy}
+
+    def _sync_project(self, project: str, wf) -> list[dict]:
+        svc = self.service
+        repo = svc.project_path(project)
+        base = svc.base_branch(project, wf)
+        with svc._git_lock:
+            forge.sync_base(repo, base)
+        try:
+            svc.sync_prs(project, max_age=0)
+        except Exception:
+            log.exception("base sync: PR sync of %s failed", project)
+        idle = self._idle_states(wf)
+        ci_role = next((r for r in wf.roles.values() if r.action == "ci" and r.takes), None)
+        conflicts = next((r for r in wf.roles.values() if r.action == "conflicts"), None)
+        fail = (conflicts.fail if conflicts and conflicts.fail else "") or next(
+            (r.fail for r in wf.roles.values() if r.action == "ci" and r.fail), "") or wf.error_state
+        solver_takes = {s for r in wf.roles.values()
+                        if r.runner == "acai" and r.git == "branch" for s in r.takes}
+        done = []
+        for t in svc.queue.list(project=project):
+            ext = t.ext or {}
+            branch = ext.get("branch")
+            if (not branch or ext.get("archived") or ext.get("pr_state") != "OPEN"
+                    or t.status not in idle):
+                continue
+            try:
+                with svc._git_lock:
+                    forge.sync_branch(repo, branch)        # the forge's own new commits first
+                    res = forge.merge_into(repo, branch, f"origin/{base}",
+                                           f"Merge {base} into {branch} (base sync by ACAI)")
+                    if res["merged"]:
+                        forge.push_branch(repo, branch)
+            except forge.BranchConflict as exc:
+                if t.status in solver_takes:
+                    continue          # the solver's next run merges the base and resolves it
+                files = "\n".join(f"- {f}" for f in exc.files[:30]) or "- (see git merge-tree)"
+                svc.transition(t.id, to=fail, author=f"{AUTHOR}:sync", comment=(
+                    f"{base} moved and no longer merges into this branch. Conflicting files:\n"
+                    f"{files}\n\nACAI merges {base} into the branch when the next run starts "
+                    "and leaves the conflict markers in these files: resolve each one keeping "
+                    f"what both sides meant (do not drop {base}'s changes), build, run the "
+                    "tests, and finish. Change nothing else."))
+                log.info("base sync: %s conflicts with %s -> %s", t.id, base, fail)
+                done.append({"task": t.id, "action": "sync", "to": fail, "conflict": exc.files})
+                continue
+            except Exception as exc:
+                log.warning("base sync of %s (%s) failed: %s", t.id, branch, exc)
+                continue
+            if not res["merged"]:
+                continue
+            svc.queue.add_note(t.id, f"ACAI merged {base} into the branch ({res['head']}) and "
+                               "pushed it, to keep it close to the base (base sync).",
+                               author=f"{AUTHOR}:sync", kind="publish", data=res)
+            move = {"task": t.id, "action": "sync", "head": res["head"]}
+            if ci_role is not None and ci_role.next == t.status:
+                # waiting for the reviewer: the new commit goes through the CI gate first
+                svc.transition(t.id, to=ci_role.takes[0], author=f"{AUTHOR}:sync",
+                               comment=f"merged {base} into the branch: CI runs again before "
+                                       "the review")
+                move["to"] = ci_role.takes[0]
+            done.append(move)
+        return done
 
     # ------------------------------------------------------------------
 

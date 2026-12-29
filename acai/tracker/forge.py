@@ -95,14 +95,28 @@ def sync_branch(repo: str, branch: str, remote: str = "origin") -> dict:
     theirs = git(repo, "rev-parse", tracking)
     if _rc(["git", "merge-base", "--is-ancestor", theirs, local], repo).returncode == 0:
         return {"remote": True, "merged": False}        # nothing new on the forge
+    res = merge_into(repo, branch, theirs, f"Merge {remote}/{branch} into {branch}", local=local)
+    return {"remote": True, **res}
+
+
+def merge_into(repo: str, branch: str, theirs: str, message: str, *, local: str = "") -> dict:
+    """Merge the commit *theirs* into the local *branch* without a working
+    tree (``git merge-tree``): the project repo's checkout is never touched.
+    Returns ``{"merged": bool, "fast_forward": bool, "head": sha8}``
+    (``merged`` False: *branch* already contains it); raises
+    :class:`BranchConflict` when the two sides do not merge cleanly (nothing
+    is changed then)."""
+    local = local or git(repo, "rev-parse", f"refs/heads/{branch}")
+    theirs = git(repo, "rev-parse", theirs)
+    if _rc(["git", "merge-base", "--is-ancestor", theirs, local], repo).returncode == 0:
+        return {"merged": False, "fast_forward": False, "head": local[:8]}
     checked_out = f"branch refs/heads/{branch}" in git(repo, "worktree", "list", "--porcelain",
                                                        check=False).splitlines()
     if checked_out:
-        raise ForgeError(f"the forge's {branch} has new commits and the branch is checked "
-                         f"out in {repo}: merge {tracking} there by hand")
+        raise ForgeError(f"{branch} is checked out in {repo}: merge {theirs[:8]} there by hand")
     if _rc(["git", "merge-base", "--is-ancestor", local, theirs], repo).returncode == 0:
         git(repo, "update-ref", f"refs/heads/{branch}", theirs, local)
-        return {"remote": True, "merged": True, "fast_forward": True, "head": theirs[:8]}
+        return {"merged": True, "fast_forward": True, "head": theirs[:8]}
     res = _rc(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
                local, theirs], repo)
     lines = res.stdout.splitlines()
@@ -117,13 +131,13 @@ def sync_branch(repo: str, branch: str, remote: str = "origin") -> dict:
     if not git(repo, "config", "user.email", check=False):
         env.setdefault("GIT_AUTHOR_EMAIL", "tracker@acai.local")
         env.setdefault("GIT_COMMITTER_EMAIL", "tracker@acai.local")
-    res = _rc(["git", "commit-tree", lines[0], "-p", local, "-p", theirs,
-               "-m", f"Merge {remote}/{branch} into {branch}"], repo, env=env)
+    res = _rc(["git", "commit-tree", lines[0], "-p", local, "-p", theirs, "-m", message],
+              repo, env=env)
     if res.returncode != 0:
         raise ForgeError(f"git commit-tree failed: {res.stderr.strip()}")
     merge = res.stdout.strip()
     git(repo, "update-ref", f"refs/heads/{branch}", merge, local)
-    return {"remote": True, "merged": True, "fast_forward": False, "head": merge[:8]}
+    return {"merged": True, "fast_forward": False, "head": merge[:8]}
 
 
 def push_branch(repo: str, branch: str, remote: str = "origin") -> None:

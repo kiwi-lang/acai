@@ -63,22 +63,39 @@ def merge_base(clone: str, base: str) -> dict:
         if done["error"]:
             return {"merged": False, "conflicts": [], "error": done["error"]}
         wip = done["commit"]
+    extra: dict = {"wip": wip} if wip else {}
+    # the project repo's copy of the branch may be ahead of this reused clone:
+    # ACAI merged the base into it between runs (base sync), or the forge's
+    # "Update branch" came in on a publish. Take it first, or the push that
+    # ends the run is refused and the run's work never reaches the PR.
+    branch = _git(clone, "branch", "--show-current").stdout.strip()
+    if branch and _git(clone, "fetch", "--quiet", "origin", branch, timeout=300).returncode == 0 \
+            and _git(clone, "merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD").returncode != 0:
+        up = _git(clone, "merge", "--no-edit", "-m",
+                  f"Merge the project's copy of {branch} (by ACAI)", "FETCH_HEAD")
+        if up.returncode != 0:
+            files = unmerged(clone)
+            if files:
+                return {"merged": False, "conflicts": files, "error": "", **extra}
+            _git(clone, "merge", "--abort")
+            return {"merged": False, "conflicts": [], "error":
+                    f"git merge origin/{branch}: {(up.stderr or up.stdout).strip()[:500]}", **extra}
+        extra["synced"] = _git(clone, "rev-parse", "--short", "HEAD").stdout.strip()
     fetch = _git(clone, "fetch", "--quiet", "origin", base, timeout=300)
     if fetch.returncode != 0:
         return {"merged": False, "conflicts": [], "error": f"git fetch: {fetch.stderr.strip()}",
-                **({"wip": wip} if wip else {})}
+                **extra}
     ref = f"origin/{base}"
     if _git(clone, "merge-base", "--is-ancestor", ref, "HEAD").returncode == 0:
-        # already contains it
-        return {"merged": False, "conflicts": [], "error": "", **({"wip": wip} if wip else {})}
+        return {"merged": False, "conflicts": [], "error": "", **extra}     # already contains it
     res = _git(clone, "merge", "--no-edit", "--no-ff", "-m",
                f"Merge {base} into the ticket branch (by ACAI)", ref)
     if res.returncode == 0:
         head = _git(clone, "rev-parse", "--short", "HEAD").stdout.strip()
-        return {"merged": True, "conflicts": [], "error": "", "head": head, "wip": wip}
+        return {"merged": True, "conflicts": [], "error": "", "head": head, **extra}
     files = unmerged(clone)
     if files:
-        return {"merged": False, "conflicts": files, "error": ""}
+        return {"merged": False, "conflicts": files, "error": "", **extra}
     _git(clone, "merge", "--abort")
     return {"merged": False, "conflicts": [],
             "error": f"git merge {ref}: {(res.stderr or res.stdout).strip()[:500]}"}

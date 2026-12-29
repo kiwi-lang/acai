@@ -1023,6 +1023,10 @@ def create_router(config: AcaiConfig | None = None,
                 queue.add_note(task_id, "ACAI committed the work an interrupted run left "
                                f"uncommitted ({merged['wip']}) before this run.",
                                author="acai", kind="comment")
+            if merged.get("synced"):
+                queue.add_note(task_id, "ACAI brought the project's newer copy of the branch "
+                               f"into the run's clone ({merged['synced']}) before this run.",
+                               author="acai", kind="comment")
             if merged.get("merged"):
                 queue.add_note(task_id, f"ACAI merged {_base} into the branch "
                                f"({merged.get('head', '')}) before the run.",
