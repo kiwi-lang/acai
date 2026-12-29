@@ -9,21 +9,38 @@ Make your own workflow tailored to your work
 
 ## Install
 
-One-liner (installs to `/opt/acai`, creates a venv, installs `acai-swarm`, and sets up `systemd`; see [`install.sh`](install.sh) for flags and behaviour):
+One-liner, as your user (no sudo): installs [uv](https://astral.sh/uv) when missing, then
+`uv tool install acai-swarm`, runs the server as a systemd **user** service and keeps it up to
+date with a daily timer:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/kiwi-lang/acai/main/install.sh | bash
+curl -LsSf https://raw.githubusercontent.com/kiwi-lang/acai/main/install.sh | bash
+# options: --host 0.0.0.0 --port 5050 --workspace ~/acai/workspace --extras models,memory
+#          --on-calendar hourly --no-auto-update --source DIR (editable checkout) --uninstall
 ```
 
-**From source** (same layout under `/opt/acai`, but clones `https://github.com/kiwi-lang/acai.git` into `/opt/acai/.source` when needed, then syncs that tree to `origin` with `git fetch` + `reset --hard` and installs instead of PyPI):
+Safe to re-run: it upgrades acai and rewrites the units, and keeps the workspace.
 
-```bash
-curl -sSL https://raw.githubusercontent.com/kiwi-lang/acai/main/install.sh | bash -s -- --from-source
-```
+| Command | What it does |
+|---|---|
+| `acai service status` | versions (running, installed, PyPI), units, next update |
+| `acai service update` | upgrade now (`--check`: only report) |
+| `acai service serve` | write / restart `~/.config/systemd/user/acai.service` |
+| `acai service auto-update` | the `acai-update.timer` (`--on-calendar`, `--uninstall`) |
+| `journalctl --user -u acai -f` | server logs (`-u acai-update`: update logs) |
 
-Use a different fork or branch via `ACAI_SOURCE_CLONE_URL` (see [`install.sh`](install.sh) `--help`).
+**Updates.** When a release is published to PyPI (push a `v*` tag: `.github/workflows/publish.yml`),
+the timer runs `acai service update`, which upgrades with the tool that installed acai
+(`uv tool upgrade acai-swarm`, or pip in a virtual environment). It then asks the server to
+restart through `POST /agent/tracker/restart`: no new ticket run starts, and the server exits
+with code 42 once the runs in flight are done, so systemd starts the new version.
+An editable install (`--source DIR`) is never upgraded from PyPI. `acai service update` runs
+`git pull --ff-only` on the checkout and rebuilds the UI when it changed. It does nothing when
+the checkout has local changes or commits of its own, or its branch has no upstream.
 
-If you already have this repository checked out, run `bash install.sh --from-source` from that tree (or set `ACAI_SOURCE_ROOT` / `--source-root`). Otherwise the one-liner above clones into `/opt/acai/.source` when needed.
+Moving from the former installer (system unit `/etc/systemd/system/acai.service`, run with sudo):
+stop it with `sudo systemctl disable --now acai`, then run the installer with
+`--workspace /opt/acai/workspace` to keep the data.
 
 ## Architecture overview
 
