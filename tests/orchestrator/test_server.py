@@ -1039,6 +1039,38 @@ class TestRunTask:
             assert "event: message" in resp.text
             assert "event: task_status" in resp.text
 
+    def test_run_stopped_for_a_restart_keeps_its_conversation(self, client, server_app):
+        """RunInterrupted (acai/tasks/interrupt.py): the conversation and its checkpoint
+        stay for the next run to resume; nothing is saved or deleted."""
+        from acai.tasks.interrupt import RunInterrupted
+
+        t = _make_task(status=TaskStatus.READY, project="proj")
+        server_app["queue"].get.return_value = t
+        server_app["config"].active_provider.return_value = MagicMock(name="prov")
+        server_app["chat"].task_history.return_value = []
+        server_app["chat"].read.return_value = [{"role": "user", "content": "go"}]
+
+        mock_worker = MagicMock()
+        mock_worker.url = "http://localhost:8080"
+        async_ctx = MagicMock()
+        async_ctx.__aenter__ = AsyncMock(return_value=mock_worker)
+        async_ctx.__aexit__ = AsyncMock(return_value=False)
+        server_app["lb"].acquire.return_value = async_ctx
+
+        async def _fake_run(work):
+            yield {"event_type": "message", "data": {"text": "working"}}
+            raise RunInterrupted("ephemeral-task-t001", 7)
+
+        mock_graph = MagicMock()
+        mock_graph.run = _fake_run
+
+        with patch("acai.orchestrator.server.get_graph", return_value=mock_graph):
+            resp = client.post("/agent/tasks/t001/run")
+        assert resp.status_code == 200
+        assert '"interrupted"' in resp.text and "tool round 7" in resp.text
+        server_app["chat"].delete.assert_not_called()
+        server_app["chat"].save_task_conversation.assert_not_called()
+
     def test_run_task_retry(self, client, server_app):
         t = _make_task(status=TaskStatus.FAILED, project="")
         server_app["queue"].get.return_value = t

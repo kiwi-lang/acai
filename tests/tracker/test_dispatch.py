@@ -217,7 +217,7 @@ def test_two_runs_per_role(env):  # noqa: F811
 
 
 def test_restart_waits_for_the_runs_in_flight(env):  # noqa: F811
-    """A restart drains: no new run starts, the running one ends, then the server exits."""
+    """A restart with wait=run drains: no new run starts, the running one ends, then the server exits."""
     svc, _, _ = env
     _auto(svc)
     a = svc.create("p", "a", priority=5)
@@ -232,7 +232,7 @@ def test_restart_waits_for_the_runs_in_flight(env):  # noqa: F811
     async def go():
         d = Dispatcher(svc, run_ticket)
         assert await d.tick() == 1
-        d.restart_when_idle(lambda: exited.append(time.time()))
+        d.restart_when_idle(lambda: exited.append(time.time()), at_round=False)
         await asyncio.sleep(0.05)
         assert d.draining and not exited          # the run is still going
         assert await d.tick() == 0                # and nothing new starts
@@ -262,3 +262,66 @@ def test_cancel_restart_resumes_dispatch(env):  # noqa: F811
         await asyncio.gather(*d._tasks.values())
 
     asyncio.run(go())
+
+
+def test_restart_stops_runs_at_their_next_round(env):  # noqa: F811
+    """The default restart asks the runs to stop at a round boundary; they end, the server exits."""
+    from acai.tasks import interrupt
+
+    svc, _, _ = env
+    _auto(svc)
+    svc.create("p", "a")
+    exited: list[float] = []
+    seen: list[bool] = []
+
+    async def run_ticket(tid):
+        while not interrupt.requested():          # a tool loop reaching its next round
+            await asyncio.sleep(0.01)
+        seen.append(True)
+        await asyncio.to_thread(svc.release, tid, author="x", reason="restart")
+
+    async def go():
+        d = Dispatcher(svc, run_ticket)
+        assert await d.tick() == 1
+        d.restart_when_idle(lambda: exited.append(time.time()))
+        await asyncio.wait_for(d._drain, 10)
+        return d
+
+    d = asyncio.run(go())
+    assert seen and exited and not d.runs and d.draining
+    assert not interrupt.requested()              # cleared once the runs stopped
+
+
+def test_stop_runs_cancels_a_run_stuck_in_its_round(env):  # noqa: F811
+    from acai.tasks import interrupt
+
+    svc, _, _ = env
+    _auto(svc)
+    svc.create("p", "a")
+    cancelled: list[bool] = []
+
+    async def run_ticket(tid):
+        try:
+            await asyncio.sleep(60)               # a long tool call
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    async def go():
+        d = Dispatcher(svc, run_ticket)
+        assert await d.tick() == 1
+        assert await d.stop_runs(timeout=0.2) is False
+        return d
+
+    d = asyncio.run(go())
+    assert cancelled and not d.runs and not interrupt.requested()
+
+
+def test_cancel_restart_clears_the_stop(env):  # noqa: F811
+    from acai.tasks import interrupt
+
+    svc, _, _ = env
+    interrupt.request_stop()
+    d = Dispatcher(svc, lambda tid: None)
+    d.draining = True
+    assert d.cancel_restart() and not interrupt.requested()

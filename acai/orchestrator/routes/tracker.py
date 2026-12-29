@@ -53,19 +53,24 @@ def create_tracker_router(service: TrackerService, task_json, chat=None,
         return {"enabled": dispatcher._main is not None, **dispatcher.status()}
 
     @router.post("/restart")
-    async def restart_server(now: bool = False, timeout: float = 0):
-        """Restart the server once the ticket runs in flight are done (``now``: at once).
+    async def restart_server(now: bool = False, timeout: float = 0, wait: str = "round"):
+        """Restart the server without losing the ticket runs in flight.
 
-        New runs stop at once; the server then exits with the restart code and
-        systemd starts it again (``Restart=on-failure`` + ``RestartForceExitStatus``).
-        ``timeout`` (s, 0 = none) bounds the wait. ``DELETE /tracker/restart`` cancels it.
+        New runs stop at once. ``wait=round`` (default): each run stops at its next
+        tool round, with its checkpoint saved, and resumes after the restart; runs
+        still in a round after ``timeout`` s (0: ``tracker.restart_timeout``, 600)
+        are cancelled and resume from their previous round. ``wait=run``: wait for
+        the runs to end (``timeout`` s, 0 = no limit). ``now``: exit at once (runs
+        resume from their last checkpoint). The server then exits with the restart
+        code and systemd starts it again (``Restart=on-failure`` +
+        ``RestartForceExitStatus``). ``DELETE /tracker/restart`` cancels it.
         """
         from acai.orchestrator.updater import restart_service
         if dispatcher is None or now or not dispatcher.runs:
             import asyncio as _aio
             _aio.get_running_loop().call_later(0.5, restart_service)
             return {"restarting": True, "waiting_for": []}
-        dispatcher.restart_when_idle(restart_service, timeout)
+        dispatcher.restart_when_idle(restart_service, timeout, at_round=(wait != "run"))
         return {"restarting": True, "waiting_for": list(dispatcher.runs.values())}
 
     @router.delete("/restart")

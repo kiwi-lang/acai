@@ -189,23 +189,67 @@ class Dispatcher:
             await asyncio.wait(list(self._tasks.values()), timeout=5)
         return True
 
-    def restart_when_idle(self, exit_fn, timeout: float = 0) -> None:
-        """Drain, then call *exit_fn* (the server exits for systemd to restart it)."""
+    async def stop_runs(self, timeout: float = 0) -> bool:
+        """Stop every run at its next tool round, for a restart that loses nothing.
+
+        New runs stop at once; each run in flight stops right after its next
+        checkpoint and gives its ticket back, and the next run of that ticket
+        resumes there (:mod:`acai.tasks.interrupt`). Runs still going after
+        *timeout* s (0: ``tracker.restart_timeout``, default 600) are cancelled:
+        they keep their last checkpoint and lose the round in progress.
+        True when every run stopped at a round boundary.
+        """
+        from acai.orchestrator.config import option
+        from acai.tasks import interrupt
+
+        timeout = timeout or option("tracker.restart_timeout", float, 600.0) or 600.0
+        self.draining = True
+        interrupt.request_stop()
+        if self.runs:
+            log.warning("dispatch: stopping %d run(s) at their next tool round (%.0fs at most)",
+                        len(self.runs), timeout)
+        try:
+            done = await self.drain(timeout)
+            if not done:
+                left = [t for t in self._tasks.values() if not t.done()]
+                log.warning("dispatch: %d run(s) still in a tool round after %.0fs: cancelled",
+                            len(left), timeout)
+                for t in left:
+                    t.cancel()
+                await asyncio.gather(*left, return_exceptions=True)
+        finally:
+            interrupt.clear()       # no run left to stop; draining keeps new ones out
+        return done
+
+    def restart_when_idle(self, exit_fn, timeout: float = 0, *, at_round: bool = True) -> None:
+        """Stop the runs, then call *exit_fn* (the server exits for systemd to restart it).
+
+        *at_round* (default): stop each run at its next tool round, it resumes after
+        the restart (:meth:`stop_runs`); else wait for the runs to end (*timeout*
+        s, 0 = no limit)."""
         if self._drain is not None and not self._drain.done():
             return
 
         async def go():
-            done = await self.drain(timeout)
-            log.warning("dispatch: drained (%s), restarting", "idle" if done else "timeout")
+            if at_round:
+                done = await self.stop_runs(timeout)
+                how = "at a round boundary" if done else "some cancelled"
+            else:
+                done = await self.drain(timeout)
+                how = "idle" if done else "timeout"
+            log.warning("dispatch: runs stopped (%s), restarting", how)
             exit_fn()
 
         self._drain = asyncio.ensure_future(go())
 
     def cancel_restart(self) -> bool:
+        from acai.tasks import interrupt
+
         was = self.draining
         if self._drain is not None:
             self._drain.cancel()
             self._drain = None
+        interrupt.clear()
         self.draining = False
         self.wake()
         return was

@@ -873,7 +873,8 @@ def create_router(config: AcaiConfig | None = None,
             if isinstance(ev_, dict) and ev_.get("event_type") == "task_status":
                 final = ev_.get("data") or {}
         # a failed or released run raises: the dispatcher then pauses the role
-        # instead of claiming the next ticket into the same failure
+        # instead of claiming the next ticket into the same failure; an
+        # interrupted one (a restart) resumes after it
         if final.get("status") in ("failed", "released"):
             why = "LLM unavailable" if final.get("infrastructure") else "run failed"
             raise RuntimeError(f"{why} ({task_id})")
@@ -1085,6 +1086,15 @@ def create_router(config: AcaiConfig | None = None,
             "from_state": _claim.get("claimed_from", "") or task.status,
             "started_at": datetime.now(timezone.utc).isoformat(),
         }
+        if track_role is not None:
+            # the conversation a stopped run kept is resumed by the same role only:
+            # one another role left (the ticket moved on meanwhile) is dropped
+            left_by = _claim.get("run_role", "")
+            if left_by and left_by != track_role.name and chat.load_checkpoint(conv_id) is not None:
+                chat.delete(conv_id)
+                log.info("dropped the %s run kept for %s: a %s run starts", left_by, task_id,
+                         track_role.name)
+            queue.merge_ext(task_id, run_role=track_role.name)
         queue.update(task_id, conversation=conv_id)
         chat.append(conv_id, {"role": "user", "content": message})
 
@@ -1232,6 +1242,10 @@ def create_router(config: AcaiConfig | None = None,
                 "task_id": task_id, "conversation": conv_id,
                 "status": "in_progress", "retry": is_retry,
             })
+            from acai.tasks.interrupt import RunInterrupted
+            # the conversation and its checkpoint stay for the next run to resume
+            # (a restart or a lost LLM stopped this one): not saved, not deleted
+            keep_for_resume = False
             try:
                 try:
                     async with transport.conversation_turn(conv_id), lb.acquire() as worker:
@@ -1345,10 +1359,31 @@ def create_router(config: AcaiConfig | None = None,
                     _fail(task_id, "No worker available (timeout)")
                     yield ev("error", {"message": "No worker available (timeout waiting for a free worker)."})
                     yield ev("task_status", {"task_id": task_id, "status": "failed"})
+                except RunInterrupted as exc:
+                    # a restart is waiting (acai/tasks/interrupt.py): the run stopped at
+                    # a tool round with its checkpoint saved; the ticket goes back and
+                    # its next run resumes there
+                    keep_for_resume = True
+                    log.info("task run of %s stopped for a restart at tool round %d",
+                             task_id, exc.tool_round)
+                    audit.record("error", phase="server", error=f"interrupted: {exc}")
+                    if track_role is not None:
+                        try:
+                            tracker_service.release(
+                                task_id, author="acai-dispatch",
+                                reason=(f"the server restarts: the run resumes at tool round "
+                                        f"{exc.tool_round}"))
+                        except Exception:
+                            log.exception("release of %s failed", task_id)
+                    yield ev("info", {"message": f"stopped for a restart at tool round "
+                                                 f"{exc.tool_round}; the next run resumes here"})
+                    yield ev("task_status", {"task_id": task_id, "status": "interrupted"})
                 except asyncio.CancelledError:
                     if requeue_on_cancel and track_role is not None:
                         # server shutdown under a dispatcher run: keep the
-                        # partial work on the branch, give the ticket back
+                        # partial work on the branch, give the ticket back;
+                        # the next run resumes from the last checkpoint
+                        keep_for_resume = True
                         audit.record("error", phase="server", error="cancelled (shutdown)")
                         if track_role.git == "branch" and clone_path != project_path:
                             _commit_and_push(
@@ -1374,6 +1409,7 @@ def create_router(config: AcaiConfig | None = None,
                     # fault. Keep the partial work, give the ticket back
                     # (the dispatcher pauses the role on this event).
                     log.warning("task run of %s lost its LLM: %s", task_id, exc)
+                    keep_for_resume = True       # the next run resumes from the last checkpoint
                     audit.record("error", phase="server", error=f"infrastructure: {exc}")
                     if track_role.git == "branch" and clone_path != project_path:
                         _commit_and_push(
@@ -1405,8 +1441,10 @@ def create_router(config: AcaiConfig | None = None,
                 # Persist the ephemeral conversation to conv_N.json
                 # in the task dir and clean up the tmp directory.
                 try:
-                    final_messages = chat.read(conv_id)
-                    if final_messages and project_name:
+                    final_messages = [] if keep_for_resume else chat.read(conv_id)
+                    if keep_for_resume:
+                        log.info("kept the conversation of %s for its next run to resume", task_id)
+                    elif final_messages and project_name:
                         _after = queue.get(task_id)
                         saved = chat.save_task_conversation(
                             project_name, task_id, final_messages,
@@ -1421,7 +1459,8 @@ def create_router(config: AcaiConfig | None = None,
                                 run=len(chat.task_history(project_name, task_id)),
                                 role=track_role.name,
                                 end_state=_after.status if _after else "")
-                    chat.delete(conv_id)
+                    if not keep_for_resume:
+                        chat.delete(conv_id)
                 except Exception:
                     log.warning("failed to persist task conversation for %s", task_id, exc_info=True)
                 audit.finalize()
@@ -2031,6 +2070,21 @@ def routes(app, config: AcaiConfig | None = None, prefix: str = "/agent",
                 settings = _json.load(f)
             if settings.get("auto_update"):
                 updater.start_update_loop(settings.get("update_interval_hours", 24))
+
+    @app.on_event("shutdown")
+    async def _stop_ticket_runs():
+        """SIGTERM (systemctl stop/restart): ticket runs stop at their next tool round and
+        resume after the restart (Dispatcher.stop_runs); the unit's TimeoutStopSec must
+        cover tracker.restart_timeout."""
+        _dispatch = getattr(router, "tracker_dispatcher", None)
+        if _dispatch is None:
+            return
+        try:
+            if _dispatch.runs:
+                await _dispatch.stop_runs()
+            await _dispatch.stop()
+        except Exception:
+            log.exception("stopping the ticket runs failed")
 
     app.state.workspace = resolved_config.workspace
 

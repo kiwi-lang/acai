@@ -180,6 +180,9 @@ class Uber(Command):
                 host=args.host,
                 port=args.port,
                 log_level="info",
+                # open streams (UI, SSE) must not hold the shutdown: the ticket runs
+                # are stopped at a round boundary after this (server.py _stop_ticket_runs)
+                timeout_graceful_shutdown=10,
             )
 
         return 0

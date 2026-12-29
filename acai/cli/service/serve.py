@@ -34,9 +34,14 @@ def render_unit(command: list[str], env: dict[str, str], workdir: str, url: str)
         *common.env_lines(env),
         common.exec_line(command),
         "Restart=on-failure",
-        # updates and POST /tracker/restart exit 42 once the ticket runs are done
+        # updates and POST /tracker/restart exit 42 once the ticket runs stopped
         "RestartForceExitStatus=42",
         "RestartSec=3",
+        # SIGTERM to the server only: it stops the ticket runs at their next tool round
+        # (they resume after the restart) while their tools finish; then the rest goes
+        "KillMode=mixed",
+        # covers tracker.restart_timeout (600 s) + the shutdown itself
+        "TimeoutStopSec=720",
         "",
         "[Install]",
         "WantedBy=default.target",

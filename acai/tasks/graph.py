@@ -2260,6 +2260,12 @@ class TaskGraph:
                     "tool_round": _tool_round,
                     "payload": {**payload, "messages": followup},
                 })
+                # a restart is waiting: stop here, the next run resumes from this
+                # checkpoint and runs these tool calls (acai/tasks/interrupt.py)
+                from acai.tasks import interrupt
+                if interrupt.requested() and self._is_ticket_run():
+                    self.audit.record("run.interrupted", phase="tool", round=_tool_round)
+                    raise interrupt.RunInterrupted(conversation, _tool_round)
 
             hctx.tool_round = _tool_round
             round_now, base_payload = _tool_round, payload
