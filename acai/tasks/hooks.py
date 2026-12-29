@@ -597,6 +597,29 @@ def call_may_write(name: str, args: dict) -> bool:
     return False
 
 
+_VOLATILE = [
+    # shell scripts ACAI writes per call (/tmp/acai-script-x28_80jg.sh) and other temp names
+    (re.compile(r"/tmp/[\w.-]*?(?:tmp|acai|script)[\w.-]*"), "/tmp/<tmp>"),
+    # "line 3: 52229 Bus error", "[1] 52229", "pid 52229", "(pid=52229)"
+    (re.compile(r"(line \d+: )\d+(?= )"), r"\1<pid>"),
+    (re.compile(r"\b(pid|PID|process)[ =:]+\d+"), r"\1 <pid>"),
+    (re.compile(r"\b0x[0-9a-fA-F]{6,}\b"), "0x<addr>"),
+    # clock times and durations: 21:49:38(.123), "1.23 sec", "took 12ms"
+    (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"), "<time>"),
+    (re.compile(r"\b\d+(?:\.\d+)?\s*(?:sec|secs|seconds|s|ms)\b"), "<dur>"),
+]
+
+
+def stable_result(text: str) -> str:
+    """*text* without what changes on every run of the same command (temp file
+    names, process ids, addresses, clock times, durations): two runs of one
+    test script that crash the same way compare equal (lython 5957e84a ran
+    one script 400+ times, 2026-12-28; each result carried a new pid)."""
+    for rx, sub in _VOLATILE:
+        text = rx.sub(sub, text)
+    return text
+
+
 class LoopGuardHook(LoopHooks):
     """Stop an agent from repeating tool calls (doom loops).
 
@@ -614,7 +637,11 @@ class LoopGuardHook(LoopHooks):
     the loop (default 12) the guard asks the loop to stop
     (``ctx.state["loop_guard"]["stop"]``): the run ends as if it hit its
     tool-round cap, and a ticket run gets its wrap-up turn.  Calls whose
-    result changes (polling a job, waiting on a file) are never blocked.
+    result changes (polling a job, waiting on a file) are not blocked until
+    ``max_same`` (default 10) runs of the same call in one epoch: a flaky
+    test whose output flips between two results is a loop too.  Results are
+    compared without temp names, pids, addresses and times
+    (:func:`stable_result`).
 
     The tool loop adds this hook by default; ``{"name": "loop_guard",
     "enabled": false}`` in an agent's hooks turns it off.
@@ -635,11 +662,15 @@ class LoopGuardHook(LoopHooks):
         e = st["seen"].get(sig)
         return e if e is not None and e["epoch"] == st["epoch"] else None
 
+    def _over_cap(self, e: dict | None) -> bool:
+        cap = int(self.config.get("max_same", 10))
+        return cap > 0 and e is not None and e.get("runs", 0) >= cap
+
     def preview(self, ctx, call):
         st = self._state(ctx)
         block = int(self.config.get("block_after", 3))
         e = self._repeat_of(st, self.signature(call))
-        if block > 0 and e is not None and e["count"] >= block - 1:
+        if block > 0 and e is not None and e["count"] >= block - 1 or self._over_cap(e):
             return "deny"
         return "allow"
 
@@ -647,8 +678,10 @@ class LoopGuardHook(LoopHooks):
         st = self._state(ctx)
         block = int(self.config.get("block_after", 3))
         e = self._repeat_of(st, self.signature(call))
-        if block <= 0 or e is None or e["count"] < block - 1:
+        capped = self._over_cap(e)
+        if not capped and (block <= 0 or e is None or e["count"] < block - 1):
             return None
+        assert e is not None
         e["count"] += 1
         st["blocked"] += 1
         name, _ = tool_call_parts(call)
@@ -657,12 +690,19 @@ class LoopGuardHook(LoopHooks):
             st["stop"] = (f"{st['blocked']} repeated tool calls were refused (the last: {name}); "
                           "the run is looping")
         ctx.emit("warning", {"kind": "loop_detected", "tool": name, "count": e["count"],
-                             "blocked": st["blocked"],
+                             "blocked": st["blocked"], "capped": capped,
                              "message": f"{name} called {e['count']} times with the same "
                                         "arguments since the last file change; not run"})
         earlier = e["result"]
         if len(earlier) > 3000:
             earlier = earlier[:3000] + "\n[... cut: the rest is the same as before]"
+        if capped:
+            return ToolDecision.skip(
+                f"[Loop guard] Not run: you already ran {name} with these exact arguments "
+                f"{e['runs']} times since your last file change. Running it again tells you "
+                "nothing new (when its result changes between runs, it is flaky: note that "
+                "and move on). Use what you have, change something, or write your answer. "
+                f"Its last result:\n\n{earlier}")
         return ToolDecision.skip(
             f"[Loop guard] Not run: you already called {name} with these exact arguments "
             f"{e['count'] - 1} times since your last file change, and it gave the same result "
@@ -678,15 +718,20 @@ class LoopGuardHook(LoopHooks):
             st["epoch"] += 1
             return None
         sig = self.signature(call)
-        digest = hash(result)
+        digest = hash(stable_result(result))
         e = self._repeat_of(st, sig)
         if e is not None and e["hash"] == digest:
             e["count"] += 1
+            e["runs"] = e.get("runs", 1) + 1
         else:
+            runs = e.get("runs", 1) + 1 if e is not None else 1
             e = st["seen"][sig] = {"hash": digest, "epoch": st["epoch"], "count": 1,
-                                   "result": result}
+                                   "result": result, "runs": runs}
         warn = int(self.config.get("warn_after", 2))
         if warn > 0 and e["count"] >= warn:
+            if e["count"] == warn:
+                ctx.emit("warning", {"kind": "loop_repeat", "tool": name, "count": e["count"],
+                                     "message": f"{name} repeated with the same result"})
             return (f"{result}\n\n[Loop guard] You already ran this exact {name} call "
                     f"{e['count'] - 1} time(s) since your last file change and got this same "
                     "result. Do not repeat it: use the result or change approach.")

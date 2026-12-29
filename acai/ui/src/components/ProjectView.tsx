@@ -7,7 +7,7 @@ import {
 } from '@chakra-ui/react';
 import { getProject, listTasks, createTicket, getTaskTree, getTask, listAgents, updateProject, updateTask, getProjectWorkflow, syncProjectPrs, archiveTicket, archiveMergedTickets, getTrackerDispatch, type ProjectWorkflow } from '../services/api';
 import TrackerPanel from './TrackerPanel';
-import ProjectWorkflowView, { isWorkingOnly } from './ProjectWorkflowView';
+import ProjectWorkflowView, { isWorkingOnly, waitingOn } from './ProjectWorkflowView';
 import { useAgentSocket } from '../contexts/WebSocketContext';
 import type { Project, ProjectSandbox, Task, AgentDef } from '../services/types';
 import ChatPanel from './ChatPanel';
@@ -350,9 +350,12 @@ const COLUMNS = [
     { key: 'ready', label: 'Ready' },
     { key: 'in_progress', label: 'In Progress' },
     { key: 'review', label: 'Review' },
-    { key: 'completed', label: 'Done' },
     { key: 'failed', label: 'Failed' },
+    { key: 'completed', label: 'Done' },
 ];
+
+/** Final states: their columns go last, after the error and blocked ones. */
+const FINAL_STATUSES = new Set(['completed', 'done']);
 
 const KIND_LABELS: Record<string, { label: string; color: string }> = {
     task: { label: 'Task', color: 'green' },
@@ -389,8 +392,10 @@ const WORKING_DOT: Record<WorkingState, { className?: string; bg: string; border
     stale: { bg: 'transparent', border: '2px solid #a0aec0' },
 };
 
-const KanbanCard = ({ task, onClick, working, onArchive }: {
+const KanbanCard = ({ task, onClick, working, waiting, onArchive }: {
     task: Task; onClick?: () => void; working?: WorkingState | null;
+    /** label of the program the ticket waits on (CI running), drawn as a badge */
+    waiting?: string | null;
     /** archive (true) or unarchive (false) the ticket */
     onArchive?: (t: Task, archived: boolean) => void;
 }) => {
@@ -440,7 +445,13 @@ const KanbanCard = ({ task, onClick, working, onArchive }: {
                     <Badge colorScheme="red" fontSize="2xs" variant="outline">GPU</Badge>
                 )}
                 <Text fontSize="2xs" color="var(--text-muted)">P{task.priority}</Text>
-                {task.ext?.role && (
+                {waiting && (
+                    <Badge className="acai-waiting-badge" colorScheme="yellow" fontSize="2xs" variant="subtle"
+                        title={`In ${task.status}: ACAI is checking it, it moves on by itself`}>
+                        ⏳ {waiting}
+                    </Badge>
+                )}
+                {task.ext?.role && !waiting && (
                     <Badge colorScheme="cyan" fontSize="2xs" variant="subtle" title={task.ext?.claimed_by || ''}>
                         {task.ext.role}
                     </Badge>
@@ -472,10 +483,12 @@ const KanbanCard = ({ task, onClick, working, onArchive }: {
     );
 };
 
-const KanbanColumn = ({ label, tasks, color, onTaskClick, isWorking, onArchive, onArchiveMerged }: {
+const KanbanColumn = ({ label, tasks, color, onTaskClick, isWorking, waitLabel, onArchive, onArchiveMerged }: {
     label: string; tasks: Task[]; color: string; onTaskClick?: (t: Task) => void;
     /** how a ticket in a working state is held (drawn as a dot), null otherwise */
     isWorking?: (t: Task) => WorkingState | null;
+    /** what the ticket waits on (a software role, e.g. CI), if anything */
+    waitLabel?: (t: Task) => string | null;
     onArchive?: (t: Task, archived: boolean) => void;
     /** archive the column's tickets whose PR is merged */
     onArchiveMerged?: () => void;
@@ -506,7 +519,7 @@ const KanbanColumn = ({ label, tasks, color, onTaskClick, isWorking, onArchive, 
                 <Text fontSize="xs" color="var(--text-muted)" textAlign="center" py={4}>Empty</Text>
             ) : (
                 tasks.map(t => (
-                    <KanbanCard key={t.id} task={t} working={isWorking?.(t)} onClick={() => onTaskClick?.(t)}
+                    <KanbanCard key={t.id} task={t} working={isWorking?.(t)} waiting={waitLabel?.(t)} onClick={() => onTaskClick?.(t)}
                         onArchive={onArchive} />
                 ))
             )}
@@ -1144,6 +1157,7 @@ const ProjectView = () => {
     const [editModalOpen, setEditModalOpen] = useState(false);
     const [agentChoices, setAgentChoices] = useState<AgentDef[]>([]);
     const [workflow, setWorkflow] = useState<ProjectWorkflow | null>(null);
+    const [workflowError, setWorkflowError] = useState('');
     const [showArchived, setShowArchived] = useState(false);
     const [prSync, setPrSync] = useState<{ busy: boolean; msg: string }>({ busy: false, msg: '' });
     const refreshPrs = async () => {
@@ -1172,7 +1186,9 @@ const ProjectView = () => {
 
     useEffect(() => {
         if (!name) return;
-        getProjectWorkflow(name).then(setWorkflow).catch(() => setWorkflow(null));
+        getProjectWorkflow(name)
+            .then(wf => { setWorkflow(wf); setWorkflowError(''); })
+            .catch(e => { setWorkflow(null); setWorkflowError(e instanceof Error ? e.message : String(e)); });
     }, [name]);
 
     useEffect(() => {
@@ -1293,7 +1309,16 @@ const ProjectView = () => {
     };
     const WORKING_RANK: Record<WorkingState, number> = { live: 3, claimed: 2, stale: 1 };
     const workingRank = (t: Task) => { const w = isWorkingTask(t); return w ? WORKING_RANK[w] : 0; };
+    // A ticket waiting on a software role (ci) shows in the role's next column
+    // (review) with a badge: the wait gets no column of its own.
+    const waitLabel = (t: Task): string | null => {
+        const r = workflow && waitingOn(workflow, t.status);
+        if (!r) return null;
+        return r.action === 'ci' ? 'CI running' : `${r.action || 'check'} running`;
+    };
     const columnOf = (t: Task): string => {
+        const waits = workflow && waitingOn(workflow, t.status);
+        if (waits) return waits.next;
         if (!workflow || !isWorkingOnly(workflow, t.status)) return t.status;
         const from = t.ext?.claimed_from;
         if (from && workflow.states[from]) return from;
@@ -1304,18 +1329,22 @@ const ProjectView = () => {
     const archivedCount = tasks.filter(t => t.ext?.archived).length;
     const visibleTasks = showArchived ? tasks : tasks.filter(t => !t.ext?.archived);
 
-    // Columns: the project workflow's states (in order), then any other status in use
+    // Columns: the project workflow's states (in order), then any other status
+    // in use (so no ticket is ever hidden), final states (done) last.
     const boardColumns = (() => {
-        if (!workflow) return COLUMNS;
-        const cols = Object.keys(workflow.states)
-            .filter(k => !isWorkingOnly(workflow, k))
-            .map(k => ({ key: k, label: k.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()) }));
+        const label = (k: string) => k.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
+        const cols = workflow
+            ? Object.keys(workflow.states)
+                .filter(k => !isWorkingOnly(workflow, k) && !waitingOn(workflow, k))
+                .map(k => ({ key: k, label: label(k) }))
+            : [...COLUMNS];
         const known = new Set(cols.map(c => c.key));
         for (const t of visibleTasks) {
             const c = columnOf(t);
-            if (!known.has(c)) { known.add(c); cols.push({ key: c, label: c }); }
+            if (!known.has(c)) { known.add(c); cols.push({ key: c, label: label(c) }); }
         }
-        return cols;
+        const isFinal = (k: string) => workflow?.states[k]?.terminal || FINAL_STATUSES.has(k);
+        return [...cols.filter(c => !isFinal(c.key)), ...cols.filter(c => isFinal(c.key))];
     })();
 
     const handleCreateTask = async () => {
@@ -1533,6 +1562,11 @@ const ProjectView = () => {
                                 {prSync.busy ? <Spinner size="xs" /> : '⟳'} Refresh PRs
                             </Button>
                         </HStack>
+                        {workflowError && (
+                            <Text fontSize="xs" color="red.400" title={workflowError} lineClamp={1}>
+                                Workflow not loaded, generic columns shown: {workflowError}
+                            </Text>
+                        )}
                         {archivedCount > 0 && (
                             <Button size="xs" variant="ghost" color="var(--text-tertiary)"
                                 onClick={() => setShowArchived(v => !v)}>
@@ -1551,6 +1585,7 @@ const ProjectView = () => {
                                         .sort((a, b) => workingRank(b) - workingRank(a)
                                             || prRank(a) - prRank(b))}
                                     isWorking={isWorkingTask}
+                                    waitLabel={waitLabel}
                                     onTaskClick={handleTaskClick}
                                     onArchive={handleArchive}
                                     onArchiveMerged={handleArchiveMerged}

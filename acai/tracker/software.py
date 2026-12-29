@@ -21,6 +21,12 @@ Actions (``action:``):
     conflict with the base branch: ``fail`` (back to the solver) with the
     files.  The solver's next run starts with the base branch merged in by
     ACAI and only resolves the conflict markers.
+
+``children``
+    Hold the tickets a planner split into parts (one child ticket per part,
+    ``TrackerService.split``).  When every child is finished (its pull
+    request merged, or done with nothing to merge): ``next``.  A child sent
+    to the error state: ``fail`` (a person looks), once.
 """
 
 from __future__ import annotations
@@ -88,7 +94,7 @@ class SoftwareRoles:
         for project, wf, role in self.roles():
             tickets = [t for t in self.service.queue.list(project=project)
                        if t.status in role.takes and not (t.ext or {}).get("archived")]
-            if role.action == "conflicts" and tickets:
+            if role.action in ("conflicts", "children") and tickets:
                 try:
                     self.service.sync_prs(project)
                 except Exception:
@@ -184,3 +190,26 @@ class SoftwareRoles:
                           "markers in these files: resolve each one keeping what both sides "
                           "meant (do not drop master's changes, keep blank lines around "
                           "headings), build, run the tests, and finish. Change nothing else.")
+
+    def _children(self, project: str, wf, role, task) -> dict | None:
+        kids = self.service.children(task.id)
+        if not kids:
+            return self._move(task, role, role.fail or wf.error_state,
+                              "Split, but no child ticket exists.")
+        def finished(k) -> bool:
+            ext = k.ext or {}
+            st = wf.states.get(k.status)
+            return bool(ext.get("pr_state") == "MERGED" or ext.get("resolved")
+                        or (st is not None and st.terminal and not ext.get("pr_url")))
+        stuck = [k for k in kids if k.status == wf.error_state]
+        if stuck and role.fail and role.fail != task.status:
+            listed = "\n".join(f"- {k.id}: {k.title}" for k in stuck)
+            return self._move(task, role, role.fail,
+                              f"A part of this split is {wf.error_state}:\n{listed}")
+        if all(finished(k) for k in kids):
+            listed = "\n".join(f"- {k.id}: {k.title}"
+                               + (f" ({(k.ext or {}).get('pr_url')})"
+                                  if (k.ext or {}).get("pr_url") else "") for k in kids)
+            return self._move(task, role, role.next or wf.error_state,
+                              f"All {len(kids)} parts are finished:\n{listed}")
+        return None

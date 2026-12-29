@@ -125,6 +125,32 @@ async def test_loop_guard_lets_changing_results_through():
     assert results == [f"step {i}" for i in range(8)]
 
 
+@pytest.mark.asyncio
+async def test_loop_guard_ignores_pids_and_temp_names():
+    """lython 5957e84a, 2026-12-28: one test script ran 400+ times; each result
+    named a new temp script and pid, so no two results were equal."""
+    hook, ctx = LoopGuardHook(), HookContext(graph=None)
+    call = tool_call("shell_run_script", {"script": "./bin/vm_test >/dev/null 2>&1; echo $?"})
+    out = [await _guard_round(
+        hook, ctx, call,
+        f"/tmp/acai-script-{i}x9q.sh: line 3: {52000 + i} Bus error  (core dumped) "
+        f"at 0x7ffd{i:08x} 21:49:{i:02d} took 1.{i}s") for i in range(3)]
+    assert "[Loop guard]" in out[1] and out[2].startswith("[Loop guard] Not run")
+
+
+@pytest.mark.asyncio
+async def test_loop_guard_caps_a_flaky_call():
+    """A result flipping between two values is still a loop past ``max_same`` runs."""
+    hook, ctx = LoopGuardHook({"max_same": 4}), HookContext(graph=None)
+    call = tool_call("shell_run", {"command": "./bin/sema_test; echo $?"})
+    out = [await _guard_round(hook, ctx, call, f"exit={i % 2}") for i in range(6)]
+    assert out[:4] == ["exit=0", "exit=1", "exit=0", "exit=1"]
+    assert out[4].startswith("[Loop guard] Not run") and "4 times" in out[4]
+    # an edit starts a new epoch: the build/test after it runs again
+    await _guard_round(hook, ctx, tool_call("filesystem_edit_file", {"path": "a"}), "ok")
+    assert await _guard_round(hook, ctx, call, "exit=0") == "exit=0"
+
+
 def test_loop_guard_is_added_by_default():
     chain = with_loop_guard(None)
     assert isinstance(chain.hooks[0], LoopGuardHook)

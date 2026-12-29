@@ -770,6 +770,45 @@ class TaskGraph:
             # the next trims use it; a small prompt says little about a big one
             self._token_scale = min(_SCALE_MAX, max(_SCALE_MIN, inp / est))
         self.usage["output_tokens"] += out
+        try:
+            self._record_llm_health(payload, done_data, inp or est, out)
+        except Exception:
+            log.debug("run health llm call failed", exc_info=True)
+
+    def _record_llm_health(self, payload: dict, done_data: dict, prompt: int, out: int) -> None:
+        """The Run health page's context / cache numbers of one LLM call: the
+        prompt size, what the server's prefix cache served (when it says) and
+        how much of the prompt was the previous call's prompt of the same agent
+        (a cache could have served it: a low share means the prompt changed
+        upstream, a high share with few cached tokens means the cache lost it)."""
+        import hashlib
+        msgs = payload.get("messages") or []
+        keys, sizes = [], []
+        for m in msgs:
+            text = json.dumps(m, sort_keys=True, default=str)
+            keys.append(hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).digest())
+            sizes.append(len(text))
+        tools_key = hashlib.blake2b(json.dumps(payload.get("tools") or [], sort_keys=True,
+                                               default=str).encode("utf-8", "replace"),
+                                    digest_size=8).digest()
+        prev = getattr(self, "_llm_prompts", None)
+        if prev is None:
+            prev = self._llm_prompts = {}
+        agent = str(payload.get("agent") or "")
+        before = prev.get(agent)
+        shared = 0
+        if before and before[0] == tools_key:
+            for a, b in zip(before[1], keys):
+                if a != b:
+                    break
+                shared += 1
+        prev[agent] = (tools_key, keys)
+        total = sum(sizes) or 1
+        reused = int(prompt * sum(sizes[:shared]) / total) if shared else 0
+        cached = done_data.get("cached_tokens")
+        cached = int(cached) if isinstance(cached, (int, float)) else None
+        self.audit.llm_call(agent, prompt=int(prompt), cached=cached, reused=reused,
+                            output=int(out))
 
     def _record_cost(self, payload: dict, done_data: dict) -> None:
         """Record the cost of a completed LLM call against the session budget."""

@@ -206,6 +206,25 @@ embeddings.
     in place to the merge base (only changed files rewritten) and built with `CCACHE_BASEDIR=tools/lython-base`
     (warm: about a minute), under a flock. An intended finding is acknowledged by the agent with
     `<check>: <why>` in `.git/acai-allow` (reviewer sees it). `LYTHON_CHECK_NO_REVIEW=1` or a ctest regex skips them.
+  - **Splitting tickets** (2026-12-28: tickets too big for one run burned a day). A planner may end with
+    `STATE: <split state>` and `PART: <title>` sections (`PART (parallel): …` does not wait for the part before
+    it); `TrackerService.split` makes one child ticket per part (`parent_task`, priority/labels copied, `split`
+    label, the shared plan as a `plan` note, in the planner's `next`), each depending on the previous one. A
+    dependency is resolved when its PR is merged (`ext.pr_state`) or it reached a terminal state with no PR
+    (`ext.resolved`, set by `transition`; `WorkQueue._deps_resolved`). The split state is taken by a software
+    role `action: children` (`software._children`): all parts finished → `next`. Fewer than 2 parts falls back to
+    the planner's `next`. Role `give_up` (lython solver: `backlog`): the first failed run (cap, context, crash)
+    or the first pick of the error state / `give_up` goes there to be re-planned or split (`ext.gave_up`); the
+    second goes to the error state. No publish on a give-up or split.
+  - **Loop guard results** are compared after `hooks.stable_result` (temp script names, pids, addresses, clock
+    times, durations removed), and `max_same` (10) runs of one call in an epoch are refused whatever the result
+    (flaky tests): lython 5957e84a ran one script 400+ times because each result carried a new pid.
+  - **Run health** (`acai/utils/run_health.py`, `GET /run-health?hours=&project=`, UI page `/health`): events
+    written as they happen into `tool_stats.db` (`health_events`, `live_runs`, `live_tools`), so runs killed by a
+    restart still count. Fed by `AuditTrail.observe/record/finalize` (tool errors, loop-guard `loop_repeat` /
+    `loop_detected` (+`capped`) warnings, `turn.loop_stop`, tool-round cap, error text with "context length"),
+    `sandbox_proxy` (eviction of a sandbox whose clone still exists), `dispatch.recover` (`run_released`) and
+    `TrackerService.finish` (`give_up`, `split`). Server start marks `running` rows `interrupted`.
 ## Runtime
 
 - systemd `acai.service`: `/opt/acai/.venv/bin/acai uber --host 0.0.0.0 --port 5050 --extern_llm 1` with

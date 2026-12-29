@@ -46,6 +46,7 @@ class NullAuditTrail:
     def set_meta(self, **kwargs: Any) -> None: ...
     def offer(self, agent: str, tools: Any) -> None: ...
     def record(self, event: str, *, phase: str = "", **data: Any) -> None: ...
+    def llm_call(self, agent: str, **kw: Any) -> None: ...
     def save_payload(self, label: str, payload: Any) -> None: ...
     def observe(self, event: dict) -> None: ...
     def set_feedback(self, rating: int, comment: str = "") -> None: ...
@@ -114,6 +115,31 @@ class AuditTrail:
         }
         self._starts: dict[str, float] = {}
         self._feedback: dict[str, Any] | None = None
+        if output_dir:
+            from acai.utils import run_health
+            run_health.configure(output_dir)
+
+    def _health_run(self, agent: str = "") -> dict[str, Any]:
+        m = self._meta
+        return {"run_id": self.request_id, "started_at": self._wall_start,
+                "endpoint": str(m.get("endpoint") or ""), "project": str(m.get("project") or ""),
+                "task_id": str(m.get("task_id") or ""),
+                "agent": agent or str(self._tally["agent"] or m.get("agent") or "")}
+
+    def llm_call(self, agent: str, *, prompt: int, cached: int | None, reused: int,
+                 output: int) -> None:
+        """One LLM call of the run, for the Run health page's context / cache stats."""
+        if not self.output_dir:
+            return
+        from acai.utils import run_health
+        run_health.llm_call(self._health_run(agent), prompt=prompt, cached=cached,
+                            reused=reused, output=output)
+
+    def _health(self, kind: str, *, tool: str = "", detail: str = "", agent: str = "") -> None:
+        from acai.utils import run_health
+        run = self._health_run(agent)
+        run_health.record(kind, run_id=run["run_id"], project=run["project"],
+                          task_id=run["task_id"], agent=run["agent"], tool=tool, detail=detail)
 
     # ------------------------------------------------------------------
     # Metadata
@@ -140,6 +166,8 @@ class AuditTrail:
             self._tally["agent"] = str(data["agent"])
         if event == "error" and len(self._tally["errors"]) < 20:
             self._tally["errors"].append(str(data.get("error", ""))[:500])
+        if event == "turn.loop_stop" and self.output_dir:
+            self._health("loop_stop", detail=str(data.get("reason") or ""))
         self.events.append({
             "ts": time.time(),
             "elapsed_ms": round((time.monotonic() - self._t0) * 1000, 2),
@@ -176,6 +204,12 @@ class AuditTrail:
             preview = str(data.get("result_preview", "") or "")
             failed = preview.startswith("[Tool error]")
             self._tally_agent_tool(data, name, preview, failed)
+            if self.output_dir:
+                from acai.utils import run_health
+                agent = str(data.get("agent") or "")
+                run_health.tool_result(self._health_run(agent), name, failed)
+                if failed:
+                    self._health("tool_error", tool=name, detail=preview[:400], agent=agent)
             if failed:
                 t["tool_errors"] += 1
                 stats["errors"] += 1
@@ -189,8 +223,21 @@ class AuditTrail:
                 t["nodes"].append({"node_id": data.get("node_id", ""), "type": data.get("type", "")})
         elif etype == "tool_limit" or etype.endswith("_tool_limit"):
             t["limit"] = data.get("max_iterations")
+            if self.output_dir:
+                self._health("limit", detail=f"tool-round cap {data.get('max_iterations')}")
+        elif etype == "warning" and self.output_dir and str(data.get("kind", "")).startswith("loop_"):
+            kind = {"loop_detected": "loop_block"}.get(str(data["kind"]), str(data["kind"]))
+            if data.get("capped"):
+                kind = "loop_cap"
+            self._health(kind, tool=str(data.get("tool") or ""),
+                         detail=str(data.get("message") or ""))
         elif etype == "error":
             msg = str(data.get("message", "") or "")[:500]
+            if self.output_dir and msg:
+                low = msg.lower()
+                self._health("context_overflow" if ("context length" in low
+                                                     or "context window" in low) else "run_error",
+                              detail=msg)
             if len(t["errors"]) < 20:
                 t["errors"].append(msg)
         elif etype == "done":
@@ -370,6 +417,8 @@ class AuditTrail:
         from acai.utils import tool_stats
 
         tool_stats.ingest_safe(self.output_dir, outcome, self._wall_start)
+        from acai.utils import run_health
+        run_health.run_finished(self.request_id, str(outcome.get("status") or ""))
 
         self._update_latest_symlink()
 

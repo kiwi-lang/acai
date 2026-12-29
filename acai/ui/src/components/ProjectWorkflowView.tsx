@@ -44,6 +44,17 @@ export function isWorkingOnly(wf: ProjectWorkflow, s: string): boolean {
     return Object.values(wf.roles).some(r => r.takes.length > 0 && r.working === s);
 }
 
+/** The software role (ci) a ticket in *s* waits on, when *s* is a pass-through
+ * state only that role takes: the board draws no column for it and shows its
+ * tickets in the role's next column with a marker. */
+export function waitingOn(wf: ProjectWorkflow, s: string): WorkflowRole | null {
+    if (s === wf.default_state || s === wf.error_state || wf.states[s]?.terminal) return null;
+    const takers = Object.values(wf.roles).filter(r => r.takes.includes(s));
+    if (!takers.length || takers.some(r => r.runner !== 'software')) return null;
+    const r = takers[0];
+    return r.next && r.next !== s && wf.states[r.next] ? r : null;
+}
+
 const targetsOf = (wf: ProjectWorkflow) => Object.keys(wf.states).filter(s => !isWorkingOnly(wf, s));
 
 /** Positions without a saved layout: Entry on the left, roles in a column

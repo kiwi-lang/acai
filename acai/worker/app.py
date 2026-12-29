@@ -241,8 +241,10 @@ def create_worker_router(
                     elif isinstance(event, StreamDone):
                         yield _sse_event("done", {
                             "task_id": task_id,
-                            "output_tokens": idx,
+                            "output_tokens": event.usage.get("completion_tokens") or idx,
                             "finish_reason": event.finish_reason,
+                            **{k: event.usage[k] for k in ("prompt_tokens", "cached_tokens")
+                               if k in event.usage},
                         })
                         log.info("[%s] llm/complete done  tokens=%d", task_id, idx)
 

@@ -680,6 +680,34 @@ def create_router(config: AcaiConfig | None = None,
                 continue
         return results
 
+    from acai.utils import run_health as _run_health
+    if config.audit.enabled and config.audit.dir:
+        _run_health.configure(config.audit.dir, server_start=True)
+
+        def _llm_endpoints() -> list[str]:
+            # the chat providers on this machine or the LAN (no paid APIs: no /metrics)
+            return [p.endpoint for p in config.providers
+                    if p.kind == "chat" and p.endpoint
+                    and p.backend not in ("anthropic", "openai-api", "gemini")]
+
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            _run_health.ServerSampler(_llm_endpoints).start()
+
+    @router.get("/run-health")
+    def run_health_report(request: Request):
+        """Tool errors, repeats, loop-guard stops, sandbox evictions, restarts per
+        ticket, tool and hour (``acai.utils.run_health``).  Query: ``hours``
+        (default 24), ``project``."""
+        q = request.query_params
+        hours = max(0.25, min(24 * 30, float(q.get("hours", "24") or 24)))
+        titles: dict[str, str] = {}
+        try:
+            for t in queue.list(project=q.get("project") or None):
+                titles[t.id] = t.title
+        except Exception:
+            log.debug("run-health: ticket titles unavailable", exc_info=True)
+        return _run_health.report(hours=hours, project=q.get("project", ""), titles=titles)
+
     @router.get("/tool-stats")
     def tool_stats_report(request: Request):
         """Per-agent tool usage and suggestions (``acai.utils.tool_stats``).

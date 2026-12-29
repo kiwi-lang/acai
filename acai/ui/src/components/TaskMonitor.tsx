@@ -3,6 +3,7 @@ import { Box, VStack, HStack, Text, Badge, IconButton, Spinner } from '@chakra-u
 import { runTask, getTicketConversation, watchStream, type SSEStream } from '../services/api';
 import type { Task } from '../services/types';
 import Markdown from './Markdown';
+import { ToolCallCard, ReasoningBlock } from './Transcript';
 
 /* ─── Icons ─────────────────────────────────────────────────────── */
 
@@ -38,6 +39,10 @@ interface LogEntry {
     kind: 'token' | 'reasoning' | 'tool_start' | 'tool_end' | 'error' | 'heartbeat' | 'meta' | 'status' | 'info';
     text: string;
     detail?: string;
+    /** tool_start: the call as {tool, args} JSON; result/done once its tool_end arrives */
+    call?: string;
+    result?: string;
+    done?: boolean;
 }
 
 interface TaskMonitorProps {
@@ -67,11 +72,6 @@ function elapsed(ms: number): string {
     return `${h}h ${m % 60}m`;
 }
 
-function truncateArgs(args: Record<string, unknown>, maxLen = 120): string {
-    const raw = JSON.stringify(args);
-    if (raw.length <= maxLen) return raw;
-    return raw.slice(0, maxLen) + '…';
-}
 
 /* ─── Component ──────────────────────────────────────────────────── */
 
@@ -93,8 +93,30 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
 
     const push = useCallback((entry: LogEntry) => {
         setLogs(prev => {
+            // streamed text arrives in chunks: grow the previous block instead of adding one per chunk
+            const last = prev[prev.length - 1];
+            if (last && last.kind === entry.kind && (entry.kind === 'reasoning' || entry.kind === 'token')) {
+                const next = prev.slice();
+                next[next.length - 1] = { ...last, text: last.text + entry.text };
+                return next;
+            }
             const next = [...prev, entry];
             return next.length > 2000 ? next.slice(-1500) : next;
+        });
+    }, []);
+
+    /* Attach a result to the latest open call of that tool; orphans get their own line. */
+    const pushToolEnd = useCallback((name: string, result: string) => {
+        setLogs(prev => {
+            for (let j = prev.length - 1; j >= 0; j--) {
+                const e = prev[j];
+                if (e.kind === 'tool_start' && !e.done && e.text === name) {
+                    const next = prev.slice();
+                    next[j] = { ...e, result, done: true };
+                    return next;
+                }
+            }
+            return [...prev, { ts: Date.now(), kind: 'tool_end', text: name, detail: result }];
         });
     }, []);
 
@@ -158,8 +180,8 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
                 else if (m.role === 'assistant') {
                     if (m.reasoning) push({ ts: Date.now(), kind: 'reasoning', text: m.reasoning });
                     if (text && text !== 'null') push({ ts: Date.now(), kind: 'token', text });
-                } else if (m.role === 'tool_call') push({ ts: Date.now(), kind: 'tool_start', text: m.name || '?', detail: typeof m.content === 'string' ? m.content.slice(0, 200) : truncateArgs(m.content || {}, 200) });
-                else if (m.role === 'tool_result') push({ ts: Date.now(), kind: 'tool_end', text: m.name || '?', detail: text.slice(0, 200) });
+                } else if (m.role === 'tool_call') push({ ts: Date.now(), kind: 'tool_start', text: m.name || '?', call: text });
+                else if (m.role === 'tool_result') pushToolEnd(m.name || '?', text);
             }
             if (conv.live && conv.conversation) {
                 push({ ts: Date.now(), kind: 'info', text: 'Following the live run…' });
@@ -170,7 +192,7 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
             push({ ts: Date.now(), kind: 'error', text: `Cannot load the conversation: ${err}` });
         }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [task.id, push]);
+    }, [task.id, push, pushToolEnd]);
 
     const attach = (stream: SSEStream) => {
         {
@@ -221,10 +243,10 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
                     if (t) { tokenBufRef.current = ''; setTokenBuffer(''); push({ ts: Date.now(), kind: 'token', text: t }); }
                     if (r) { reasoningBufRef.current = ''; setReasoningBuffer(''); push({ ts: Date.now(), kind: 'reasoning', text: r }); }
                     const d = JSON.parse(e.data);
+                    const name = d.tool_name || d.tool || '?';
                     push({
-                        ts: Date.now(), kind: 'tool_start',
-                        text: d.tool_name || d.tool || '?',
-                        detail: d.args ? truncateArgs(d.args, 200) : undefined,
+                        ts: Date.now(), kind: 'tool_start', text: name,
+                        call: JSON.stringify({ tool: name, args: d.args ?? {} }),
                     });
                 } catch { /* ignore */ }
             });
@@ -232,11 +254,9 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
             stream.addEventListener('tool_end', (e: MessageEvent) => {
                 try {
                     const d = JSON.parse(e.data);
-                    const result = d.result || '';
-                    const preview = typeof result === 'string'
-                        ? (result.length > 200 ? result.slice(0, 200) + '…' : result)
-                        : JSON.stringify(result).slice(0, 200);
-                    push({ ts: Date.now(), kind: 'tool_end', text: d.tool_name || d.tool || '?', detail: preview });
+                    const result = d.result ?? '';
+                    pushToolEnd(d.tool_name || d.tool || '?',
+                        typeof result === 'string' ? result : JSON.stringify(result, null, 2));
                 } catch { /* ignore */ }
             });
 
@@ -330,29 +350,16 @@ const TaskMonitor = ({ task, initialStatus, onStatusChange, onDone, autoStart = 
                     </Box>
                 );
             case 'reasoning':
-                return (
-                    <Box key={i} px={3} py={1} borderLeft="2px solid" borderColor="purple.400" ml={2} opacity={0.8}>
-                        <Text fontSize="2xs" color="purple.400" fontWeight="semibold" mb={0.5}>Reasoning</Text>
-                        <Text fontSize="xs" color="var(--text-tertiary)" whiteSpace="pre-wrap" fontFamily="mono">
-                            {entry.text}
-                        </Text>
-                    </Box>
-                );
+                return <Box key={i} px={2} py={1}><ReasoningBlock content={entry.text} /></Box>;
             case 'tool_start':
                 return (
-                    <HStack key={i} px={3} py={1.5} bg="var(--bg-elevated)" borderRadius="md" mx={2} my={1} gap={2} align="flex-start">
-                        <Badge colorScheme="blue" fontSize="2xs" flexShrink={0} mt={0.5}>TOOL</Badge>
+                    <HStack key={i} px={2} py={1} gap={2} align="flex-start">
                         <Box flex={1} minW={0}>
-                            <Text fontSize="xs" fontWeight="semibold" color="var(--text-heading)" fontFamily="mono">
-                                {entry.text}
-                            </Text>
-                            {entry.detail && (
-                                <Text fontSize="2xs" color="var(--text-muted)" fontFamily="mono" whiteSpace="pre-wrap" lineClamp={3}>
-                                    {entry.detail}
-                                </Text>
-                            )}
+                            <ToolCallCard
+                                callMsg={{ role: 'tool_call', name: entry.text, content: entry.call || '' }}
+                                resultMsg={entry.done ? { role: 'tool_result', name: entry.text, content: entry.result || '' } : undefined} />
                         </Box>
-                        <Text fontSize="2xs" color="var(--text-muted)" flexShrink={0}>{timeStr}</Text>
+                        <Text fontSize="2xs" color="var(--text-muted)" flexShrink={0} mt={2}>{timeStr}</Text>
                     </HStack>
                 );
             case 'tool_end':

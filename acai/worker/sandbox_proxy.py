@@ -258,6 +258,14 @@ class SandboxProxy:
             sb, _, _ = self._parked.pop(oldest)
             log.info("sandbox limit %d reached, stopping the one of %s",
                      self.max_sandboxes, oldest)
+            if os.path.isdir(oldest):
+                # a run still working there loses its sandbox (restarted on its next call)
+                import re as _re
+                from acai.utils import run_health
+                m = _re.search(r"task-([0-9a-f]{8})", oldest)
+                run_health.record("sandbox_evict", task_id=m.group(1) if m else "",
+                                  detail=f"limit {self.max_sandboxes}: stopped the sandbox of "
+                                         f"{oldest} while its run was still going")
             try:
                 sb.stop()
             except Exception:

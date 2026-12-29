@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { Box, VStack, HStack, Text, Heading, Spinner, Badge, Button, Textarea } from '@chakra-ui/react';
+import { JsonView } from './Transcript';
 import {
     listApprovals, answerApproval, dismissApproval, type Approval,
 } from '../services/api';
@@ -159,9 +160,9 @@ const ApprovalsPage = () => {
                         {current.args !== undefined && current.args !== null && (
                             <Box>
                                 <Text fontSize="xs" fontWeight={600} color="var(--text-secondary)" mb={1}>Arguments</Text>
-                                <Box as="pre" p={2} fontSize="xs" borderRadius="md" bg="var(--bg-surface)"
-                                    border="1px solid var(--border-primary)" overflowX="auto" whiteSpace="pre-wrap">
-                                    {JSON.stringify(current.args, null, 2)}
+                                <Box p={2} borderRadius="md" bg="var(--bg-surface)"
+                                    border="1px solid var(--border-primary)" overflowX="auto">
+                                    <JsonView value={current.args} />
                                 </Box>
                             </Box>
                         )}

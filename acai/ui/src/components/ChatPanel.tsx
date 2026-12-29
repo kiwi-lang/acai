@@ -5,44 +5,7 @@ import { useAgentSocket } from '../contexts/WebSocketContext';
 import type { AgentDef, AgentMessage, ModelEntry, Provider, UIElement } from '../services/types';
 import { AudioPlayer, type AudioChunk, type PlayerState, type AudioProgress } from '../services/audioPlayer';
 import Markdown from './Markdown';
-
-/* ─── Reasoning display ──────────────────────────────────────────── */
-
-const ReasoningBlock = ({ content }: { content: string }) => {
-    const [expanded, setExpanded] = useState(false);
-    if (!content) return null;
-    return (
-        <Box
-            borderRadius="md"
-            border="1px solid" borderColor="var(--border-secondary)"
-            overflow="hidden" fontSize="xs" w="100%" mb={2}
-        >
-            <HStack px={3} py={1.5} gap={2} cursor="pointer"
-                onClick={() => setExpanded(!expanded)}
-                _hover={{ bg: 'var(--bg-hover)' }}>
-                <Text fontSize="xs" color="var(--text-muted)">
-                    {expanded ? '▼' : '▶'}
-                </Text>
-                <Text color="var(--text-secondary)" fontSize="xs" fontStyle="italic">
-                    Reasoning
-                </Text>
-                <Text color="var(--text-muted)" fontSize="2xs" ml="auto">
-                    {content.length > 1000
-                        ? `${(content.length / 1000).toFixed(1)}k chars`
-                        : `${content.length} chars`}
-                </Text>
-            </HStack>
-            {expanded && (
-                <Box px={3} py={2} borderTop="1px solid" borderColor="var(--border-primary)"
-                    fontSize="xs" color="var(--text-tertiary)"
-                    maxH="300px" overflowY="auto"
-                    bg="var(--bg-page)" opacity={0.85}>
-                    <Markdown content={content} fontSize="xs" />
-                </Box>
-            )}
-        </Box>
-    );
-};
+import { ToolCallCard, ReasoningBlock, ToolIcon } from './Transcript';
 
 /* ─── Interaction tool names (rendered as UI elements, not raw tool calls) ── */
 
@@ -73,11 +36,6 @@ const ThumbIcon = ({ down = false }: { down?: boolean }) => (
     </svg>
 );
 
-const ToolIcon = () => (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-        <path d="M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z" />
-    </svg>
-);
 
 type ThinkingMode = 'off' | 'native';
 
@@ -120,57 +78,6 @@ const AssistantIcon = () => (
         AI
     </Box>
 );
-
-/* ─── ToolCallCard ───────────────────────────────────────────────── */
-
-const ToolCallCard = ({ callMsg, resultMsg }: { callMsg: AgentMessage; resultMsg?: AgentMessage }) => {
-    const [expanded, setExpanded] = useState(false);
-    const pending = !resultMsg;
-    let parsed: { tool?: string; args?: Record<string, unknown> } = {};
-    try { parsed = JSON.parse(callMsg.content); } catch { /* use raw */ }
-    const toolName = callMsg.name || parsed.tool || 'tool';
-    const argsText = parsed.args ? JSON.stringify(parsed.args, null, 2) : callMsg.content;
-    const resultText = resultMsg?.content || '';
-
-    return (
-        <Box
-            borderRadius="md"
-            border="1px solid" borderColor="var(--border-secondary)"
-            overflow="hidden" fontSize="xs" w="100%"
-        >
-            <HStack px={3} py={1.5} gap={2} cursor="pointer"
-                onClick={() => setExpanded(!expanded)}
-                _hover={{ bg: 'var(--bg-hover)' }}>
-                {pending ? (
-                    <Spinner size="xs" color="var(--accent)" />
-                ) : (
-                    <Box color="var(--accent)"><ToolIcon /></Box>
-                )}
-                <Text color="var(--text-secondary)" flex={1} fontFamily="mono" fontSize="xs">
-                    {toolName}
-                </Text>
-                {pending && (
-                    <Text color="var(--text-muted)" fontSize="2xs" fontStyle="italic">running</Text>
-                )}
-                <Text color="var(--text-muted)" fontSize="2xs">{expanded ? '▼' : '▶'}</Text>
-            </HStack>
-            {expanded && (
-                <Box px={3} py={2} borderTop="1px solid" borderColor="var(--border-primary)"
-                    fontFamily="mono" fontSize="xs" color="var(--text-secondary)"
-                    whiteSpace="pre-wrap" maxH="240px" overflowY="auto">
-                    <Text fontSize="2xs" fontWeight="bold" color="var(--text-muted)" mb={1}>IN</Text>
-                    <Box mb={2}>{argsText || '(none)'}</Box>
-                    {resultMsg && (
-                        <>
-                            <Text fontSize="2xs" fontWeight="bold" color="var(--text-muted)" mb={1}>OUT</Text>
-                            <Box>{resultText || '(empty)'}</Box>
-                        </>
-                    )}
-                </Box>
-            )}
-        </Box>
-    );
-};
 
 /* ─── ChatPanel ──────────────────────────────────────────────────── */
 

@@ -19,6 +19,7 @@ from acai.tracker import context as ctxmod
 from acai.tracker import forge
 from acai.tracker import workflow as wfmod
 from acai.tracker.workflow import Role, Workflow, WorkflowError
+from acai.utils import run_health
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +53,32 @@ def picked_state(reply: str) -> str:
     """The state named by the last ``STATE: <name>`` line of an agent's reply."""
     found = _STATE_LINE.findall(reply or "")
     return found[-1].strip().lower() if found else ""
+
+
+_PART_LINE = re.compile(r"^[\s>*_`#-]*PART[*_`]*\s*(\((?:parallel|independent)\))?\s*\d*\s*[:.][\s*_`]*(.+?)[\s*_`]*$",
+                        re.M | re.I)
+
+
+def split_parts(reply: str) -> tuple[str, list[dict]]:
+    """The parts of a split, from ``PART: <title>`` lines in an agent's reply.
+
+    Returns (the text before the first part, [{title, body, after_previous}]).
+    A part's body runs to the next ``PART:`` line (or the ``STATE:`` line).
+    ``PART (parallel): <title>`` does not wait for the part before it."""
+    text = reply or ""
+    marks = list(_PART_LINE.finditer(text))
+    if not marks:
+        return text.strip(), []
+    preamble = text[:marks[0].start()].strip()
+    parts = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        body = _STATE_LINE.sub("", text[m.end():end]).strip()
+        title = m.group(2).strip().strip("*_`").strip()
+        if title:
+            parts.append({"title": title[:200], "body": body,
+                          "after_previous": not m.group(1)})
+    return preamble, parts
 
 
 def note_json(n) -> dict:
@@ -204,14 +231,15 @@ class TrackerService:
     def create(self, project: str, title: str, description: str = "", *,
                state: str = "", priority: int = 0, labels: list[str] | None = None,
                author: str = "", depends_on: list[str] | None = None,
-               source: str = "") -> object:
+               source: str = "", parent: str = "") -> object:
         wf = self.workflow(project)
         self.project_path(project)
         state = state or wf.default_state
         if state not in wf.states:
             raise TrackerError(f"unknown state {state!r} (states: {', '.join(wf.states)})")
         task = self.queue.push(title=title, description=description, priority=priority,
-                               project=project, kind="ticket", depends_on=depends_on)
+                               project=project, kind="ticket", depends_on=depends_on,
+                               parent_task=parent)
         ext = {"labels": labels or []}
         if source:
             ext["source"] = source
@@ -354,6 +382,11 @@ class TrackerService:
         done = self.queue.get(task_id)
         st_to, st_from = wf.states.get(to), wf.states.get(frm)
         if st_to is not None and st_to.terminal and not (st_from is not None and st_from.terminal):
+            if not (done.ext or {}).get("pr_url"):
+                # nothing to merge: tickets that depend on it may start (with a
+                # pull request they wait for the merge, ext.pr_state MERGED)
+                self.queue.merge_ext(task_id, resolved=True)
+                done = self.queue.get(task_id)
             self._run_terminal_hooks(done)
         return done
 
@@ -537,6 +570,51 @@ class TrackerService:
                  len(current), len(new))
         return new
 
+    def children(self, task_id: str) -> list:
+        """The tickets a split made of *task_id* (oldest first)."""
+        task = self._task(task_id)
+        kids = [t for t in self.queue.list(project=task.project)
+                if getattr(t, "parent_task", None) == task_id]
+        return sorted(kids, key=lambda t: t.created_at)
+
+    def split(self, task_id: str, parts: list[dict], *, preamble: str = "", state: str = "",
+              author: str = "") -> list:
+        """Make child tickets of *task_id*, one per part, in *state*.  Each part
+        waits for the one before it (merged, or done without a PR) unless it
+        is marked parallel.  The shared plan text goes on each child as a note."""
+        task = self._task(task_id)
+        wf = self.workflow(task.project)
+        state = state or wf.default_state
+        ext = task.ext or {}
+        prefix = ""
+        m = re.match(r"^\s*(\[[^\]]{1,40}\])", task.title or "")
+        if m:
+            prefix = m.group(1) + " "
+        made, prev = [], ""
+        n = len(parts)
+        for i, part in enumerate(parts, 1):
+            title = part["title"]
+            if prefix and not title.startswith("["):
+                title = prefix + title
+            desc = (f"{part['body']}\n\n" if part.get("body") else "") + (
+                f"Part {i} of {n} of ticket {task.id} ({task.title}). The other parts are "
+                "separate tickets: do only this one.")
+            deps = [prev] if prev and part.get("after_previous", True) else None
+            child = self.create(task.project, title, desc, state=state,
+                                priority=task.priority or 0,
+                                labels=[*(ext.get("labels") or []), "split"],
+                                author=author, depends_on=deps, parent=task.id)
+            if preamble:
+                self.queue.add_note(child.id, preamble, author=author, kind="plan")
+            made.append(child)
+            prev = child.id
+        listed = "\n".join(f"- {c.id}: {c.title}" + (f" (after {c.depends_on})"
+                                                       if c.depends_on else "") for c in made)
+        self.queue.add_note(task.id, f"split into {len(made)} tickets:\n{listed}",
+                            author=author, kind="comment", data={"children": [c.id for c in made]})
+        self.queue.merge_ext(task.id, children=[c.id for c in made])
+        return made
+
     def run_prompt(self, task, role: Role, worktree: str) -> str:
         """The user message of an ACAI agent working *role* on *task*."""
         ext = task.ext or {}
@@ -602,6 +680,24 @@ class TrackerService:
                          + (f" (taken by {owner.name})" if owner else
                             " (final)" if wf.states[st].terminal else " (no role: a person)"))
         default = role.next or wf.error_state
+        split_at = wf.split_state()
+        if split_at and split_at in wf.targets_for(role):
+            nxt = role.next or wf.default_state
+            lines += ["", "## Splitting a ticket that is too big", "",
+                      "A ticket is too big when one focused pull request cannot do it, or when "
+                      "a solver already failed on it (see the history). Then split it: write "
+                      "the plan that all parts share first, then one section per part, each "
+                      "starting with a line `PART: <short title>` followed by that part's own "
+                      "plan (files, approach, tests). Each part must build, pass the tests and "
+                      "be useful on its own; 2 to 5 parts. A part waits for the part before it "
+                      "to be merged; write `PART (parallel): <title>` for one that does not "
+                      "need it. End with `STATE: " + split_at + "`. ACAI makes one ticket per "
+                      f"part (in `{nxt}`) and closes this one when they are all done."]
+        if role.give_up and role.give_up in wf.targets_for(role):
+            lines += ["", f"If the ticket is too big to finish in this run, stop early: pick "
+                      f"`{role.give_up}` and write what you learned, what works, what is left "
+                      "and how you would split it. The planner then splits it into smaller "
+                      "tickets."]
         lines += ["", f"If you cannot do the work, pick `{wf.error_state}` and say why.", "",
                   "When you are done, reply with a short summary: what you did, how you "
                   "verified it, and anything left open. End the reply with one line "
@@ -628,7 +724,18 @@ class TrackerService:
             self.queue.add_note(task_id, note, author=agent, role=role.name, kind="comment")
         problems: list[str] = []
         picked = state or outcome or picked_state(summary)
-        if not ok:
+        ext = task.ext or {}
+        gave_up = int(ext.get("gave_up") or 0)
+        if not ok and role.give_up and not gave_up:
+            # first failure (cap, context, crash): back to re-plan / split
+            target = role.give_up
+            problems.append(f"the run failed{': ' + error if error else ''}; sent to "
+                            f"{role.give_up} to be re-planned or split (once)")
+            run_health.record("give_up", project=task.project, task_id=task_id,
+                              agent=role.name, detail=f"failed run: {error}"[:300])
+            error = ""
+            self.queue.merge_ext(task_id, gave_up=gave_up + 1)
+        elif not ok:
             target = wf.error_state
         elif picked:
             try:
@@ -645,8 +752,39 @@ class TrackerService:
             target = role.next or wf.error_state
             if not role.next:
                 problems.append("the agent named no next state and the role has no `next`")
+        if ok and role.give_up and target in (role.give_up, wf.error_state) \
+                and target != role.next:
+            # the solver gives the ticket back: once to be re-planned, then a person
+            if gave_up:
+                if target == role.give_up:
+                    problems.append(f"already sent back to {role.give_up} once: a person "
+                                    "decides now")
+                target = wf.error_state
+            else:
+                if target == wf.error_state:
+                    problems.append(f"sent to {role.give_up} to be re-planned or split "
+                                    "first (a second give-up goes to "
+                                    f"{wf.error_state})")
+                target = role.give_up
+                self.queue.merge_ext(task_id, gave_up=1)
+                run_health.record("give_up", project=task.project, task_id=task_id,
+                                  agent=role.name, detail=f"picked {picked or target}")
+        split_at = wf.split_state()
+        if ok and split_at and target == split_at:
+            preamble, parts = split_parts(summary)
+            if len(parts) < 2:
+                problems.append(f"the agent picked {split_at} but wrote {len(parts)} "
+                                "`PART: <title>` section(s); a split needs at least 2")
+                target = role.next if role.next and role.allows(role.next) else wf.error_state
+            else:
+                child_state = role.next if role.next in wf.states else wf.default_state
+                kids = self.split(task_id, parts[:8], preamble=preamble, state=child_state,
+                                  author=agent or role.name)
+                run_health.record("split", project=task.project, task_id=task_id,
+                                  agent=role.name,
+                                  detail=", ".join(f"{k.id[:8]} {k.title}" for k in kids)[:500])
         result: dict = {}
-        if (ok and target != wf.error_state and role.git == "branch"
+        if (ok and target not in (wf.error_state, role.give_up, split_at) and role.git == "branch"
                 and role.publish != "none"):
             try:
                 result = self.publish(task_id)

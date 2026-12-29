@@ -86,7 +86,7 @@ _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 RUNNERS = ("acai", "external", "software")
 #: what a ``runner: software`` role does (no model: ACAI's own code, acai.tracker.software)
-SOFTWARE_ACTIONS = ("ci", "conflicts")
+SOFTWARE_ACTIONS = ("ci", "conflicts", "children")
 GIT_MODES = ("none", "scratch", "branch")
 PUBLISH_MODES = ("none", "push", "pr", "draft_pr")
 
@@ -134,6 +134,11 @@ class Role:
     #: ``action: ci``: minutes to wait for the checks before handing the
     #: ticket on anyway (0: 90)
     wait: int = 0
+    #: ``runner: acai``: where a failed run (the cap, the context, an error;
+    #: not an outage) sends the ticket the first time, instead of the error
+    #: state: e.g. ``backlog``, back to the planner to split it.  A second
+    #: failure goes to the error state.
+    give_up: str = ""
 
     def allows(self, state: str, error_state: str = "") -> bool:
         """This role may send a ticket to *state*."""
@@ -143,7 +148,7 @@ class Role:
 
 ROLE_FIELDS = ("goal", "runner", "agent", "model", "takes", "working", "git", "branch",
                "publish", "next", "max_iterations", "blueprint", "checks", "auto",
-               "targets", "action", "fail", "wait")
+               "targets", "action", "fail", "wait", "give_up")
 
 
 @dataclass
@@ -176,6 +181,12 @@ class Workflow:
     def owner(self, state: str) -> Role | None:
         """The role that takes tickets in *state* (at most one)."""
         return next((r for r in self.roles.values() if state in r.takes), None)
+
+    def split_state(self) -> str:
+        """The state a ticket split into parts waits in (taken by a software
+        role with ``action: children``); "" when the workflow has none."""
+        return next((r.takes[0] for r in self.roles.values()
+                     if r.runner == "software" and r.action == "children" and r.takes), "")
 
     def working_only(self, state: str) -> bool:
         """*state* only holds tickets a role is working on: nobody takes it,
@@ -323,7 +334,8 @@ def parse(data: dict, path: str = "") -> Workflow:
         if role.runner == "acai" and not role.agent:
             raise WorkflowError(f"role {name!r}: an acai role needs an agent")
         for s in [*role.takes, role.working, *([role.next] if role.next else []),
-                  *role.targets, *([role.fail] if role.fail else [])]:
+                  *role.targets, *([role.fail] if role.fail else []),
+                  *([role.give_up] if role.give_up else [])]:
             if s not in states:
                 raise WorkflowError(f"role {name!r}: unknown state {s!r}")
         roles[name] = role

@@ -45,6 +45,12 @@ const ProjectsIcon = () => (
   </svg>
 );
 
+const HealthIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+  </svg>
+);
+
 const StatusIcon = () => (
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
     <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
@@ -159,6 +165,7 @@ const navItems = [
   { id: 'improve', name: 'Improve', path: '/improve', icon: ImproveIcon, color: 'green' },
   { id: 'models', name: 'Models', path: '/models', icon: ModelsIcon, color: 'orange' },
   { id: 'tasks', name: 'Work Queue', path: '/tasks', icon: TasksIcon, color: 'blue' },
+  { id: 'health', name: 'Run health', path: '/health', icon: HealthIcon, color: 'red' },
   { id: 'status', name: 'Status', path: '/status', icon: StatusIcon, color: 'purple' },
   { id: 'settings', name: 'Settings', path: '/settings', icon: SettingsIcon, color: 'gray' },
 ];

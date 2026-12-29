@@ -383,6 +383,11 @@ class WorkQueue:
         dep_ids = [d.strip() for d in task.depends_on.split(",") if d.strip()]
         for dep_id in dep_ids:
             dep = session.get(Task, dep_id)
-            if dep is None or dep.status != TaskStatus.COMPLETED:
+            if dep is None:
+                return False
+            ext = dep.ext or {}
+            # a ticket: merged, or finished with nothing to merge (tracker sets ``resolved``)
+            if dep.status != TaskStatus.COMPLETED and not (
+                    ext.get("pr_state") == "MERGED" or ext.get("resolved")):
                 return False
         return True

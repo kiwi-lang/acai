@@ -10,8 +10,8 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass
-from typing import Generator
+from dataclasses import dataclass, field
+from typing import Any, Generator
 
 import requests
 
@@ -51,6 +51,24 @@ class StreamDone(StreamEvent):
     ``"length"`` means the reply was cut by the output-token limit.
     """
     finish_reason: str = ""
+    #: the provider's token usage of the call (``stream_options.include_usage``):
+    #: ``prompt_tokens``, ``completion_tokens``, ``cached_tokens`` (the prompt
+    #: tokens served from the prefix cache; absent when the server does not say)
+    usage: dict = field(default_factory=dict)
+
+
+def usage_of(raw: Any) -> dict:
+    """The token counts of an OpenAI-format ``usage`` object."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for key in ("prompt_tokens", "completion_tokens"):
+        if isinstance(raw.get(key), int):
+            out[key] = raw[key]
+    details = raw.get("prompt_tokens_details")
+    if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+        out["cached_tokens"] = details["cached_tokens"]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -211,6 +229,7 @@ def _parse_openai_sse(
     reasoning_text: list[str] = []
     saw_content = saw_tools = False
     finish_reason = ""
+    usage: dict = {}
     for line in resp.iter_lines(decode_unicode=True):
         if not line or not line.startswith("data: "):
             continue
@@ -226,6 +245,9 @@ def _parse_openai_sse(
             err = data["error"]
             msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
             raise LLMRequestError(f"OpenAI stream error: {msg}")
+        if data.get("usage"):
+            # the last chunk (choices: []) with stream_options.include_usage
+            usage = usage_of(data["usage"]) or usage
 
         try:
             choice = data.get("choices", [{}])[0]
@@ -263,4 +285,4 @@ def _parse_openai_sse(
 
     if auto and reasoning_text and not saw_content and not saw_tools:
         yield ContentToken(text="".join(reasoning_text))
-    yield StreamDone(finish_reason=finish_reason)
+    yield StreamDone(finish_reason=finish_reason, usage=usage)

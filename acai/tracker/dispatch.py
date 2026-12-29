@@ -118,6 +118,10 @@ class Dispatcher:
                         self.service.release(t.id, author=self.name,
                                              reason="the server restarted during the run")
                         released.append(t.id)
+                        from acai.utils import run_health
+                        run_health.record("run_released", project=p.name, task_id=t.id,
+                                          agent=role.name,
+                                          detail="the server restarted during the run")
                         log.info("dispatch: released %s (%s) after a restart", t.id, role.name)
                     except Exception:
                         log.exception("dispatch: release of %s failed", t.id)

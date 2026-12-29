@@ -544,3 +544,123 @@ def test_claim_clears_last_error(env):
     svc.queue.update(t.id, error_log="RuntimeError: boom")
     c = svc.claim("p", "solver", "qwen")
     assert c.error_log == ""
+
+
+# ---------------------------------------------------------------------------
+# Splitting a ticket into parts; a solver giving a ticket back
+# ---------------------------------------------------------------------------
+
+WF_SPLIT = {
+    **WF,
+    "states": {**WF["states"], "split": {}},
+    "roles": {
+        **WF["roles"],
+        "planner": {**WF["roles"]["planner"], "targets": ["ready", "split", "failed"]},
+        "solver": {**WF["roles"]["solver"], "give_up": "backlog",
+                   "targets": ["review", "backlog", "failed"]},
+        "parts": {"runner": "software", "action": "children", "takes": ["split"],
+                  "next": "done"},
+    },
+}
+
+SPLIT_REPLY = """Shared plan: own the types in the module being analysed.
+
+**PART 1: Audit node ownership**
+Add GCObject::audit_ownership and a test.
+
+PART 2: Copy foreign types under the module
+Use owned() at the sites listed above.
+
+PART (parallel): Docs for ownership
+docs/sema.rst
+
+STATE: split
+"""
+
+
+def test_split_parts():
+    from acai.tracker.service import split_parts
+    pre, parts = split_parts(SPLIT_REPLY)
+    assert pre.startswith("Shared plan")
+    assert [p["title"] for p in parts] == ["Audit node ownership",
+                                           "Copy foreign types under the module",
+                                           "Docs for ownership"]
+    assert [p["after_previous"] for p in parts] == [True, True, False]
+    assert parts[1]["body"] == "Use owned() at the sites listed above."
+    assert "STATE" not in parts[2]["body"]
+    assert split_parts("no parts here")[1] == []
+
+
+def _use(svc, wf):
+    (os.path.join(svc.projects_dir, "p", "workflow.yaml"))
+    with open(os.path.join(svc.projects_dir, "p", "workflow.yaml"), "w") as f:
+        f.write(yaml.safe_dump(wf))
+
+
+def test_planner_splits_and_parent_closes(env):
+    from acai.tracker.software import SoftwareRoles
+    svc, _, _ = env
+    _use(svc, WF_SPLIT)
+    t = svc.create("p", "[Sema] Types point into another module", priority=8, labels=["sema"])
+    svc.claim("p", "planner", "qwen")
+    prompt = svc.run_prompt(svc.queue.get(t.id), svc.workflow("p").role("planner"), "")
+    assert "PART: <short title>" in prompt and "STATE: split" in prompt
+    res = svc.finish(t.id, True, summary=SPLIT_REPLY, agent="qwen")
+    assert res["state"] == "split"
+    kids = svc.children(t.id)
+    assert [k.title for k in kids] == ["[Sema] Audit node ownership",
+                                       "[Sema] Copy foreign types under the module",
+                                       "[Sema] Docs for ownership"]
+    assert all(k.status == "ready" and k.priority == 8 and "split" in k.ext["labels"]
+               for k in kids)
+    assert kids[1].depends_on == kids[0].id and not kids[2].depends_on
+    assert any(n.kind == "plan" and n.body.startswith("Shared plan")
+               for n in svc.queue.notes(kids[0].id))
+    # part 2 waits for part 1; part 3 does not
+    first = svc.claim("p", "solver", "qwen")
+    second = svc.claim("p", "solver", "qwen")
+    assert {first.id, second.id} == {kids[0].id, kids[2].id}
+    assert svc.claim("p", "solver", "qwen") is None
+    roles = SoftwareRoles(svc, poll=0)
+    roles.tick()
+    assert svc.queue.get(t.id).status == "split"
+    # part 1 merged, part 3 done with nothing to merge: part 2 may start
+    svc.queue.merge_ext(kids[0].id, pr_url="u", pr_state="MERGED")
+    svc.transition(kids[0].id, to="done")
+    svc.transition(kids[2].id, to="done")
+    assert svc.claim("p", "solver", "qwen").id == kids[1].id
+    roles.tick()
+    assert svc.queue.get(t.id).status == "split"
+    svc.transition(kids[1].id, to="done")
+    roles.tick()
+    assert svc.queue.get(t.id).status == "done"
+
+
+def test_split_without_parts_falls_back(env):
+    svc, _, _ = env
+    _use(svc, WF_SPLIT)
+    t = svc.create("p", "x")
+    svc.claim("p", "planner", "qwen")
+    res = svc.finish(t.id, True, summary="Too big.\nPART: only one\nSTATE: split")
+    assert res["state"] == "ready" and not svc.children(t.id)
+
+
+def test_solver_gives_up_once(env):
+    svc, _, _ = env
+    _use(svc, WF_SPLIT)
+    t = svc.create("p", "x", state="ready")
+    svc.claim("p", "solver", "qwen")
+    prompt = svc.run_prompt(svc.queue.get(t.id), svc.workflow("p").role("solver"), "")
+    assert "pick `backlog`" in prompt
+    # a failed run (cap, context) goes back to the planner the first time
+    assert svc.finish(t.id, False, error="context too long")["state"] == "backlog"
+    svc.transition(t.id, to="ready")
+    svc.claim("p", "solver", "qwen")
+    assert svc.finish(t.id, False, error="again")["state"] == "failed"
+    # a solver picking the error state is sent to re-plan first, then to a person
+    u = svc.create("p", "y", state="ready")
+    svc.claim("p", "solver", "qwen")
+    assert svc.finish(u.id, True, summary="half done\nSTATE: failed")["state"] == "backlog"
+    svc.transition(u.id, to="ready")
+    svc.claim("p", "solver", "qwen")
+    assert svc.finish(u.id, True, summary="still\nSTATE: backlog")["state"] == "failed"

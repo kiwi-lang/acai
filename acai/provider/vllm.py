@@ -112,6 +112,10 @@ class VLLMAdapter(LLM):
             "max_tokens": kwargs.get("max_tokens", self.max_tokens),
             "stream": stream,
         }
+        if stream:
+            # the last chunk carries the token usage (cached_tokens with vLLM's
+            # --enable-prompt-tokens-details): the Run health page's cache stats
+            payload["stream_options"] = {"include_usage": True}
         enable_thinking = kwargs.get("enable_thinking")
         if enable_thinking is not None:
             payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
