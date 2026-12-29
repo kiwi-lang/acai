@@ -81,6 +81,15 @@ def create_worker_router(
     llm_server = LLMServer(local_prov or provider, workspace=config.workspace)
     registry = discover_tools()
     sandbox_proxy = SandboxProxy(config.sandbox, sandbox_predicate=registry.is_sandboxed)
+    from acai.orchestrator import config_reload as _config_reload
+    _config_reload.on_reload(sandbox_proxy.apply_limits)
+    if config.sandbox.type in ("podman", "docker"):
+        # sandboxes of a killed ACAI process (acai.service restarts with SIGKILL) outlive it
+        import threading
+        from acai.worker.sandbox.container import reap_orphans
+
+        threading.Thread(target=reap_orphans, args=(config.sandbox.type,), name="sandbox-reaper",
+                         daemon=True).start()
 
     from acai.tools.meta import _configure as configure_meta_tools
 

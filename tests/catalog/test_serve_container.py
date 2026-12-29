@@ -122,8 +122,31 @@ class TestMemWatch:
         assert w.peak_used_gb == pytest.approx(112.5)
 
     def test_pressure(self):
-        w = mw.MemWatch(lambda r: None, meminfo_fn=_mem(60), psi_fn=lambda: 35.0)
+        w = mw.MemWatch(lambda r: None, meminfo_fn=_mem(60), psi_fn=lambda: 35.0, confined_fn=lambda p: None)
         assert "pressure" in w.check()
+
+    def test_pressure_confined_to_a_cgroup(self):
+        w = mw.MemWatch(lambda r: None, meminfo_fn=_mem(60), psi_fn=lambda: 35.0,
+                        confined_fn=lambda p: "/sys/fs/cgroup/sandbox")
+        assert w.check() is None                             # a sandbox at its cap: a warning only
+        w._confined = lambda p: None
+        assert w.check() is None                             # just killed: avg10 still decaying
+        w._confined_seen -= 61
+        assert "pressure" in w.check()
+
+    def test_confined_pressure(self, tmp_path):
+        def cg(path, limit, current, full):
+            path.mkdir(parents=True)
+            (path / "memory.max").write_text(f"{limit}\n")
+            (path / "memory.current").write_text(f"{current}\n")
+            (path / "memory.pressure").write_text(
+                f"some avg10={full} avg60=0 avg300=0 total=1\nfull avg10={full} avg60=0 avg300=0 total=1\n")
+        cg(tmp_path / "free", "max", 10, 60.0)               # no limit: not confined
+        cg(tmp_path / "roomy", 100, 50, 60.0)                # far from its limit
+        assert mw.confined_pressure(60.0, root=str(tmp_path)) is None
+        cg(tmp_path / "box", 100, 99, 60.0)
+        assert mw.confined_pressure(60.0, root=str(tmp_path)) == str(tmp_path / "box")
+        assert mw.confined_pressure(200.0, root=str(tmp_path)) is None   # explains too little of it
 
     def test_driver_messages(self):
         w = mw.MemWatch(lambda r: None, meminfo_fn=_mem(60), psi_fn=lambda: None)

@@ -27,12 +27,14 @@ vllm:
 	(. $(VENV)/bin/activate && FLASK_STATIC=$(pwd) acai serve --model "Qwen/Qwen3-Coder-Next-FP8")
 
 # Qwen4-35B-A3B NVFP4 + MTP from the milabench homelab entry, sized to leave the Spark room for other work:
-# 8 sequences, 24 GiB of KV (~2.2M tokens: four solver runs of 250k fit; 6 GiB thrashed the prefix cache)
+# 8 sequences, 16 GiB of KV (vLLM: 1.22M tokens; 24 GiB peaked at 34 % with 4 agents, 6 GiB thrashed the prefix cache)
 # and per-call cached_tokens (the Run health page). Served by the vLLM nightly in
 # QWEN4_VLLM (167 s start, ~68 GiB in all); QWEN4_VLLM= runs the entry's podman image instead (192 s, ~78 GiB).
 # Both get a 65 GiB cap on host memory (systemd scope / podman --memory; GPU allocations are not charged to it)
 # and memwatch, which watches the whole machine; see acai serve --help.
-QWEN4_ARGS ?= --max-num-seqs 8 --kv-cache-memory-bytes 25769803776 --enable-prompt-tokens-details
+# The flags come from the machine profile (acai/machines/gb10.yaml: serve.<entry>.server_args); set
+# QWEN4_ARGS to override them for one launch.
+QWEN4_ARGS ?=
 QWEN4_VLLM ?= /opt/acai/.venv-vllm035/bin/vllm
 
 vllm-qwen4:

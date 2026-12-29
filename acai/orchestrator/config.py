@@ -16,6 +16,7 @@ Usage::
 from __future__ import annotations
 
 import contextvars
+import logging
 import os
 import re
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 
 
+log = logging.getLogger(__name__)
 config_global = contextvars.ContextVar("acai_config", default=None)
 
 ENV_PREFIX = "ACAI"
@@ -55,6 +57,17 @@ def select(*args):
     if prev:
         return prev[0]
     return None
+
+
+def agent_limit() -> int:
+    """``limits.agents`` (env ``ACAI_LIMITS_AGENTS``): a global cap on concurrent agent runs
+    (``tracker.max_runs``) and sandboxes (``worker.max_sandboxes``); 0 or unset = no cap."""
+    return max(0, option("limits.agents", int, 0) or 0)
+
+
+def capped_by_agent_limit(n: int) -> int:
+    lim = agent_limit()
+    return min(n, lim) if lim > 0 else n
 
 
 def option(name, etype, default=None):
@@ -143,7 +156,12 @@ def apply_config(overrides: dict):
 
 
 def load_config(config_file=None):
-    """Load a YAML config file and set it as the global config."""
+    """Load a YAML config file and set it as the global config.
+
+    The machine profile (:mod:`acai.machines`: ``machine:`` in the file, env ``ACAI_MACHINE``,
+    else detected) is merged under it: the file's values win, the profile fills in the rest.
+    ``_machine`` in the result names the profile used."""
+    global loaded_path
     if config_file is None:
         config = {}
     else:
@@ -151,9 +169,34 @@ def load_config(config_file=None):
 
         with open(config_file) as f:
             config = yaml.safe_load(f) or {}
+    loaded_path = os.path.abspath(config_file) if config_file else ""
 
+    config = with_machine_profile(config)
     config_global.set(config)
     return config
+
+
+#: the file :func:`load_config` read last ("" for none): the one a server reloads when it changes
+#: (:mod:`acai.orchestrator.config_reload`)
+loaded_path = ""
+
+
+def with_machine_profile(config: dict) -> dict:
+    from acai import machines
+
+    try:
+        prof = machines.select(config.get("machine"))
+    except ValueError as exc:
+        log.warning("machine profile: %s", exc)
+        prof = None
+    except Exception:
+        log.warning("machine profile: detection failed", exc_info=True)
+        prof = None
+    if prof is None:
+        return config
+    merged = machines.merge_under(prof.get("config") or {}, config)
+    merged["_machine"] = prof["name"]
+    return merged
 
 
 def show_config(config_obj, depth=0):
@@ -201,6 +244,10 @@ class SandboxConfig:
     gpu: bool = sandboxfield(False, backends=_CONTAINER)
     timeout: int = sandboxfield(120)
     memory_limit: str = sandboxfield("4G", backends=_CONTAINER | _FIRECRACKER | _NSJAIL)
+    # CPU share of one sandbox (podman/docker --cpus; 0: no limit).  The container
+    # still sees every host core, so the build and test tools are also told to run
+    # this many jobs (MAKEFLAGS, CMAKE_BUILD_PARALLEL_LEVEL, CTEST_PARALLEL_LEVEL, ...)
+    cpus: int = sandboxfield(0, backends=_CONTAINER)
     writable_paths: list[str] = sandboxfield([], backends=_CONTAINER | _BUBBLEWRAP | _NSJAIL)
     readonly_paths: list[str] = sandboxfield([], backends=_CONTAINER | _BUBBLEWRAP | _NSJAIL)
     # environment variables of the tool server (and so of every command it runs), e.g. a PATH

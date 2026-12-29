@@ -127,18 +127,30 @@ class SandboxProxy:
         sandbox_predicate: Callable[[str], bool] | None = None,
         max_sandboxes: int | None = None,
     ):
+        given_max = max_sandboxes
         if max_sandboxes is None:
             from acai.orchestrator.config import option
             max_sandboxes = option("worker.max_sandboxes", int, 1) or 1
         self._default_config = default_config
         self._sandbox_predicate = sandbox_predicate
-        self.max_sandboxes = max(1, int(max_sandboxes))
+        from acai.orchestrator.config import capped_by_agent_limit
+        self._fixed_max = given_max
+        self.max_sandboxes = max(1, capped_by_agent_limit(int(max_sandboxes)))
         self._parked: dict[str, tuple] = {}
         self._lock = threading.Lock()
         self._sandbox: Sandbox | None = None
         self._effective_config: SandboxConfig | None = None
         self._active_project: str | None = None
         self._active_ident: tuple[int, int] | None = None
+
+    def apply_limits(self, changed: set[str] | None = None) -> None:
+        """Take ``worker.max_sandboxes`` / ``limits.agents`` from the config again (a reload
+        of acai.yaml). A lower limit stops sandboxes as new ones start, like at the limit."""
+        from acai.orchestrator.config import capped_by_agent_limit, option
+        n = self._fixed_max if self._fixed_max is not None else (
+            option("worker.max_sandboxes", int, 1) or 1)
+        with self._lock:
+            self.max_sandboxes = max(1, capped_by_agent_limit(int(n)))
 
     @property
     def running(self) -> bool:

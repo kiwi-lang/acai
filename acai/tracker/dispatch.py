@@ -54,7 +54,9 @@ class Dispatcher:
         self.run_ticket = run_ticket        # async (task_id) -> None, runs to the end
         self.interval = interval
         from acai.orchestrator.config import option   # env ACAI_TRACKER_*, or acai.yaml tracker:
-        self.max_runs = max_runs or option("tracker.max_runs", int, 1) or 1
+        from acai.orchestrator.config import capped_by_agent_limit
+        self._fixed = (max_runs, per_role)  # given by the caller: not taken from the config
+        self.max_runs = capped_by_agent_limit(max_runs or option("tracker.max_runs", int, 1) or 1)
         self.per_role = per_role or option("tracker.per_role", int, 1) or 1
         self.backoff = backoff
         self.name = name
@@ -77,6 +79,17 @@ class Dispatcher:
 
     def wake(self, *_a) -> None:
         """Look now (any thread)."""
+        if self._loop is not None and self._wake is not None:
+            self._loop.call_soon_threadsafe(self._wake.set)
+
+    def apply_limits(self, changed: set[str] | None = None) -> None:
+        """Take ``tracker.max_runs`` / ``tracker.per_role`` / ``limits.agents`` from the config
+        again (a reload of acai.yaml, :mod:`acai.orchestrator.config_reload`). A lower limit
+        lets the runs in flight finish; a higher one starts runs at the next pass, now."""
+        from acai.orchestrator.config import capped_by_agent_limit, option
+        max_runs, per_role = self._fixed
+        self.max_runs = capped_by_agent_limit(max_runs or option("tracker.max_runs", int, 1) or 1)
+        self.per_role = per_role or option("tracker.per_role", int, 1) or 1
         if self._loop is not None and self._wake is not None:
             self._loop.call_soon_threadsafe(self._wake.set)
 

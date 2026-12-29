@@ -247,6 +247,13 @@ def create_router(config: AcaiConfig | None = None,
     lb.set_concurrency(config.worker.concurrency)
     lb.start()
 
+    def _reload_concurrency(changed: set[str]) -> None:
+        if "worker.concurrency" in changed:
+            config.worker.concurrency = lb.set_concurrency(config.worker.concurrency)
+
+    from acai.orchestrator import config_reload as _config_reload
+    _config_reload.on_reload(_reload_concurrency)
+
     router = APIRouter(prefix=prefix, tags=["agent"])
     _socketio_ref: list[SocketIO | None] = [None]
 
@@ -1476,6 +1483,18 @@ def create_router(config: AcaiConfig | None = None,
         from acai.orchestrator.config import config_to_dict
         return config_to_dict(config)
 
+    @router.post("/config/reload")
+    def reload_config():
+        """Apply acai.yaml now (the server also does it within seconds of a change):
+        what changed, and the keys that still need a restart."""
+        from acai.orchestrator import config_reload
+        return config_reload.reload(force=True)
+
+    @router.get("/config/reload")
+    def last_config_reload():
+        from acai.orchestrator import config_reload
+        return config_reload.last() or {}
+
     @router.patch("/config")
     async def patch_config(request: Request):
         from dataclasses import fields as dc_fields
@@ -1696,9 +1715,10 @@ def create_router(config: AcaiConfig | None = None,
 
     @router.get("/version")
     def get_version():
-        import acai as _pkg
         latest = updater.get_latest_version()
-        result: dict = {"version": _pkg.__version__}
+        method = updater.install_method()
+        result: dict = {"version": updater.RUNNING_VERSION, "install": method["kind"],
+                        "can_update": method["command"] is not None}
         if latest:
             result["latest"] = latest
             result["update_available"] = updater.needs_update(latest)
@@ -1769,6 +1789,8 @@ def create_router(config: AcaiConfig | None = None,
     from acai.orchestrator.routes.tracker import create_tracker_router
     from acai.tracker.dispatch import Dispatcher
     dispatcher = Dispatcher(tracker_service, run_ticket_in_server)
+    from acai.orchestrator import config_reload as _config_reload
+    _config_reload.on_reload(dispatcher.apply_limits)
 
     # a ticket that reaches a terminal state (done) loses its clones, sandbox
     # container and run checkpoint; the branch and PR stay
@@ -1976,9 +1998,18 @@ def routes(app, config: AcaiConfig | None = None, prefix: str = "/agent",
         if _sched is not None:
             _sched.ensure_started()
 
+        # acai.yaml changes apply without a restart (acai/orchestrator/config_reload.py)
+        from acai.orchestrator import config as _cfg, config_reload as _config_reload
+        if _cfg.loaded_path and os.environ.get("ACAI_CONFIG_WATCH", "1") != "0":
+            _config_reload.start_watcher(resolved_config, _cfg.loaded_path)
+
         _dispatch = getattr(router, "tracker_dispatcher", None)
         if _dispatch is not None and os.environ.get("ACAI_TRACKER_DISPATCH", "1") != "0":
             await _dispatch.start()
+
+        # an update restarts once the ticket runs in flight are done (see updater.request_restart)
+        if _dispatch is not None:
+            updater.set_restart_hook(lambda: _dispatch.restart_when_idle(updater.restart_service))
 
         async def _start_mcp():
             from acai.orchestrator import mcp_client

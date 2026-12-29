@@ -1,0 +1,27 @@
+# NVIDIA GB10 machines: DGX Spark and the OEM GB10 boxes (Dell Pro Max with GB10, ASUS Ascent GX10, ...).
+# 128 GB of unified memory: the GPU allocates from system RAM, so the model server, its KV cache and
+# the agents' sandboxes share one budget. Tuned on a Dell Pro Max GB10, 2026-12-29:
+#   Qwen4 35B-A3B NVFP4 + MTP with a 16 GiB KV cache: ~79 GiB (vLLM reports 1.22M tokens);
+#   with 4 agents the KV cache peaked at ~750k tokens (34 % of 24 GiB);
+#   4 sandboxes x 8G + ~3.5 GiB for the rest stays under memwatch's kill line (MemTotal - 4 GiB).
+# A value set in the workspace's acai.yaml wins over this file; `acai machine` shows the result.
+name: gb10
+description: NVIDIA GB10 (DGX Spark and OEM GB10 boxes), 128 GB unified memory
+match:
+  gpu: GB10
+config:
+  limits:
+    agents: 4              # concurrent agent runs and sandboxes, whatever the settings below say
+  tracker:
+    max_runs: 4
+    per_role: 4
+  worker:
+    max_sandboxes: 4
+  sandbox:
+    memory_limit: 8G       # builds peak ~3.7 GiB of anon memory; page cache is reclaimed at the cap
+  memwatch:
+    min_available_gb: 4    # kill the model server below this MemAvailable
+  serve:
+    # `acai serve --milabench <entry>` without --server_args takes these
+    homelab-vllm-qwen4-35b-a3b-nvfp4-mtp:
+      server_args: --max-num-seqs 8 --kv-cache-memory-bytes 17179869184 --enable-prompt-tokens-details

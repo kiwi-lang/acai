@@ -62,6 +62,8 @@ def setup(args):
         if os.path.isfile(auto_yaml):
             log.info("auto-discovered config: %s", auto_yaml)
             load_config(auto_yaml)
+        else:
+            load_config(None)           # no file: the machine profile alone
 
     overrides = {}
     if args.db:

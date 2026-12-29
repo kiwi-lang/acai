@@ -57,8 +57,16 @@ class ServeArguments(CommonArguments):
         help="run the entry with this vllm executable instead of its container (the container's -e variables kept)")
     dry_run: bool = argument(default=False, help="print the launch command and exit")
     memwatch: bool = argument(default=True, help="kill the server when the machine runs out of memory")
-    min_available_gb: float = argument(default=8.0, help="memwatch: kill below this MemAvailable (GiB)")
+    min_available_gb: float = argument(default=None, help="memwatch: kill below this MemAvailable (GiB); default: memwatch.min_available_gb of acai.yaml or the machine profile, else 4")
     psi_full: float = argument(default=20.0, help="memwatch: kill above this memory-pressure 'full' avg10 (%)")
+
+
+def profile_server_args(entry_name: str) -> str:
+    """``serve.<entry>.server_args`` of acai.yaml or the machine profile ('' when unset)."""
+    from acai.orchestrator.config import config_global
+
+    serve = (config_global.get() or {}).get("serve") or {}
+    return str(((serve.get(entry_name) or {}) if isinstance(serve, dict) else {}).get("server_args") or "")
 
 
 def apply_server_args(argv: list[str], overrides: str) -> list[str]:
@@ -197,8 +205,9 @@ class Serve(Command):
             from acai.catalog import ActivationError, to_provider
 
             entry = dict(resolve_entry(entry_name, getattr(args, "milabench_config", None)))
-            if getattr(args, "server_args", None):
-                entry["server_argv"] = apply_server_args(entry["server_argv"], args.server_args)
+            server_args = getattr(args, "server_args", None) or profile_server_args(entry_name)
+            if server_args:
+                entry["server_argv"] = apply_server_args(entry["server_argv"], server_args)
             env = {}
             if getattr(args, "vllm_bin", None):
                 from acai.catalog.activate import container_env
@@ -279,6 +288,9 @@ class Serve(Command):
                 print(f"  │ MEMWATCH: {reason}: killing the server", flush=True)
                 server.kill_now()
 
+            if args.min_available_gb is None:
+                from acai.provider.memwatch import min_available_gb
+                args.min_available_gb = min_available_gb()
             watch = MemWatch(_trip, min_available_gb=args.min_available_gb, psi_full=args.psi_full,
                              evict_paths=model_cache_dirs(provider.model),
                              log_path=os.path.join(config.workspace, "logs",
