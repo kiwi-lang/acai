@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, HStack, Heading, NativeSelect, Spinner, Text } from '@chakra-ui/react';
 import { Link } from 'react-router-dom';
+import { MemoryChart } from './MemoryChart';
+import { VegaChart, breakGaps, topLegend } from './VegaChart';
+import type { ChartTheme } from './VegaChart';
+import type { MemoryReport } from './MemoryChart';
 
 // Run health: what goes wrong in agent runs (acai.utils.run_health, GET /run-health).
 
@@ -24,6 +28,8 @@ interface Report {
     events: HealthEvent[];
     llm?: LlmSums;
     servers?: ServerStat[];
+    time_split?: { step: number; buckets: TimeBucket[] };
+    memory?: MemoryReport | null;
 }
 interface LlmSums { calls: number; prompt: number; cached: number; known: number; reused: number; output: number }
 interface ServerDelta { queries: number; hits: number; prompt: number; generated: number;
@@ -33,7 +39,11 @@ interface ServerStat {
     kv_usage: number; kv_tokens: number; live_context: number;
     recent: (ServerDelta & { minutes: number }) | null;
     hourly: Array<ServerDelta & { hour: number }>;
+    throughput?: Array<{ ts: number; prompt_tps: number; gen_tps: number }>;
+    kv?: Array<{ ts: number; usage: number; tokens: number; running: number; waiting: number }>;
 }
+interface TimeBucket { ts: number; first_token: number; generating: number; tools: number;
+                       llm_calls: number; tool_calls: number }
 type RunRow = Report['runs'][number] & { llm_calls?: number; prompt_tokens?: number;
     cached_tokens?: number; cached_known?: number; reused_tokens?: number;
     output_tokens?: number; context_tokens?: number };
@@ -77,9 +87,9 @@ const pct = (a: number, b: number) => (b ? `${((100 * a) / b).toFixed(1)} %` : '
 const sumKinds = (row: Counts, kinds: string[]) => kinds.reduce((n, k) => n + (row[k] || 0), 0);
 
 const STYLE = `
-.rh-root { --surface-1:#ffffff; --s1:#257de0; --s2:#f47230; --s3:#00b894;
+.rh-root { --surface-1:#ffffff; --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --s5:#ee7fac;
   --ink:#1a202c; --ink-2:#5a6472; --grid:#e8e8e8; --row:#f6f7f9; }
-.dark .rh-root { --surface-1:#191919; --s1:#338ced; --s2:#e76624; --s3:#00a888;
+.dark .rh-root { --surface-1:#191919; --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; --s5:#e24d8b;
   --ink:#e8e8e8; --ink-2:#a0a7b1; --grid:#333333; --row:#222222; }
 .rh-root { color: var(--ink); }
 .rh-card { background: var(--surface-1); border: 1px solid var(--grid); border-radius: 10px; padding: 14px 16px; }
@@ -102,6 +112,10 @@ const STYLE = `
 .rh-tip .row { display: flex; justify-content: space-between; gap: 14px; }
 .rh-detail { font-family: ui-monospace, monospace; font-size: 12px; color: var(--ink-2);
   white-space: pre-wrap; word-break: break-word; max-height: 4.5em; overflow: hidden; }
+.rh-scroll { max-height: 480px; overflow: auto; }
+.rh-fill { flex: 1 1 0; min-height: 0; position: relative; }
+.rh-fill > .rh-scroll { position: absolute; inset: 0; max-height: none; }
+.rh-scroll .rh-table thead th { position: sticky; top: 0; background: var(--surface-1); z-index: 1; }
 .rh-btn { font-size: 12px; color: var(--ink-2); text-decoration: underline; cursor: pointer; background: none; border: 0; }
 `;
 
@@ -119,37 +133,67 @@ function Tile({ label, value, sub }: { label: string; value: string | number; su
     );
 }
 
+function ChartHeader({ title, asTable, onToggle }: { title: string; asTable: boolean; onToggle: () => void }) {
+    return (
+        <HStack justify="space-between" mb={1}>
+            <Text fontWeight={600} fontSize="14px">{title}</Text>
+            <button className="rh-btn" onClick={onToggle}>{asTable ? 'Chart' : 'Table'}</button>
+        </HStack>
+    );
+}
+
 function HourlyChart({ hourly }: { hourly: Report['hourly'] }) {
-    const [hover, setHover] = useState<number | null>(null);
     const [asTable, setAsTable] = useState(false);
     const rows = hourly.map(h => ({
         hour: h.hour, calls: h.calls,
         values: GROUPS.map(g => sumKinds(h, g.kinds)),
     }));
-    const max = Math.max(1, ...rows.map(r => r.values.reduce((a, b) => a + b, 0)));
-    const W = 900, H = 180, padL = 36, padB = 22, padT = 8;
-    const plotW = W - padL - 8, plotH = H - padB - padT;
-    const n = Math.max(1, rows.length);
-    const slot = plotW / n;
-    const barW = Math.max(2, Math.min(28, slot - 2));
-    const ticks = [0, Math.round(max / 2), max].filter((v, i, a) => a.indexOf(v) === i);
-    const y = (v: number) => padT + plotH - (v / max) * plotH;
-    const colors = ['var(--s1)', 'var(--s2)', 'var(--s3)'];
-    const labelEvery = Math.ceil(n / 8);
+    const labels = GROUPS.map(g => g.label);
+    const build = (t: ChartTheme, width: number) => {
+        const wide = rows.map(r => ({
+            t: r.hour * 1000, t2: (r.hour + 3600) * 1000, calls: r.calls,
+            ...Object.fromEntries(labels.map((l, i) => [l, r.values[i]])),
+        }));
+        return {
+            data: { values: wide },
+            layer: [
+                {
+                    // hover band: the whole hour, with every group in the tooltip
+                    params: [{ name: 'hover', select: { type: 'point', on: 'pointerover', clear: 'pointerout' } }],
+                    mark: { type: 'rect', color: t.row },
+                    encoding: {
+                        x: { field: 't', type: 'temporal' }, x2: { field: 't2' },
+                        opacity: { condition: { param: 'hover', empty: false, value: 1 }, value: 0 },
+                        tooltip: [
+                            { field: 't', type: 'temporal', title: 'Hour', format: '%b %d %H:00' },
+                            { field: 'calls', type: 'quantitative', title: 'Tool calls' },
+                            ...labels.map(l => ({ field: l, type: 'quantitative', title: l })),
+                        ],
+                    },
+                },
+                {
+                    transform: [{ fold: labels, as: ['group', 'n'] },
+                                { calculate: `indexof(${JSON.stringify(labels)}, datum.group)`, as: 'k' },
+                                { filter: 'datum.n > 0' }],
+                    // x and x2 on a time scale make vega-lite draw horizontal bars unless told
+                    mark: { type: 'bar', orient: 'vertical', stroke: t.surface, strokeWidth: 2, tooltip: null },
+                    encoding: {
+                        x: { field: 't', type: 'temporal', title: null,
+                             axis: { format: '%H:%M', tickCount: 8 } },
+                        x2: { field: 't2' },
+                        y: { field: 'n', type: 'quantitative', stack: 'zero', title: null, axis: { tickMinStep: 1, format: 'd' } },
+                        color: { field: 'group', type: 'nominal', scale: { domain: labels, range: t.slots.slice(0, 3) },
+                                 legend: topLegend(labels, width - 60, t.font) },
+                        order: { field: 'k', type: 'quantitative' },
+                    },
+                },
+            ],
+        };
+    };
 
     return (
         <div className="rh-card">
-            <HStack justify="space-between" mb={2}>
-                <Text fontWeight={600} fontSize="14px">Problems per hour</Text>
-                <HStack gap={4}>
-                    <div className="rh-legend">
-                        {GROUPS.map((g, i) => <span key={g.key}><i style={{ background: colors[i] }} />{g.label}</span>)}
-                    </div>
-                    <button className="rh-btn" onClick={() => setAsTable(t => !t)}>
-                        {asTable ? 'Chart' : 'Table'}
-                    </button>
-                </HStack>
-            </HStack>
+            <ChartHeader title="Problems per hour" asTable={asTable} onToggle={() => setAsTable(v => !v)} />
             {asTable ? (
                 <table className="rh-table">
                     <thead><tr><th>Hour</th><th className="n">Tool calls</th>
@@ -160,66 +204,317 @@ function HourlyChart({ hourly }: { hourly: Report['hourly'] }) {
                     ))}</tbody>
                 </table>
             ) : (
-                <div style={{ position: 'relative' }}>
-                    <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img"
-                         aria-label="Problems per hour, stacked by group"
-                         onMouseLeave={() => setHover(null)}>
-                        {ticks.map(t => (
-                            <g key={t}>
-                                <line x1={padL} x2={W - 8} y1={y(t)} y2={y(t)} stroke="var(--grid)" strokeWidth={1} />
-                                <text x={padL - 6} y={y(t) + 4} textAnchor="end" fontSize={11} fill="var(--ink-2)">{t}</text>
-                            </g>
-                        ))}
-                        {rows.map((r, i) => {
-                            const x = padL + i * slot + (slot - barW) / 2;
-                            let acc = 0;
-                            const segs = r.values.map((v, gi) => {
-                                if (!v) return null;
-                                const y0 = y(acc), y1 = y(acc + v);
-                                acc += v;
-                                const top = r.values.slice(gi + 1).every(x2 => !x2);
-                                const h = Math.max(1, y0 - y1 - (top ? 0 : 2));
-                                return top && h > 4
-                                    ? <path key={gi} fill={colors[gi]} d={
-                                        `M${x},${y1 + h} V${y1 + 4} Q${x},${y1} ${x + 4},${y1} H${x + barW - 4} ` +
-                                        `Q${x + barW},${y1} ${x + barW},${y1 + 4} V${y1 + h} Z`} />
-                                    : <rect key={gi} x={x} y={y1} width={barW} height={h} fill={colors[gi]} />;
-                            });
-                            return (
-                                <g key={r.hour}>
-                                    {hover === i && <rect x={padL + i * slot} y={padT} width={slot} height={plotH}
-                                                          fill="var(--row)" />}
-                                    {segs}
-                                    <rect x={padL + i * slot} y={padT} width={slot} height={plotH + padB}
-                                          fill="transparent" onMouseEnter={() => setHover(i)} />
-                                    {i % labelEvery === 0 && (
-                                        <text x={padL + i * slot + slot / 2} y={H - 6} textAnchor="middle"
-                                              fontSize={11} fill="var(--ink-2)">
-                                            {new Date(r.hour * 1000).toLocaleTimeString([], { hour: '2-digit' })}
-                                        </text>
-                                    )}
-                                </g>
-                            );
-                        })}
-                        <line x1={padL} x2={W - 8} y1={padT + plotH} y2={padT + plotH} stroke="var(--ink-2)" strokeWidth={1} />
-                    </svg>
-                    {hover !== null && rows[hover] && (
-                        <div className="rh-tip" style={{
-                            left: `${Math.min(80, ((padL + hover * slot + slot) / W) * 100)}%`, top: 4 }}>
-                            <div style={{ fontWeight: 600, marginBottom: 4 }}>{fmtHour(rows[hover].hour)}</div>
-                            <div className="row"><span>Tool calls</span><span>{rows[hover].calls}</span></div>
-                            {GROUPS.map((g, gi) => (
-                                <div key={g.key} className="row">
-                                    <span><i style={{ display: 'inline-block', width: 8, height: 8, borderRadius: 2,
-                                                       background: colors[gi], marginRight: 6 }} />{g.label}</span>
-                                    <span>{rows[hover].values[gi]}</span>
-                                </div>
-                            ))}
-                        </div>
-                    )}
-                </div>
+                <VegaChart build={build} height={170} label="Problems per hour, stacked by group" deps={[hourly]} />
             )}
         </div>
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Time charts: x is wall time over the selected window
+// ---------------------------------------------------------------------------
+
+const fmtNum = (v: number) => (v >= 1e4 ? `${(v / 1e3).toFixed(0)}k`
+    : v >= 1e3 ? `${(v / 1e3).toFixed(1)}k` : v >= 10 ? v.toFixed(0) : v.toFixed(v ? 1 : 0));
+
+/** x axis of a time chart: hours, or days and hours past two days */
+const timeAxis = (x0: number, x1: number) => ({
+    field: 't', type: 'temporal', title: null,
+    scale: { domain: [x0 * 1000, x1 * 1000] },
+    axis: { format: x1 - x0 > 2 * 86400 ? '%a %H:00' : '%H:%M', tickCount: 6 },
+});
+
+interface LineSeries { name: string; points: Array<{ ts: number; v: number }> }
+
+function LineChart({ title, unit, series, x0, x1, note }: {
+    title: string; unit: string; series: LineSeries[]; x0: number; x1: number; note?: string;
+}) {
+    const [asTable, setAsTable] = useState(false);
+    const allTs = Array.from(new Set(series.flatMap(s => s.points.map(p => p.ts)))).sort((a, b) => a - b);
+    const names = series.map(s => s.name);
+    const build = (t: ChartTheme, width: number) => {
+        // long rows, a null in each gap of more than 3 steps: the line breaks there (server down)
+        const long = series.flatMap(s => {
+            const pts = s.points.map(p => ({ t: p.ts * 1000, name: s.name, v: p.v as number | null }));
+            const step = pts.length > 1 ? Math.min(...pts.slice(1).map((p, i) => p.t - pts[i].t)) : 60000;
+            return breakGaps(pts, 3 * step, tt => ({ t: tt, name: s.name, v: null }));
+        });
+        const color = { field: 'name', type: 'nominal',
+                        scale: { domain: names, range: t.slots.slice(0, names.length) },
+                        legend: names.length > 1 ? topLegend(names, width - 60, t.font) : null };
+        return {
+            data: { values: long },
+            encoding: { x: timeAxis(x0, x1) },
+            layer: [
+                { mark: { type: 'line', strokeWidth: 2, strokeJoin: 'round', strokeCap: 'round' },
+                  encoding: { y: { field: 'v', type: 'quantitative', title: unit }, color } },
+                {
+                    // crosshair: the sample nearest the pointer, every series in the tooltip
+                    transform: [{ filter: 'datum.v !== null' },
+                                { pivot: 'name', value: 'v', groupby: ['t'] }],
+                    params: [{ name: 'hover', select: { type: 'point', fields: ['t'], nearest: true,
+                                                         on: 'pointermove', clear: 'pointerout' } }],
+                    mark: { type: 'rule', color: t.ink2, strokeDash: [3, 3] },
+                    encoding: {
+                        opacity: { condition: { param: 'hover', empty: false, value: 1 }, value: 0 },
+                        tooltip: [{ field: 't', type: 'temporal', title: 'Time', format: '%b %d %H:%M' },
+                                  ...names.map(n => ({ field: n, type: 'quantitative', title: `${n} (${unit})`, format: ',.1f' }))],
+                    },
+                },
+                {
+                    transform: [{ filter: { param: 'hover', empty: false } }, { filter: 'datum.v !== null' }],
+                    mark: { type: 'point', filled: true, size: 64, stroke: t.surface, strokeWidth: 2, opacity: 1 },
+                    encoding: { y: { field: 'v', type: 'quantitative' }, color: { ...color, legend: null } },
+                },
+            ],
+        };
+    };
+    return (
+        <div className="rh-card" style={{ flex: '1 1 420px', minWidth: 0 }}>
+            <ChartHeader title={title} asTable={asTable} onToggle={() => setAsTable(v => !v)} />
+            {note && <Text fontSize="12px" color="var(--ink-2)" mb={1}>{note}</Text>}
+            {!allTs.length ? <Text fontSize="13px" color="gray.500">No samples in this window.</Text> : asTable ? (
+                <Box maxH="260px" overflowY="auto">
+                    <table className="rh-table">
+                        <thead><tr><th>Time</th>{series.map(s => <th key={s.name} className="n">{s.name}</th>)}</tr></thead>
+                        <tbody>{[...allTs].reverse().map(ts => (
+                            <tr key={ts}><td>{fmtTime(ts)}</td>{series.map(s => {
+                                const p = s.points.find(q => q.ts === ts);
+                                return <td key={s.name} className="n">{p ? fmtNum(p.v) : '–'}</td>;
+                            })}</tr>
+                        ))}</tbody>
+                    </table>
+                </Box>
+            ) : (
+                <VegaChart build={build} height={names.length > 1 ? 190 : 160} label={title} deps={[JSON.stringify(series), x0, x1]} />
+            )}
+        </div>
+    );
+}
+
+/** Generated tokens per second (left axis, solid) with the host's CPU use (right axis, dashed,
+ *  % of all cores): the whole machine, and the sandboxes, where the agents' tool calls run. */
+function TokCpuChart({ tok, mem, x0, x1 }: {
+    tok: LineSeries[]; mem: MemoryReport | null | undefined; x0: number; x1: number;
+}) {
+    const [asTable, setAsTable] = useState(false);
+    const samples = (mem?.samples || []).filter(m => m.cpu_all !== null && m.cpu_all !== undefined);
+    const cores = samples.length ? samples[samples.length - 1].cpu_cores || 0 : 0;
+    const cpu: LineSeries[] = samples.length ? [
+        { name: 'CPU, whole host', points: samples.map(m => ({ ts: m.ts, v: m.cpu_all as number })) },
+        { name: 'CPU, sandboxes (tool calls)',
+          points: samples.map(m => ({ ts: m.ts, v: (m.cpu_sandboxes ?? 0) as number })) },
+    ] : [];
+    const all = [...tok, ...cpu];
+    const names = all.map(s => s.name);
+    const cpuNames = new Set(cpu.map(s => s.name));
+    const unitOf = (n: string) => (cpuNames.has(n) ? '%' : 'tok/s');
+    const cpuTitle = `CPU, % of ${cores || 'all'} cores`;
+    const allTs = Array.from(new Set(all.flatMap(s => s.points.map(p => p.ts)))).sort((a, b) => a - b);
+    const build = (t: ChartTheme, width: number) => {
+        const long = all.flatMap(s => {
+            const axis = cpuNames.has(s.name) ? 'cpu' : 'tok';
+            const pts = s.points.map(p => ({ t: p.ts * 1000, name: s.name, axis, v: p.v as number | null }));
+            const step = pts.length > 1 ? Math.min(...pts.slice(1).map((p, i) => p.t - pts[i].t)) : 60000;
+            return breakGaps(pts, 3 * step, tt => ({ t: tt, name: s.name, axis, v: null }));
+        });
+        const color = { field: 'name', type: 'nominal',
+                        scale: { domain: names, range: t.slots.slice(0, names.length) },
+                        legend: topLegend(names, width - 60, t.font) };
+        return {
+            data: { values: long },
+            encoding: { x: timeAxis(x0, x1) },
+            layer: [
+                { transform: [{ filter: "datum.axis === 'tok'" }],
+                  mark: { type: 'line', strokeWidth: 2, strokeJoin: 'round', strokeCap: 'round' },
+                  encoding: { y: { field: 'v', type: 'quantitative', title: 'tok/s', axis: { orient: 'left' } },
+                              color } },
+                { transform: [{ filter: "datum.axis === 'cpu'" }],
+                  mark: { type: 'line', strokeWidth: 2, strokeDash: [5, 3], strokeJoin: 'round' },
+                  encoding: { y: { field: 'v', type: 'quantitative', title: cpuTitle,
+                                   scale: { domain: [0, 100] }, axis: { orient: 'right', grid: false } },
+                              color } },
+                {
+                    // crosshair: the sample nearest the pointer, every series in the tooltip
+                    transform: [{ filter: 'datum.v !== null' },
+                                { pivot: 'name', value: 'v', groupby: ['t'] }],
+                    params: [{ name: 'hover', select: { type: 'point', fields: ['t'], nearest: true,
+                                                         on: 'pointermove', clear: 'pointerout' } }],
+                    mark: { type: 'rule', color: t.ink2, strokeDash: [3, 3] },
+                    encoding: {
+                        opacity: { condition: { param: 'hover', empty: false, value: 1 }, value: 0 },
+                        tooltip: [{ field: 't', type: 'temporal', title: 'Time', format: '%b %d %H:%M' },
+                                  ...names.map(n => ({ field: n, type: 'quantitative',
+                                                       title: `${n} (${unitOf(n)})`, format: ',.1f' }))],
+                    },
+                },
+            ],
+            resolve: { scale: { y: 'independent' } },
+        };
+    };
+    const title = 'Generated tokens per second and CPU';
+    return (
+        <div className="rh-card" style={{ flex: '1 1 420px', minWidth: 0 }}>
+            <ChartHeader title={title} asTable={asTable} onToggle={() => setAsTable(v => !v)} />
+            <Text fontSize="12px" color="var(--ink-2)" mb={1}>
+                Solid, left axis: generated tokens per second, from the inference server's counters (all
+                clients). Dashed, right axis: CPU use over each minute, % of all cores: the whole host,
+                and the sandbox containers, where the agents' tool calls (builds, tests) run.
+                {!cpu.length && ' No CPU samples yet (taken every minute by a server that has them).'}
+            </Text>
+            {!allTs.length ? <Text fontSize="13px" color="gray.500">No samples in this window.</Text> : asTable ? (
+                <Box maxH="260px" overflowY="auto">
+                    <table className="rh-table">
+                        <thead><tr><th>Time</th>{all.map(s => <th key={s.name} className="n">{s.name} ({unitOf(s.name)})</th>)}</tr></thead>
+                        <tbody>{[...allTs].reverse().map(ts => (
+                            <tr key={ts}><td>{fmtTime(ts)}</td>{all.map(s => {
+                                const p = s.points.find(q => q.ts === ts);
+                                return <td key={s.name} className="n">{p ? fmtNum(p.v) : '–'}</td>;
+                            })}</tr>
+                        ))}</tbody>
+                    </table>
+                </Box>
+            ) : (
+                <VegaChart build={build} height={200} label={title}
+                           deps={[JSON.stringify(all), x0, x1, cores]} />
+            )}
+        </div>
+    );
+}
+
+const PHASES: Array<{ key: 'first_token' | 'generating' | 'tools'; label: string }> = [
+    { key: 'first_token', label: 'Waiting for the first token' },
+    { key: 'generating', label: 'Generating' },
+    { key: 'tools', label: 'Running tools' },
+];
+
+function TimeSplitChart({ split, x0, x1, missing }: {
+    split: NonNullable<Report['time_split']>; x0: number; x1: number; missing?: boolean;
+}) {
+    const [asTable, setAsTable] = useState(false);
+    const rows = split.buckets;
+    const total = (b: TimeBucket) => b.first_token + b.generating + b.tools;
+    const sums = PHASES.map(p => rows.reduce((a, b) => a + b[p.key], 0));
+    const all = sums.reduce((a, b) => a + b, 0);
+    const labels = PHASES.map((p, i) => `${p.label}${all ? ` ${Math.round((100 * sums[i]) / all)} %` : ''}`);
+    const mins = Math.round(split.step / 60);
+    const build = (t: ChartTheme, width: number) => {
+        // a bucket's value is drawn at its middle
+        const wide = rows.map(b => ({
+            t: (b.ts + split.step / 2) * 1000, llm: b.llm_calls, tools_n: b.tool_calls,
+            ...Object.fromEntries(PHASES.map((p, i) => [labels[i], +b[p.key].toFixed(3)])),
+        }));
+        return {
+            data: { values: wide },
+            encoding: { x: timeAxis(x0, x1) },
+            layer: [
+                {
+                    transform: [{ fold: labels, as: ['phase', 'runs'] },
+                                { calculate: `indexof(${JSON.stringify(labels)}, datum.phase)`, as: 'k' }],
+                    mark: { type: 'area' },
+                    encoding: {
+                        y: { field: 'runs', type: 'quantitative', stack: 'zero', title: 'runs' },
+                        color: { field: 'phase', type: 'nominal', scale: { domain: labels, range: t.slots.slice(0, 3) },
+                                 legend: topLegend(labels, width - 60, t.font) },
+                        order: { field: 'k', type: 'quantitative' },
+                    },
+                },
+                {
+                    params: [{ name: 'hover', select: { type: 'point', fields: ['t'], nearest: true,
+                                                         on: 'pointermove', clear: 'pointerout' } }],
+                    mark: { type: 'rule', color: t.ink2, strokeDash: [3, 3] },
+                    encoding: {
+                        opacity: { condition: { param: 'hover', empty: false, value: 1 }, value: 0 },
+                        tooltip: [
+                            { field: 't', type: 'temporal', title: `Time (${mins} min)`, format: '%b %d %H:%M' },
+                            ...[...labels].reverse().map(l => ({ field: l, type: 'quantitative', title: `${l} (runs)`, format: '.2f' })),
+                            { field: 'llm', type: 'quantitative', title: 'LLM calls' },
+                            { field: 'tools_n', type: 'quantitative', title: 'Tool calls' },
+                        ],
+                    },
+                },
+            ],
+        };
+    };
+    return (
+        <div className="rh-card">
+            <ChartHeader title="Where the runs' time goes" asTable={asTable} onToggle={() => setAsTable(v => !v)} />
+            <Text fontSize="12px" color="var(--ink-2)" mb={1}>
+                Runs busy in each phase (y: runs), on average over {mins} min (time summed over the runs working at once,
+                counted when a call ends). The gap up to the number of runs working is time between calls.
+            </Text>
+            {!rows.some(total) ? <Text fontSize="13px" color="gray.500">{missing
+                ? 'The ACAI server does not record call times yet: it fills in after the server restarts on the new code.'
+                : 'No timed calls in this window yet (times are recorded from the restart that added them).'}</Text> : asTable ? (
+                <Box maxH="260px" overflowY="auto">
+                    <table className="rh-table">
+                        <thead><tr><th>Time</th>{PHASES.map(p => <th key={p.key} className="n">{p.label}</th>)}
+                            <th className="n">LLM calls</th><th className="n">Tool calls</th></tr></thead>
+                        <tbody>{rows.filter(total).reverse().map(b => (
+                            <tr key={b.ts}><td>{fmtTime(b.ts)}</td>
+                                {PHASES.map(p => <td key={p.key} className="n">{b[p.key].toFixed(2)}</td>)}
+                                <td className="n">{b.llm_calls}</td><td className="n">{b.tool_calls}</td></tr>
+                        ))}</tbody>
+                    </table>
+                </Box>
+            ) : (
+                <VegaChart build={build} height={200} label="Runs busy per phase, stacked" deps={[split, x0, x1]} />
+            )}
+        </div>
+    );
+}
+
+function MemorySection({ data }: { data: Report }) {
+    const mem = data.memory;
+    if (mem === undefined) return null;     // an older server
+    const m = mem || { step: 0, samples: [], latest: null, peak: null };
+    const now = m.latest, peak = m.peak;
+    const g = (v: number | null | undefined) => (v === null || v === undefined ? '–' : `${v.toFixed(1)} GiB`);
+    return (
+        <Box display="flex" flexDirection="column" gap={3}>
+            <Heading size="md">Memory</Heading>
+            {now && peak && (
+                <div className="rh-tiles">
+                    <Tile label="Used now" value={g(now.used)} sub={`of ${g(now.total)} · ${g(now.cached)} page cache`} />
+                    <Tile label="Peak used" value={g(peak.used)} sub={fmtTime(peak.ts)} />
+                    <Tile label="Room left at the peak" value={g(peak.floor - peak.used)}
+                          sub="before memwatch kills the LLM server" />
+                    <Tile label="Sandboxes running" value={now.sandbox_count}
+                          sub={`${g(now.sandboxes)} used · ${g(now.sandbox_cap)} if all slots fill`} />
+                </div>
+            )}
+            <div className="rh-card">
+                <MemoryChart mem={m} x0={data.since} x1={Date.now() / 1000} />
+                <Text fontSize="12px" color="var(--ink-2)" mt={1}>
+                    Used = total − available, sampled every minute (each point is the highest sample of
+                    its interval). The GPU allocates from system RAM and is charged to no cgroup: that part
+                    is used memory minus all cgroups. Dotted line: memory used if every sandbox slot filled
+                    its limit.
+                </Text>
+            </div>
+        </Box>
+    );
+}
+
+function ThroughputSection({ data }: { data: Report }) {
+    const x1 = Date.now() / 1000, x0 = data.since;
+    const servers = [...(data.servers || [])].sort((a, b) => a.endpoint.localeCompare(b.endpoint)).slice(0, 3);
+    const name = (s: ServerStat) => s.model || s.endpoint;
+    const mk = (key: 'prompt_tps' | 'gen_tps'): LineSeries[] => servers.map(s => ({
+        name: name(s), points: (s.throughput || []).map(p => ({ ts: p.ts, v: p[key] })),
+    }));
+    return (
+        <Box display="flex" flexDirection="column" gap={3}>
+            <Heading size="md">Throughput and time</Heading>
+            <HStack align="stretch" gap={3} wrap="wrap">
+                <TokCpuChart tok={mk('gen_tps')} mem={data.memory} x0={x0} x1={x1} />
+                <LineChart title="Prompt tokens per second" unit="tok/s" series={mk('prompt_tps')} x0={x0} x1={x1}
+                           note="Prompt tokens of the requests, the part the prefix cache served included." />
+            </HStack>
+            {/* an older server sends no time_split: show the chart with why it is empty */}
+            <TimeSplitChart split={data.time_split || { step: 300, buckets: [] }} x0={x0} x1={x1}
+                            missing={!data.time_split} />
+        </Box>
     );
 }
 
@@ -231,6 +526,85 @@ const fmtTok = (n: number | null | undefined) => {
     return String(Math.round(v));
 };
 const rate = (r: number | null | undefined) => (r === null || r === undefined ? '–' : `${(100 * r).toFixed(1)} %`);
+
+function KvChart({ servers, x0, x1 }: { servers: ServerStat[]; x0: number; x1: number }) {
+    const [asTable, setAsTable] = useState(false);
+    const list = servers.filter(s => (s.kv || []).length).slice(0, 3);
+    const name = (s: ServerStat) => s.model || s.endpoint;
+    const rows = list.flatMap(s => (s.kv || []).map(p => ({
+        t: p.ts * 1000, name: name(s), pct: +(100 * p.usage).toFixed(1),
+        used: Math.round(p.usage * p.tokens), size: p.tokens, running: p.running, waiting: p.waiting })));
+    const peak = rows.reduce((m, r) => (r.pct > m.pct ? r : m), rows[0] || { pct: 0, used: 0, size: 0 } as any);
+    const names = list.map(name);
+    const build = (t: ChartTheme, width: number) => {
+        // points are each bucket's peak sample, so neighbours can be seconds apart: the median
+        // spacing, not the smallest, tells a gap (server down) from the sampling
+        const diffs = rows.slice(1).map((r, i) => r.t - rows[i].t).filter(d => d > 0).sort((a, b) => a - b);
+        const step = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 60000;
+        const long = names.flatMap(n => breakGaps(rows.filter(r => r.name === n), 3 * step,
+                                                   tt => ({ t: tt, name: n, pct: null as any } as any)));
+        return {
+            data: { values: long },
+            encoding: { x: timeAxis(x0, x1) },
+            layer: [
+                { mark: { type: 'line', strokeWidth: 2, strokeJoin: 'round', interpolate: 'step-after' },
+                  encoding: { y: { field: 'pct', type: 'quantitative', title: '% of KV cache',
+                                   scale: { domain: [0, 100] }, axis: { labelExpr: "datum.value + ' %'" } },
+                              color: { field: 'name', type: 'nominal', scale: { domain: names, range: t.slots.slice(0, names.length) },
+                                       legend: names.length > 1 ? topLegend(names, width - 60, t.font) : null } } },
+                {
+                    data: { values: [{ y: peak.pct }] },
+                    layer: [
+                        { mark: { type: 'rule', strokeDash: [6, 4], strokeWidth: 1, color: t.ink2 },
+                          encoding: { y: { field: 'y', type: 'quantitative' }, x: null } },
+                        { mark: { type: 'text', align: 'left', baseline: 'bottom', dx: 4, dy: -3, color: t.ink2 },
+                          encoding: { y: { field: 'y', type: 'quantitative' }, x: { value: 0 },
+                                      text: { value: `peak ${peak.pct} % (${fmtTok(peak.used)} of ${fmtTok(peak.size)} tokens)` } } },
+                    ],
+                },
+                {
+                    transform: [{ filter: 'datum.pct !== null' }],
+                    params: [{ name: 'hover', select: { type: 'point', fields: ['t'], nearest: true,
+                                                         on: 'pointermove', clear: 'pointerout' } }],
+                    mark: { type: 'rule', color: t.ink2, strokeDash: [3, 3] },
+                    encoding: {
+                        opacity: { condition: { param: 'hover', empty: false, value: 1 }, value: 0 },
+                        tooltip: [{ field: 't', type: 'temporal', title: 'Time', format: '%b %d %H:%M' },
+                                  { field: 'name', title: 'Server' },
+                                  { field: 'pct', type: 'quantitative', title: 'KV cache used (%)' },
+                                  { field: 'used', type: 'quantitative', title: 'Tokens in it', format: ',' },
+                                  { field: 'running', type: 'quantitative', title: 'Requests running' },
+                                  { field: 'waiting', type: 'quantitative', title: 'Requests waiting' }],
+                    },
+                },
+            ],
+        };
+    };
+    return (
+        <div className="rh-card">
+            <ChartHeader title="KV cache used" asTable={asTable} onToggle={() => setAsTable(v => !v)} />
+            <Text fontSize="12px" color="var(--ink-2)" mb={1}>
+                Share of the server's KV cache held by requests in flight, sampled every minute (each point is the
+                highest sample of its interval). Room above the peak is what the cache can give back.
+            </Text>
+            {!rows.length ? <Text fontSize="13px" color="gray.500">No KV samples in this window.</Text> : asTable ? (
+                <Box maxH="260px" overflowY="auto">
+                    <table className="rh-table">
+                        <thead><tr><th>Time</th><th>Server</th><th className="n">KV used</th><th className="n">Tokens</th>
+                            <th className="n">Running</th><th className="n">Waiting</th></tr></thead>
+                        <tbody>{[...rows].reverse().map(r => (
+                            <tr key={`${r.name}-${r.t}`}><td>{fmtTime(r.t / 1000)}</td><td>{r.name}</td>
+                                <td className="n">{r.pct} %</td><td className="n">{fmtTok(r.used)}</td>
+                                <td className="n">{r.running}</td><td className="n">{r.waiting}</td></tr>
+                        ))}</tbody>
+                    </table>
+                </Box>
+            ) : (
+                <VegaChart build={build} height={180} label="KV cache used over time" deps={[JSON.stringify(rows), x0, x1]} />
+            )}
+        </div>
+    );
+}
 
 function ServerCard({ s }: { s: ServerStat }) {
     const [hourly, setHourly] = useState(false);
@@ -286,16 +660,35 @@ function ServerCard({ s }: { s: ServerStat }) {
     );
 }
 
-function ContextRuns({ runs }: { runs: RunRow[] }) {
-    const data = runs.filter(r => r.llm_calls).map(r => ({
+// "Last seen" choices of the Context per run table, in minutes (0: the whole window)
+const SEEN = [{ m: 60, label: 'Last seen < 60 min' }, { m: 360, label: 'Last seen < 6 h' },
+              { m: 0, label: 'Whole window' }];
+
+function SeenSelect({ value, onChange }: { value: number; onChange: (m: number) => void }) {
+    return (
+        <NativeSelect.Root size="sm" width="190px">
+            <NativeSelect.Field value={String(value)} onChange={e => onChange(Number(e.target.value))}>
+                {SEEN.map(o => <option key={o.m} value={o.m}>{o.label}</option>)}
+            </NativeSelect.Field>
+            <NativeSelect.Indicator />
+        </NativeSelect.Root>
+    );
+}
+const seenText = (m: number) => (m ? `in the last ${m < 120 ? `${m} min` : `${m / 60} h`}` : 'in this period');
+
+function ContextRuns({ runs, seenMin }: { runs: RunRow[]; seenMin: number }) {
+    const cut = seenMin ? Date.now() / 1000 - seenMin * 60 : 0;
+    const data = runs.filter(r => r.llm_calls && r.last_at >= cut).map(r => ({
         ...r,
         avg: (r.prompt_tokens || 0) / Math.max(1, r.llm_calls || 1),
         reused_share: r.prompt_tokens ? (r.reused_tokens || 0) / r.prompt_tokens : 0,
         cached_share: r.cached_known && r.prompt_tokens ? (r.cached_tokens || 0) / r.prompt_tokens : -1,
     }));
     const { sorted, th } = useSorted(data, 'last_at');
-    if (!data.length) return <Text fontSize="13px" color="gray.500">No LLM calls recorded in this period.</Text>;
+    if (!data.length) return <Text fontSize="13px" color="gray.500">
+        No LLM calls recorded {seenText(seenMin)}.</Text>;
     return (
+        <div className="rh-scroll">
         <table className="rh-table">
             <thead><tr>{th('title', 'Run', false)}{th('status', 'Status', false)}{th('llm_calls', 'LLM calls')}
                 {th('context_tokens', 'Context now')}{th('avg', 'Avg prompt')}{th('prompt_tokens', 'Prompt tokens')}
@@ -319,6 +712,7 @@ function ContextRuns({ runs }: { runs: RunRow[] }) {
                 </tr>
             ))}</tbody>
         </table>
+        </div>
     );
 }
 
@@ -340,8 +734,9 @@ function useSorted<T extends Record<string, any>>(rows: T[], initial: SortKey) {
     return { sorted, th };
 }
 
-function TicketsTable({ rows }: { rows: TicketRow[] }) {
-    const data: TicketRow[] = rows.map(r => ({
+function TicketsTable({ rows, seenMin }: { rows: TicketRow[]; seenMin: number }) {
+    const cut = seenMin ? Date.now() / 1000 - seenMin * 60 : 0;
+    const data: TicketRow[] = rows.filter(r => (r.last_at || 0) >= cut).map(r => ({
         ...r,
         repeats: (r.loop_repeat || 0),
         refused: (r.loop_block || 0) + (r.loop_cap || 0),
@@ -349,7 +744,7 @@ function TicketsTable({ rows }: { rows: TicketRow[] }) {
         failed: (r.context_overflow || 0) + (r.limit || 0) + (r.run_error || 0) + (r.loop_stop || 0),
     }));
     const { sorted, th } = useSorted(data, 'last_at');
-    if (!rows.length) return <Text fontSize="13px" color="gray.500">No ticket runs in this period.</Text>;
+    if (!data.length) return <Text fontSize="13px" color="gray.500">No ticket runs {seenText(seenMin)}.</Text>;
     return (
         <table className="rh-table">
             <thead><tr>
@@ -371,7 +766,8 @@ function TicketsTable({ rows }: { rows: TicketRow[] }) {
                     </td>
                     <td className="n"><Num v={r.runs} /></td>
                     <td className="n"><Num v={r.calls} /></td>
-                    <td className="n"><Num v={r.errors} /> <span className="rh-zero">{r.calls ? pct(r.errors, r.calls) : ''}</span></td>
+                    <td className="n"><Num v={r.errors} />
+                        {r.calls ? <div style={{ fontSize: 11.5, color: 'var(--ink-2)' }}>{pct(r.errors, r.calls)}</div> : null}</td>
                     <td className="n"><Num v={r.repeats} /></td>
                     <td className="n"><Num v={r.refused} /></td>
                     <td className="n"><Num v={r.failed} /></td>
@@ -409,10 +805,13 @@ function ToolsTable({ rows }: { rows: Report['tools'] }) {
     );
 }
 
+const EVENTS_SHOWN = 50;
+
 function EventsList({ events, titles }: { events: HealthEvent[]; titles: Record<string, string> }) {
     const [kind, setKind] = useState('');
     const kinds = useMemo(() => Array.from(new Set(events.map(e => e.kind))), [events]);
-    const shown = kind ? events.filter(e => e.kind === kind) : events;
+    const matching = kind ? events.filter(e => e.kind === kind) : events;
+    const shown = matching.slice(0, EVENTS_SHOWN);
     return (
         <>
             <HStack mb={2} gap={3}>
@@ -423,7 +822,12 @@ function EventsList({ events, titles }: { events: HealthEvent[]; titles: Record<
                     </NativeSelect.Field>
                     <NativeSelect.Indicator />
                 </NativeSelect.Root>
+                {matching.length > shown.length && (
+                    <Text fontSize="12px" color="var(--ink-2)">the latest {shown.length} of {matching.length}</Text>
+                )}
             </HStack>
+            {/* fills the card's height (set by the By tool card beside it), scrolls inside */}
+            <div className="rh-fill"><div className="rh-scroll">
             <table className="rh-table">
                 <thead><tr><th>When</th><th>What</th><th>Ticket</th><th>Tool</th><th>Detail</th></tr></thead>
                 <tbody>{shown.map(e => (
@@ -442,13 +846,16 @@ function EventsList({ events, titles }: { events: HealthEvent[]; titles: Record<
                     </tr>
                 ))}</tbody>
             </table>
+            </div></div>
         </>
     );
 }
 
 export default function RunHealthPage() {
-    const [hours, setHours] = useState(24);
+    const [hours, setHours] = useState(() => Number(new URLSearchParams(window.location.hash.split('?')[1] || '').get('hours')) || 24);
     const [project, setProject] = useState('');
+    const [seenMin, setSeenMin] = useState(60);
+    const [ticketSeenMin, setTicketSeenMin] = useState(60);
     const [data, setData] = useState<Report | null>(null);
     const [error, setError] = useState('');
 
@@ -523,6 +930,10 @@ export default function RunHealthPage() {
 
                     <HourlyChart hourly={data.hourly} />
 
+                    <MemorySection data={data} />
+
+                    <ThroughputSection data={data} />
+
                     <Box display="flex" flexDirection="column" gap={3}>
                         <Heading size="md">Context and cache</Heading>
                         {data.llm && data.llm.calls > 0 && (
@@ -537,29 +948,38 @@ export default function RunHealthPage() {
                                       sub={data.llm.known ? `${data.llm.known} calls reported it` : 'the server does not report it per call'} />
                             </div>
                         )}
+                        <KvChart servers={data.servers || []} x0={data.since} x1={Date.now() / 1000} />
                         {(data.servers || []).map(sv => <ServerCard key={sv.endpoint} s={sv} />)}
                         {!(data.servers || []).length && (
                             <Text fontSize="13px" color="gray.500">No inference server counters yet (sampled every minute).</Text>
                         )}
                         <div className="rh-card">
-                            <Text fontWeight={600} fontSize="14px" mb={2}>Context per run</Text>
-                            <Box overflowX="auto"><ContextRuns runs={data.runs as RunRow[]} /></Box>
+                            <HStack justify="space-between" mb={2}>
+                                <Text fontWeight={600} fontSize="14px">Context per run</Text>
+                                <SeenSelect value={seenMin} onChange={setSeenMin} />
+                            </HStack>
+                            <Box overflowX="auto"><ContextRuns runs={data.runs as RunRow[]} seenMin={seenMin} /></Box>
                         </div>
                     </Box>
 
                     <div className="rh-card">
-                        <Text fontWeight={600} fontSize="14px" mb={2}>By ticket</Text>
-                        <Box overflowX="auto"><TicketsTable rows={data.tickets} /></Box>
+                        <HStack justify="space-between" mb={2}>
+                            <Text fontWeight={600} fontSize="14px">By ticket</Text>
+                            <SeenSelect value={ticketSeenMin} onChange={setTicketSeenMin} />
+                        </HStack>
+                        <Box overflowX="auto"><TicketsTable rows={data.tickets} seenMin={ticketSeenMin} /></Box>
                     </div>
 
-                    <HStack align="start" gap={5} wrap="wrap">
+                    <HStack align="stretch" gap={5} wrap="wrap">
                         <div className="rh-card" style={{ flex: '1 1 420px' }}>
                             <Text fontWeight={600} fontSize="14px" mb={2}>By tool</Text>
                             <ToolsTable rows={data.tools} />
                         </div>
-                        <div className="rh-card" style={{ flex: '2 1 640px', minWidth: 0 }}>
+                        {/* as tall as By tool (the events scroll inside), at least 360 px */}
+                        <div className="rh-card" style={{ flex: '2 1 640px', minWidth: 0, minHeight: 360,
+                                                          display: 'flex', flexDirection: 'column' }}>
                             <Text fontWeight={600} fontSize="14px" mb={2}>Recent events</Text>
-                            <Box overflowX="auto"><EventsList events={data.events} titles={titles} /></Box>
+                            <EventsList events={data.events} titles={titles} />
                         </div>
                     </HStack>
                 </Box>

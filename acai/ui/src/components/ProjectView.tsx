@@ -483,8 +483,11 @@ const KanbanCard = ({ task, onClick, working, waiting, onArchive }: {
     );
 };
 
-const KanbanColumn = ({ label, tasks, color, onTaskClick, isWorking, waitLabel, onArchive, onArchiveMerged }: {
+const KanbanColumn = ({ label, tasks, color, onTaskClick, isWorking, waitLabel, partsOf, partLabel, onArchive, onArchiveMerged }: {
     label: string; tasks: Task[]; color: string; onTaskClick?: (t: Task) => void;
+    /** the active parts of a split ticket, drawn under it */
+    partsOf?: (t: Task) => Task[];
+    partLabel?: (parent: Task, part: Task) => string;
     /** how a ticket in a working state is held (drawn as a dot), null otherwise */
     isWorking?: (t: Task) => WorkingState | null;
     /** what the ticket waits on (a software role, e.g. CI), if anything */
@@ -518,10 +521,29 @@ const KanbanColumn = ({ label, tasks, color, onTaskClick, isWorking, waitLabel, 
             {tasks.length === 0 ? (
                 <Text fontSize="xs" color="var(--text-muted)" textAlign="center" py={4}>Empty</Text>
             ) : (
-                tasks.map(t => (
-                    <KanbanCard key={t.id} task={t} working={isWorking?.(t)} waiting={waitLabel?.(t)} onClick={() => onTaskClick?.(t)}
-                        onArchive={onArchive} />
-                ))
+                tasks.map(t => {
+                    const parts = partsOf?.(t) || [];
+                    const card = <KanbanCard key={t.id} task={t} working={isWorking?.(t)} waiting={waitLabel?.(t)}
+                        onClick={() => onTaskClick?.(t)} onArchive={onArchive} />;
+                    if (!parts.length) return card;
+                    return (
+                        <Box key={t.id} display="flex" flexDirection="column" gap={1}>
+                            {card}
+                            {parts.map(c => (
+                                <Box key={c.id} pl={4} position="relative">
+                                    <Box position="absolute" left="8px" top={0} bottom="50%" w="8px"
+                                         borderLeft="2px solid" borderBottom="2px solid"
+                                         borderColor="var(--border-primary)" borderBottomLeftRadius="6px" />
+                                    <Text fontSize="2xs" color="var(--text-muted)" mb="2px">
+                                        {partLabel?.(t, c)} · {c.status.replace(/_/g, ' ')}
+                                    </Text>
+                                    <KanbanCard task={c} working={isWorking?.(c)} waiting={waitLabel?.(c)}
+                                        onClick={() => onTaskClick?.(c)} onArchive={onArchive} />
+                                </Box>
+                            ))}
+                        </Box>
+                    );
+                })
             )}
         </VStack>
     </Box>
@@ -1149,6 +1171,8 @@ const ProjectView = () => {
 
     const [project, setProject] = useState<Project | null>(null);
     const [tasks, setTasks] = useState<Task[]>([]);
+    // every ticket of the project, the parts of split tickets included
+    const [allTasks, setAllTasks] = useState<Task[]>([]);
     const [newTaskTitle, setNewTaskTitle] = useState('');
     const [showNewTask, setShowNewTask] = useState(false);
     const [selectedTask, setSelectedTask] = useState<Task | null>(null);
@@ -1291,8 +1315,12 @@ const ProjectView = () => {
     useEffect(() => {
         if (wsTasks.length > 0) {
             setTasks(wsTasks.filter(t => t.project === name && !t.parent_task));
+            setAllTasks(wsTasks.filter(t => t.project === name));
         } else if (!isConnected && name) {
-            listTasks({ project: name, rootOnly: true }).then(setTasks).catch(() => {});
+            listTasks({ project: name }).then(all => {
+                setAllTasks(all);
+                setTasks(all.filter(t => !t.parent_task));
+            }).catch(() => {});
         }
     }, [wsTasks, isConnected, name]);
 
@@ -1309,6 +1337,8 @@ const ProjectView = () => {
     };
     const WORKING_RANK: Record<WorkingState, number> = { live: 3, claimed: 2, stale: 1 };
     const workingRank = (t: Task) => { const w = isWorkingTask(t); return w ? WORKING_RANK[w] : 0; };
+    // a split ticket ranks as its most worked active part
+    const rank = (t: Task) => Math.max(workingRank(t), ...activeParts(t).map(workingRank));
     // A ticket waiting on a software role (ci) shows in the role's next column
     // (review) with a badge: the wait gets no column of its own.
     const waitLabel = (t: Task): string | null => {
@@ -1316,7 +1346,36 @@ const ProjectView = () => {
         if (!r) return null;
         return r.action === 'ci' ? 'CI running' : `${r.action || 'check'} running`;
     };
+    // A split ticket shows where its active part is (the one being worked on,
+    // else the next one not done), with that part drawn under it.
+    const isTerminal = (k: string) => !!workflow?.states[k]?.terminal || FINAL_STATUSES.has(k);
+    const partsOf = (() => {
+        const m = new Map<string, Task[]>();
+        for (const t of allTasks) {
+            if (!t.parent_task) continue;
+            if (!m.has(t.parent_task)) m.set(t.parent_task, []);
+            m.get(t.parent_task)!.push(t);
+        }
+        for (const l of m.values()) l.sort((a, b) => a.created_at.localeCompare(b.created_at));
+        return m;
+    })();
+    const activeParts = (t: Task): Task[] => {
+        const parts = (partsOf.get(t.id) || []).filter(c => !isTerminal(c.status));
+        if (!parts.length) return [];
+        const worked = parts.filter(c => workflow && (isWorkingOnly(workflow, c.status)
+                                                      || waitingOn(workflow, c.status)));
+        return worked.length ? worked : [parts[0]];
+    };
+    const partLabel = (parent: Task, c: Task): string => {
+        const all = partsOf.get(parent.id) || [];
+        return `Part ${all.indexOf(c) + 1}/${all.length}`;
+    };
     const columnOf = (t: Task): string => {
+        const active = activeParts(t);
+        if (active.length) return columnOfTicket(active[0]);
+        return columnOfTicket(t);
+    };
+    const columnOfTicket = (t: Task): string => {
         const waits = workflow && waitingOn(workflow, t.status);
         if (waits) return waits.next;
         if (!workflow || !isWorkingOnly(workflow, t.status)) return t.status;
@@ -1582,10 +1641,12 @@ const ProjectView = () => {
                                     label={col.label}
                                     color={STATUS_COLORS[col.key] || 'gray'}
                                     tasks={visibleTasks.filter(t => columnOf(t) === col.key)
-                                        .sort((a, b) => workingRank(b) - workingRank(a)
+                                        .sort((a, b) => rank(b) - rank(a)
                                             || prRank(a) - prRank(b))}
                                     isWorking={isWorkingTask}
                                     waitLabel={waitLabel}
+                                    partsOf={activeParts}
+                                    partLabel={partLabel}
                                     onTaskClick={handleTaskClick}
                                     onArchive={handleArchive}
                                     onArchiveMerged={handleArchiveMerged}

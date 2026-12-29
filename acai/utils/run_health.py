@@ -19,6 +19,9 @@ module writes events the moment they happen, into the same SQLite file
   shared with the run's previous call (``reused_tokens``: what a cache could
   have served) and the size of its last prompt (``context_tokens``).
 * ``llm_hourly`` — the same LLM sums per hour and project.
+* ``time_buckets`` — per 5 minutes and project, the seconds runs spent
+  waiting for the first token of an LLM call (queue + prefill), generating
+  (first to last token) and running tools (:func:`time_spent`).
 * ``server_samples`` — the inference servers' own counters (vLLM
   ``/metrics``: prefix cache queries / hits, prompt and generated tokens,
   preemptions, KV cache use and size), sampled by :class:`ServerSampler`.
@@ -94,6 +97,36 @@ CREATE TABLE IF NOT EXISTS server_samples (
     kv_tokens   REAL
 );
 CREATE INDEX IF NOT EXISTS server_samples_ts ON server_samples(ts);
+CREATE TABLE IF NOT EXISTS memory_samples (
+    ts            REAL PRIMARY KEY,
+    total         REAL,
+    used          REAL,
+    available     REAL,
+    cached        REAL,
+    swap_used     REAL,
+    psi_full      REAL,
+    gpu           REAL,
+    llm_host      REAL,
+    acai          REAL,
+    sandboxes     REAL,
+    sandbox_count INTEGER,
+    other         REAL,
+    floor         REAL,
+    sandbox_cap   REAL,
+    cpu_all       REAL,
+    cpu_sandboxes REAL,
+    cpu_cores     INTEGER
+);
+CREATE TABLE IF NOT EXISTS time_buckets (
+    bucket     INTEGER,
+    project    TEXT,
+    first_tok  REAL DEFAULT 0,
+    generating REAL DEFAULT 0,
+    tools      REAL DEFAULT 0,
+    llm_calls  INTEGER DEFAULT 0,
+    tool_calls INTEGER DEFAULT 0,
+    PRIMARY KEY (bucket, project)
+);
 CREATE TABLE IF NOT EXISTS live_tools (
     run_id  TEXT,
     tool    TEXT,
@@ -152,6 +185,10 @@ class _conn:
                 for col in _LLM_COLS:
                     if col not in have:
                         self.c.execute(f"ALTER TABLE live_runs ADD COLUMN {col} INTEGER DEFAULT 0")
+                have = {r[1] for r in self.c.execute("PRAGMA table_info(memory_samples)")}
+                for col, typ in (("cpu_all", "REAL"), ("cpu_sandboxes", "REAL"), ("cpu_cores", "INTEGER")):
+                    if col not in have:
+                        self.c.execute(f"ALTER TABLE memory_samples ADD COLUMN {col} {typ}")
                 _ready.add(path)
         except Exception:
             _lock.release()
@@ -254,6 +291,104 @@ def llm_call(run: dict[str, Any], *, prompt: int, cached: int | None, reused: in
         log.debug("run_health: llm call failed", exc_info=True)
 
 
+#: seconds per ``time_buckets`` row
+BUCKET = 300
+
+
+def time_spent(run: dict[str, Any], *, first_token: float = 0.0, generating: float = 0.0,
+               tool: float = 0.0) -> None:
+    """Add one LLM call's (*first_token*, *generating*) or one tool call's
+    (*tool*) seconds to the current 5-minute bucket of the run's project."""
+    if not _dir:
+        return
+    llm = 1 if (first_token or generating) else 0
+    tc = 1 if tool else 0
+    if not (llm or tc):
+        return
+    bucket = int(time.time() // BUCKET) * BUCKET
+    try:
+        with _conn() as conn:
+            conn.execute(
+                "INSERT INTO time_buckets (bucket, project, first_tok, generating, tools, "
+                "llm_calls, tool_calls) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(bucket, project) DO UPDATE SET "
+                "first_tok = first_tok + excluded.first_tok, "
+                "generating = generating + excluded.generating, "
+                "tools = tools + excluded.tools, llm_calls = llm_calls + excluded.llm_calls, "
+                "tool_calls = tool_calls + excluded.tool_calls",
+                (bucket, run.get("project", ""), max(0.0, first_token), max(0.0, generating),
+                 max(0.0, tool), llm, tc))
+    except Exception:
+        log.debug("run_health: time spent failed", exc_info=True)
+
+
+def _step(span: float, base: int, points: int) -> int:
+    """A bucket size (a multiple of *base*) giving at most about *points* buckets over *span*."""
+    return max(1, int(-(-span // (base * points)))) * base
+
+
+def _time_split(conn: sqlite3.Connection, since: float, now: float, pfilter: str,
+                pargs: list) -> dict[str, Any]:
+    """Average number of runs waiting for a first token, generating and running
+    tools per bucket (seconds spent / bucket length), zero-filled."""
+    step = _step(now - since, BUCKET, 300)
+    rows: dict[int, dict[str, float]] = {}
+    for r in conn.execute(
+            f"SELECT bucket, SUM(first_tok) f, SUM(generating) g, SUM(tools) t, "
+            f"SUM(llm_calls) lc, SUM(tool_calls) tc FROM time_buckets WHERE bucket >= ? "
+            f"{pfilter} GROUP BY bucket", [int(since // BUCKET) * BUCKET, *pargs]):
+        b = rows.setdefault(int(r["bucket"] // step) * step,
+                            {"f": 0.0, "g": 0.0, "t": 0.0, "lc": 0, "tc": 0})
+        for k in b:
+            b[k] += r[k] or 0
+    if not rows:
+        return {"step": step, "buckets": []}
+    first = int(since // step) * step
+    last = int(now // step) * step
+    out = []
+    for b in range(first, last + 1, step):
+        v = rows.get(b, {"f": 0.0, "g": 0.0, "t": 0.0, "lc": 0, "tc": 0})
+        out.append({"ts": b, "first_token": round(v["f"] / step, 3),
+                    "generating": round(v["g"] / step, 3), "tools": round(v["t"] / step, 3),
+                    "llm_calls": int(v["lc"]), "tool_calls": int(v["tc"])})
+    return {"step": step, "buckets": out}
+
+
+def _throughput(rows: list, since: float, now: float) -> list[dict[str, Any]]:
+    """Prompt and generated tokens per second from consecutive counter samples,
+    averaged into buckets (at most about 300); a counter reset is skipped."""
+    step = _step(now - since, 60, 300)
+    acc: dict[int, list[float]] = {}
+    for a, b in zip(rows, rows[1:]):
+        dt = (b["ts"] or 0) - (a["ts"] or 0)
+        dp = (b["prompt"] or 0) - (a["prompt"] or 0)
+        dg = (b["generated"] or 0) - (a["generated"] or 0)
+        if dt <= 0 or dp < 0 or dg < 0:
+            continue
+        x = acc.setdefault(int(b["ts"] // step) * step, [0.0, 0.0, 0.0])
+        x[0] += dp
+        x[1] += dg
+        x[2] += dt
+    return [{"ts": t, "prompt_tps": round(v[0] / v[2], 2), "gen_tps": round(v[1] / v[2], 2)}
+            for t, v in sorted(acc.items())]
+
+
+def _kv_series(rows: list, since: float, now: float) -> list[dict[str, Any]]:
+    """KV cache use over time: per bucket (at most about 300) the sample with the highest use,
+    with the requests running and waiting then (peaks are what sizing the cache needs)."""
+    step = _step(now - since, 60, 300)
+    best: dict[int, Any] = {}
+    for r in rows:
+        if r["kv_usage"] is None:
+            continue
+        b = int(r["ts"] // step) * step
+        if b not in best or r["kv_usage"] > best[b]["kv_usage"]:
+            best[b] = r
+    return [{"ts": r["ts"], "usage": round(r["kv_usage"], 4), "tokens": int(r["kv_tokens"] or 0),
+             "running": int(r["running"] or 0), "waiting": int(r["waiting"] or 0)}
+            for _, r in sorted(best.items())]
+
+
 # ---------------------------------------------------------------------------
 # Inference server counters
 # ---------------------------------------------------------------------------
@@ -322,6 +457,70 @@ def record_sample(endpoint: str, sample: dict[str, Any], ts: float | None = None
         log.debug("run_health: sample failed", exc_info=True)
 
 
+#: memory_samples columns after ts (acai.utils.memsample.sample keys)
+_MEM_COLS = ("total", "used", "available", "cached", "swap_used", "psi_full", "gpu", "llm_host",
+             "acai", "sandboxes", "sandbox_count", "other", "floor", "sandbox_cap",
+             "cpu_all", "cpu_sandboxes", "cpu_cores")
+
+
+def record_memory(sample: dict[str, Any], ts: float | None = None) -> None:
+    if not _dir or not sample:
+        return
+    try:
+        with _conn() as conn:
+            conn.execute(
+                f"INSERT OR REPLACE INTO memory_samples (ts, {', '.join(_MEM_COLS)}) "
+                f"VALUES (?, {', '.join('?' for _ in _MEM_COLS)})",
+                (ts or time.time(), *(sample.get(c) for c in _MEM_COLS)))
+            conn.execute("DELETE FROM memory_samples WHERE ts < ?", (time.time() - 14 * 86400,))
+    except Exception:
+        log.debug("run_health: memory sample failed", exc_info=True)
+
+
+def sample_memory() -> dict[str, Any]:
+    """The host's memory breakdown now, with the sandbox and memwatch limits."""
+    from acai.orchestrator.config import capped_by_agent_limit, option
+    from acai.utils import memsample
+
+    sb_type = option("sandbox.type", str, "podman") or "podman"
+    slots = capped_by_agent_limit(option("worker.max_sandboxes", int, 1) or 1)
+    limit = memsample.parse_size(option("sandbox.memory_limit", str, "") or "")
+    from acai.provider.memwatch import min_available_gb
+
+    return memsample.sample(min_available=int(min_available_gb() * memsample.GIB), runtime=sb_type if sb_type in ("podman", "docker") else "podman",
+                            sandbox_slots=slots if sb_type in ("podman", "docker") else 0,
+                            sandbox_limit=limit)
+
+
+def _memory_report(conn: sqlite3.Connection, since: float, now: float) -> dict[str, Any]:
+    """Memory samples since *since*, at most ~300 points: per bucket the sample with the most
+    memory used (peaks matter for the limits), plus the latest sample and the window's peak."""
+    rows = conn.execute("SELECT * FROM memory_samples WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
+    if not rows:
+        return {"step": 0, "samples": [], "latest": None, "peak": None}
+    step = _step(now - since, 60, 300)
+    buckets: dict[int, sqlite3.Row] = {}
+    for r in rows:
+        b = int(r["ts"] // step)
+        if b not in buckets or (r["used"] or 0) > (buckets[b]["used"] or 0):
+            buckets[b] = r
+    # CPU: the mean of each bucket (the memory columns keep the bucket's peak sample)
+    cpu: dict[int, dict[str, list[float]]] = {}
+    for r in rows:
+        acc = cpu.setdefault(int(r["ts"] // step), {"cpu_all": [], "cpu_sandboxes": []})
+        for k in acc:
+            if r[k] is not None:
+                acc[k].append(r[k])
+    samples = []
+    for b in sorted(buckets):
+        d = dict(buckets[b])
+        for k, vals in cpu.get(b, {}).items():
+            d[k] = round(sum(vals) / len(vals), 1) if vals else None
+        samples.append(d)
+    peak = max(rows, key=lambda r: r["used"] or 0)
+    return {"step": step, "samples": samples, "latest": dict(rows[-1]), "peak": dict(peak)}
+
+
 class ServerSampler:
     """Reads the ``/metrics`` of the inference servers every *interval* seconds
     (vLLM; an endpoint without them is skipped) into ``server_samples``."""
@@ -366,12 +565,19 @@ class ServerSampler:
                 self.sample_once()
             except Exception:
                 log.debug("run_health: sampler failed", exc_info=True)
+            try:
+                record_memory(sample_memory())
+            except Exception:
+                log.debug("run_health: memory sampler failed", exc_info=True)
             self._stop.wait(self.interval)
 
     def start(self) -> "ServerSampler":
         if self._thread is None:
-            self._thread = threading.Thread(target=self._loop, name="run-health-sampler",
-                                            daemon=True)
+            import contextvars
+            # option() reads a ContextVar (the loaded acai.yaml), which a new thread does not inherit
+            ctx = contextvars.copy_context()
+            self._thread = threading.Thread(target=ctx.run, args=(self._loop,),
+                                            name="run-health-sampler", daemon=True)
             self._thread.start()
         return self
 
@@ -417,6 +623,8 @@ def _server_report(conn: sqlite3.Connection, since: float,
             "recent": {**recent, "hit_rate": rate(recent), "minutes": 10} if recent else None,
             "hourly": [{"hour": h * 3600, **{k: int(v) for k, v in d.items()},
                         "hit_rate": rate(d)} for h, d in sorted(hourly.items())],
+            "throughput": _throughput(rows, since, time.time()),
+            "kv": _kv_series(rows, since, time.time()),
         })
     return out
 
@@ -442,7 +650,8 @@ def report(*, hours: float = 24.0, project: str = "", events: int = 200,
     out: dict[str, Any] = {"since": since, "hours": hours, "kinds": list(KINDS),
                            "totals": {k: 0 for k in KINDS}, "hourly": [], "tickets": [],
                            "tools": [], "runs": [], "events": [], "calls": 0, "errors": 0,
-                           "llm": {}, "servers": []}
+                           "llm": {}, "servers": [], "memory": None,
+                           "time_split": {"step": BUCKET, "buckets": []}}
     if not _dir or not os.path.isfile(_path()):
         return out
     pfilter, pargs = ("AND project = ?", [project]) if project else ("", [])
@@ -527,6 +736,8 @@ def report(*, hours: float = 24.0, project: str = "", events: int = 200,
             "SELECT COALESCE(SUM(context_tokens),0) FROM live_runs WHERE status = 'running' "
             "AND last_at >= ?", (time.time() - 1800,)).fetchone()[0]
         out["servers"] = _server_report(conn, since, int(live_ctx or 0))
+        out["time_split"] = _time_split(conn, since, time.time(), pfilter, pargs)
+        out["memory"] = _memory_report(conn, since, time.time())
 
         out["runs"] = [dict(r) for r in conn.execute(
             f"SELECT * FROM live_runs WHERE last_at >= ? {pfilter} "

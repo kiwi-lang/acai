@@ -1597,6 +1597,23 @@ export interface HubStatus {
 }
 export interface MediaResult { file: string; path: string; url: string; model: string; seconds: number; provider: string }
 
+export interface ModelStatusRow {
+    name: string; kind: string; backend: string; endpoint: string; active: boolean;
+    configured: string[]; context_window: number;
+    state: 'up' | 'other_model' | 'stopped' | 'down' | 'error' | 'unknown';
+    latency_ms: number | null;
+    served: { id: string; max_model_len: number; root: string }[];
+    load: { running?: number; waiting?: number; kv_usage?: number; kv_tokens?: number; requests?: number };
+    error: string;
+    service: { pid: number; started: number; last_used: number; pinned: boolean; fraction: number } | null;
+    shared_with: string[];
+}
+export interface ModelsStatus { taken: number; providers: ModelStatusRow[] }
+
+/** Live status of every provider: reachable, served models, vLLM load. */
+export async function getModelsStatus(): Promise<ModelsStatus> {
+    return request('/models/status');
+}
 export async function getHubStatus(): Promise<HubStatus> {
     return request('/hub/services');
 }

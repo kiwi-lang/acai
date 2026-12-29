@@ -4,30 +4,13 @@ import {
     NativeSelect, Spinner,
 } from '@chakra-ui/react';
 import {
-    getStatus, listEvents, listProviders, createProvider,
+    listProviders, createProvider,
     updateProvider, deleteProvider, activateProvider, fetchProviderModels,
     listModelSets, createModelSet, updateModelSet, deleteModelSet, setDefaultModelSet,
 } from '../services/api';
 import type { ModelSet, ModelSetEntry } from '../services/api';
-import { useAgentSocket } from '../contexts/WebSocketContext';
-import type { AgentEvent, AgentStatus, ModelConfig, Provider } from '../services/types';
-import DevServices from './DevServices';
+import type { ModelConfig, Provider } from '../services/types';
 
-const EVENT_COLORS: Record<string, string> = {
-    new_requirement: 'blue',
-    clarification: 'cyan',
-    decision: 'green',
-    contradiction: 'red',
-    task_request: 'orange',
-    spec_updated: 'teal',
-    spec_created: 'teal',
-    task_created: 'yellow',
-    task_assigned: 'purple',
-    context_ready: 'blue',
-    task_completed: 'green',
-    task_failed: 'red',
-    task_needs_review: 'orange',
-};
 
 const BACKENDS = ['vllm', 'openai', 'anthropic', 'google', 'llamacpp'];
 
@@ -81,10 +64,9 @@ const emptyForm: ProviderFormData = {
     temperature: '1.0', context_window: '128000', priority: '50', models: [],
 };
 
-const StatusPage = () => {
-    const { status: wsStatus, events: wsEvents, isConnected } = useAgentSocket();
-    const [status, setStatus] = useState<AgentStatus | null>(null);
-    const [events, setEvents] = useState<AgentEvent[]>([]);
+/** Provider and model-set editor (was part of the Status page). *onChange* runs
+ *  after anything is saved, so the caller can refresh what it shows. */
+const ProviderSettings = ({ onChange }: { onChange?: () => void }) => {
     const [providers, setProviders] = useState<Provider[]>([]);
     const [error, setError] = useState('');
     const [showForm, setShowForm] = useState(false);
@@ -94,21 +76,12 @@ const StatusPage = () => {
     const [busy, setBusy] = useState(false);
 
     const refreshProviders = useCallback(() => {
-        listProviders().then(setProviders).catch(() => {});
-    }, []);
+        listProviders().then(p => { setProviders(p); setError(''); })
+            .catch(err => setError(err instanceof Error ? err.message : 'Failed to load'));
+        onChange?.();
+    }, [onChange]);
 
-    useEffect(() => { if (wsStatus) setStatus(wsStatus); }, [wsStatus]);
-    useEffect(() => { if (wsEvents.length > 0) setEvents([...wsEvents].reverse()); }, [wsEvents]);
-
-    useEffect(() => {
-        document.title = 'Status - Açaí';
-        if (!isConnected) {
-            Promise.all([getStatus(), listEvents(100)])
-                .then(([s, e]) => { setStatus(s); setEvents(e.reverse()); setError(''); })
-                .catch(err => setError(err instanceof Error ? err.message : 'Failed to load'));
-        }
-        refreshProviders();
-    }, [isConnected, refreshProviders]);
+    useEffect(() => { refreshProviders(); }, [refreshProviders]);
 
     const [fetchingModels, setFetchingModels] = useState(false);
     const [showAllModels, setShowAllModels] = useState(false);
@@ -324,14 +297,8 @@ const StatusPage = () => {
     };
 
     return (
-        <Box h="100vh" w="100%" bg="var(--bg-page)" overflowY="auto" p={6}>
-            <Box maxW="4xl" mx="auto">
-                <HStack justify="space-between" mb={6}>
-                    <Heading size="lg" color="var(--text-heading)">Worker Status</Heading>
-                    <Badge colorScheme={isConnected ? 'green' : 'red'} fontSize="xs" variant="outline">
-                        {isConnected ? 'live' : 'disconnected'}
-                    </Badge>
-                </HStack>
+        <Box>
+            <Box>
 
                 {error && (
                     <Box p={3} bg="var(--bg-error)" borderRadius="md" mb={4}>
@@ -1062,60 +1029,9 @@ const StatusPage = () => {
                     )}
                 </Box>
 
-                {/* Queue */}
-                {status && (
-                    <VStack gap={4} mb={8} align="stretch">
-                        <Box p={4} bg="var(--bg-card)" borderRadius="lg" border="1px solid" borderColor="var(--border-primary)">
-                            <Text fontWeight="semibold" color="var(--text-heading)" mb={3}>Queue</Text>
-                            <HStack gap={4} flexWrap="wrap">
-                                {Object.entries(status.queue).map(([name, count]) => (
-                                    <VStack key={name} gap={0} align="center" minW="60px">
-                                        <Text fontSize="2xl" fontWeight="bold" color="var(--text-heading)">{count}</Text>
-                                        <Text fontSize="xs" color="var(--text-tertiary)">{name}</Text>
-                                    </VStack>
-                                ))}
-                            </HStack>
-                        </Box>
-                    </VStack>
-                )}
-
-                {/* Dev Services */}
-                <Box mb={6}>
-                    <DevServices />
-                </Box>
-
-                {/* Events */}
-                <Heading size="md" color="var(--text-heading)" mb={4}>Events</Heading>
-                <VStack gap={2} align="stretch">
-                    {events.length === 0 ? (
-                        <Text color="var(--text-muted)" textAlign="center" py={8}>No events yet</Text>
-                    ) : (
-                        events.map((ev, i) => (
-                            <Box
-                                key={i} p={3} bg="var(--bg-card)" borderRadius="md"
-                                border="1px solid" borderColor="var(--border-primary)"
-                            >
-                                <HStack justify="space-between" mb={1}>
-                                    <HStack gap={2}>
-                                        <Badge colorScheme={EVENT_COLORS[ev.kind] || 'gray'} fontSize="xs">
-                                            {ev.kind}
-                                        </Badge>
-                                        <Text fontSize="xs" color="var(--text-tertiary)">from {ev.source}</Text>
-                                    </HStack>
-                                    <Text fontSize="xs" color="var(--text-muted)">
-                                        {new Date(ev.timestamp).toLocaleString()}
-                                    </Text>
-                                </HStack>
-                                {ev.data.summary && (
-                                    <Text fontSize="sm" color="var(--text-secondary)" mt={1}>{ev.data.summary}</Text>
-                                )}
-                            </Box>
-                        ))
-                    )}
-                </VStack>
             </Box>
         </Box>
     );
 };
 
-export default StatusPage;
+export default ProviderSettings;

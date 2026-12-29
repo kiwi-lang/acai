@@ -47,6 +47,7 @@ class NullAuditTrail:
     def offer(self, agent: str, tools: Any) -> None: ...
     def record(self, event: str, *, phase: str = "", **data: Any) -> None: ...
     def llm_call(self, agent: str, **kw: Any) -> None: ...
+    def llm_time(self, agent: str, **kw: Any) -> None: ...
     def save_payload(self, label: str, payload: Any) -> None: ...
     def observe(self, event: dict) -> None: ...
     def set_feedback(self, rating: int, comment: str = "") -> None: ...
@@ -135,6 +136,15 @@ class AuditTrail:
         run_health.llm_call(self._health_run(agent), prompt=prompt, cached=cached,
                             reused=reused, output=output)
 
+    def llm_time(self, agent: str, *, first_token: float, generating: float) -> None:
+        """One LLM call's seconds to its first token and generating, for the
+        Run health page's time split."""
+        if not self.output_dir:
+            return
+        from acai.utils import run_health
+        run_health.time_spent(self._health_run(agent), first_token=first_token,
+                              generating=generating)
+
     def _health(self, kind: str, *, tool: str = "", detail: str = "", agent: str = "") -> None:
         from acai.utils import run_health
         run = self._health_run(agent)
@@ -203,11 +213,15 @@ class AuditTrail:
             stats["calls"] += 1
             preview = str(data.get("result_preview", "") or "")
             failed = preview.startswith("[Tool error]")
+            t0 = self._starts.get(str(data.get("call_id") or ""))   # popped by the tally
             self._tally_agent_tool(data, name, preview, failed)
             if self.output_dir:
                 from acai.utils import run_health
                 agent = str(data.get("agent") or "")
                 run_health.tool_result(self._health_run(agent), name, failed)
+                if t0 is not None:
+                    run_health.time_spent(self._health_run(agent),
+                                          tool=time.monotonic() - t0)
                 if failed:
                     self._health("tool_error", tool=name, detail=preview[:400], agent=agent)
             if failed:

@@ -166,7 +166,7 @@ const navItems = [
   { id: 'models', name: 'Models', path: '/models', icon: ModelsIcon, color: 'orange' },
   { id: 'tasks', name: 'Work Queue', path: '/tasks', icon: TasksIcon, color: 'blue' },
   { id: 'health', name: 'Run health', path: '/health', icon: HealthIcon, color: 'red' },
-  { id: 'status', name: 'Status', path: '/status', icon: StatusIcon, color: 'purple' },
+  { id: 'model-status', name: 'Model status', path: '/model-status', icon: StatusIcon, color: 'purple' },
   { id: 'settings', name: 'Settings', path: '/settings', icon: SettingsIcon, color: 'gray' },
 ];
 

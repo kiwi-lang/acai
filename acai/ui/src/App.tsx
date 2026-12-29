@@ -1,4 +1,4 @@
-import { HashRouter as Router, Routes, Route } from 'react-router-dom';
+import { HashRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import {
   ChakraProvider,
   createSystem,
@@ -11,7 +11,7 @@ import ProjectsPage from './components/ProjectsPage';
 import ProjectView from './components/ProjectView';
 import AgentsPage from './components/AgentsPage';
 import TasksPage from './components/TasksPage';
-import StatusPage from './components/StatusPage';
+import ModelStatusPage from './components/ModelStatusPage';
 import RunHealthPage from './components/RunHealthPage';
 import SettingsPage from './components/SettingsPage';
 import UberChat from './components/UberChat';
@@ -58,7 +58,8 @@ function App() {
               <Route path="/workflows" element={<WorkflowEditor />} />
               <Route path="/workflows/:workflowIdParam" element={<WorkflowEditor />} />
               <Route path="/uber" element={<UberChat />} />
-              <Route path="/status" element={<StatusPage />} />
+              <Route path="/model-status" element={<ModelStatusPage />} />
+              <Route path="/status" element={<Navigate to="/model-status" replace />} />
               <Route path="/health" element={<RunHealthPage />} />
               <Route path="/settings" element={<SettingsPage />} />
               </Routes>

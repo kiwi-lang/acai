@@ -65,6 +65,13 @@ def create_provider_router(config: AcaiConfig) -> APIRouter:
         active = config.active_provider()
         return [_provider_json(p, active.name) for p in config.providers]
 
+    @router.get("/models/status")
+    def models_status_route():
+        """Live status of every provider: reachable, latency, served models, vLLM load."""
+        from acai.provider.status import models_status
+
+        return models_status(config.providers, config.active_provider().name, config.workspace)
+
     @router.post("/providers", status_code=201)
     async def create_provider(request: Request):
         data = await _json_body(request)

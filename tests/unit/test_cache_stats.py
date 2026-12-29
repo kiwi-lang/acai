@@ -38,3 +38,31 @@ def test_stream_usage():
     done = [e for e in _parse_openai_sse(R(lines)) if isinstance(e, StreamDone)][0]
     assert done.usage == {"prompt_tokens": 50, "completion_tokens": 2, "cached_tokens": 48}
     assert usage_of(None) == {}
+
+
+def test_throughput_and_time_split(tmp_path):
+    rh._ready.clear()
+    rh.configure(str(tmp_path / "ts"))
+    run = {"run_id": "r2", "project": "p"}
+    rh.time_spent(run, first_token=30.0, generating=60.0)
+    rh.time_spent(run, tool=150.0)
+    rh.time_spent(run)                                  # nothing: no row change
+    t = time.time()
+    base = dict(queries=0, hits=0, prompt=0, generated=0, preemptions=0, requests=0,
+                running=1, waiting=0, kv_usage=.1, kv_tokens=1000, model="m")
+    rh.record_sample("http://x", base, ts=t - 180)
+    rh.record_sample("http://x", {**base, "prompt": 6000, "generated": 1200}, ts=t - 120)
+    rh.record_sample("http://x", {**base, "prompt": 10, "generated": 5}, ts=t - 60)  # restart
+    r = rh.report(hours=1)
+    tp = r["servers"][0]["throughput"]
+    assert len(tp) == 1 and tp[0]["prompt_tps"] == 100.0 and tp[0]["gen_tps"] == 20.0
+    split = r["time_split"]
+    assert split["step"] == 300
+    busy = [b for b in split["buckets"] if b["llm_calls"] or b["tool_calls"]]
+    assert len(busy) == 1
+    b = busy[0]
+    assert (b["first_token"], b["generating"], b["tools"]) == (0.1, 0.2, 0.5)
+    assert b["llm_calls"] == 1 and b["tool_calls"] == 1
+    assert len(split["buckets"]) >= 12            # an hour of zero-filled 5-min buckets
+    # a project filter keeps other projects out
+    assert not any(x["tool_calls"] for x in rh.report(hours=1, project="q")["time_split"]["buckets"])
