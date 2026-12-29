@@ -192,3 +192,17 @@ def test_merge_base_commits_leftover_work_first(tmp_path):
     res = branchwork.merge_base(str(clone), "main")
     assert res["merged"] and res["wip"] and not res["error"]
     assert (clone / "a.txt").read_text() == "ONE\ntwo\nthree\n"
+
+
+def test_merge_base_commits_leftover_work_when_base_did_not_move(tmp_path):
+    origin, clone = _repo_pair(tmp_path)
+    (clone / "a.txt").write_text("ONE\ntwo\n")          # left uncommitted by a killed run
+    (clone / "new.txt").write_text("new\n")
+    res = branchwork.merge_base(str(clone), "main")
+    assert not res["merged"] and res["wip"] and not res["error"]
+    assert _git(clone, "status", "--porcelain") == ""
+    assert _git(clone, "log", "-1", "--format=%s") == \
+        "Work left by an interrupted run (committed by ACAI)"
+    # a clean tree: nothing to commit, no wip key
+    assert branchwork.merge_base(str(clone), "main") == {"merged": False, "conflicts": [],
+                                                          "error": ""}

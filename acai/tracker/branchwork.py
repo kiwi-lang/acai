@@ -54,20 +54,23 @@ def merge_base(clone: str, base: str) -> dict:
     if merging(clone):
         return {"merged": False, "conflicts": unmerged(clone) or conflict_files(clone),
                 "error": "", "in_progress": True}
-    fetch = _git(clone, "fetch", "--quiet", "origin", base, timeout=300)
-    if fetch.returncode != 0:
-        return {"merged": False, "conflicts": [], "error": f"git fetch: {fetch.stderr.strip()}"}
-    ref = f"origin/{base}"
-    if _git(clone, "merge-base", "--is-ancestor", ref, "HEAD").returncode == 0:
-        return {"merged": False, "conflicts": [], "error": ""}     # already contains it
     wip = ""
     if _git(clone, "status", "--porcelain").stdout.strip():
-        # a reused clone holds what an interrupted run left uncommitted: commit it
-        # (ACAI would have at the end of that run), or git refuses to merge
+        # a reused clone holds what a killed run left uncommitted: commit it (ACAI
+        # would have at the end of that run) whether or not the base moved, so a
+        # run always starts on a clean tree that matches the branch
         done = commit_work(clone, "Work left by an interrupted run (committed by ACAI)")
         if done["error"]:
             return {"merged": False, "conflicts": [], "error": done["error"]}
         wip = done["commit"]
+    fetch = _git(clone, "fetch", "--quiet", "origin", base, timeout=300)
+    if fetch.returncode != 0:
+        return {"merged": False, "conflicts": [], "error": f"git fetch: {fetch.stderr.strip()}",
+                **({"wip": wip} if wip else {})}
+    ref = f"origin/{base}"
+    if _git(clone, "merge-base", "--is-ancestor", ref, "HEAD").returncode == 0:
+        # already contains it
+        return {"merged": False, "conflicts": [], "error": "", **({"wip": wip} if wip else {})}
     res = _git(clone, "merge", "--no-edit", "--no-ff", "-m",
                f"Merge {base} into the ticket branch (by ACAI)", ref)
     if res.returncode == 0:

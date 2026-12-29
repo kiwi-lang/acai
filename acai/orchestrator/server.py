@@ -1019,6 +1019,10 @@ def create_router(config: AcaiConfig | None = None,
                 log.exception("merge of %s into %s failed", _base, task_id)
                 merged = {"merged": False, "conflicts": [], "error": str(exc)}
             queue.merge_ext(task_id, merge_conflicts=merged["conflicts"] or None)
+            if merged.get("wip"):
+                queue.add_note(task_id, "ACAI committed the work an interrupted run left "
+                               f"uncommitted ({merged['wip']}) before this run.",
+                               author="acai", kind="comment")
             if merged.get("merged"):
                 queue.add_note(task_id, f"ACAI merged {_base} into the branch "
                                f"({merged.get('head', '')}) before the run.",
