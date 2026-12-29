@@ -149,7 +149,7 @@ SERVE_ARGS=(service serve --host "$HOST" --port "$PORT" --workspace "$WORKSPACE"
 
 if $AUTO_UPDATE; then
     info "Installing the auto-update timer ($ON_CALENDAR)..."
-    "$ACAI" service auto-update --on-calendar "$ON_CALENDAR" --port "$PORT"
+    "$ACAI" service auto-update --on_calendar "$ON_CALENDAR" --port "$PORT"
 else
     "$ACAI" service auto-update --uninstall >/dev/null 2>&1 || true
     warn "No auto-update: update with \`acai service update\`"

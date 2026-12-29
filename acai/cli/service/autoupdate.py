@@ -3,7 +3,7 @@
 Usage::
 
     acai service auto-update                          # daily, ~/.config/systemd/user/acai-update.timer
-    acai service auto-update --on-calendar hourly     # any systemd OnCalendar= value
+    acai service auto-update --on_calendar hourly     # any systemd OnCalendar= value
     acai service auto-update --print                  # show the units, change nothing
     acai service auto-update --uninstall              # stop and remove the timer
     acai service auto-update --run-now                # also run an update now

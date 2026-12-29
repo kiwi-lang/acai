@@ -26,7 +26,7 @@ Safe to re-run: it upgrades acai and rewrites the units, and keeps the workspace
 | `acai service status` | versions (running, installed, PyPI), units, next update |
 | `acai service update` | upgrade now (`--check`: only report) |
 | `acai service serve` | write / restart `~/.config/systemd/user/acai.service` |
-| `acai service auto-update` | the `acai-update.timer` (`--on-calendar`, `--uninstall`) |
+| `acai service auto-update` | the `acai-update.timer` (`--on_calendar`, `--uninstall`) |
 | `journalctl --user -u acai -f` | server logs (`-u acai-update`: update logs) |
 
 **Updates.** When a release is published to PyPI (push a `v*` tag: `.github/workflows/publish.yml`),
