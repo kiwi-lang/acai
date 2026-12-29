@@ -1290,7 +1290,25 @@ class TaskGraph:
             log.warning("could not read project %s", name, exc_info=True)
             return {}
         sb = getattr(proj, "sandbox", None) if proj is not None else None
-        return dict(sb) if isinstance(sb, dict) else {}
+        out = dict(sb) if isinstance(sb, dict) else {}
+        if proj is not None and getattr(proj, "clang_format", False):
+            # the file tools in the sandbox format what they write (acai.tools._lib.tidy)
+            binary = self._clang_format_bin()
+            if binary:
+                out["env"] = {**(out.get("env") or {}), "ACAI_CLANG_FORMAT": binary}
+            else:
+                log.warning("project %s formats with clang-format, but no clang-format binary "
+                            "is in %s/tools/bin or on PATH", name, self.config.workspace)
+        return out
+
+    def _clang_format_bin(self) -> str:
+        """clang-format for the sandbox: ``<workspace>/tools/bin/clang-format`` (the
+        tools directory is mounted at the same path), else the one on PATH."""
+        import shutil
+        cand = os.path.join(self.config.workspace or "", "tools", "bin", "clang-format")
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+        return shutil.which("clang-format") or ""
 
     def _resolve_project_path(self) -> str:
         """Resolve the working directory path from the work dict.

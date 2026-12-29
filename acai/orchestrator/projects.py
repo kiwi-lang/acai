@@ -37,6 +37,9 @@ class Project:
     #: the server claims and runs tickets for this project's ACAI roles
     #: (acai/tracker/dispatch.py); off: only ``acai tracker agent`` runs them
     auto_run: bool = False
+    #: the file tools format the C/C++ lines an agent edits with clang-format and
+    #: the repo's .clang-format (acai/tools/_lib/tidy.py); sandboxed runs only
+    clang_format: bool = False
     #: per-project overrides of the system ``sandbox:`` config (keys in
     #: SANDBOX_OVERRIDE_KEYS, see :func:`clean_sandbox_overrides`); empty = inherit
     sandbox: dict = field(default_factory=dict)

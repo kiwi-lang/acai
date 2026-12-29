@@ -103,13 +103,21 @@ def edit_file(
             content = f.read()
     except OSError as exc:
         return json.dumps({"error": str(exc)})
+    from acai.tools._lib import tidy
+
     ranges: list[tuple[int, int]] = []
     notes: list[str] = []
     count = 0
+    fix = tidy.fixes_stray_space(path, content)
+    stray = 0
     for i, e in enumerate(todo):
+        new = str(e.get("new_string", ""))
+        if fix:
+            new, n = tidy.strip_stray_space(new)
+            stray += n
         try:
             content, found, r = textedit.apply_one(
-                content, str(e.get("old_string", "")), str(e.get("new_string", "")),
+                content, str(e.get("old_string", "")), new,
                 bool(e.get("replace_all", False)))
         except textedit.EditError as exc:
             info = {**exc.info, "path": path}
@@ -130,6 +138,15 @@ def edit_file(
             f.write(content)
     except OSError as exc:
         return json.dumps({"error": str(exc)})
+    if stray:
+        notes.append(f"removed a stray one-space indent on {stray} line(s)")
+    if tidy.clang_format(path, ranges):
+        notes.append("formatted the edited lines with clang-format")
+        try:
+            with open(path, encoding="utf-8") as f:
+                content = f.read()
+        except OSError:
+            pass
     out: dict = {"ok": True, "path": path, "replacements": count}
     if notes:
         out["note"] = "; ".join(notes)
@@ -164,7 +181,7 @@ def apply_patch(patch: str, cwd: str = ".") -> str:
         patch: The patch text.
         cwd: Directory the file paths are relative to.
     """
-    from acai.tools._lib import textedit
+    from acai.tools._lib import textedit, tidy
 
     try:
         ops = textedit.parse_patch(patch)
@@ -176,15 +193,33 @@ def apply_patch(patch: str, cwd: str = ".") -> str:
         return p if os.path.isabs(p) else os.path.join(root, p)
 
     writes: dict[str, str | None] = {}     # path -> content (None = delete)
+    changed: dict[str, list[tuple[int, int]] | None] = {}   # path -> line ranges (None: all)
     summary = []
+    stray = 0
+
+    def unstray(lines: list[str], target: str, original: str) -> list[str]:
+        nonlocal stray
+        if not tidy.fixes_stray_space(target, original):
+            return lines
+        out = []
+        for l in lines:
+            if l.startswith("+"):
+                body, n = tidy.strip_stray_space(l[1:])
+                stray += n
+                l = "+" + body
+            out.append(l)
+        return out
+
     try:
         for op in ops:
             target = full(op.path)
             if op.kind == "add":
                 if os.path.exists(target) and target not in writes:
                     raise textedit.EditError(f"{op.path} exists: use Update File")
-                body = "\n".join(l[1:] if l.startswith("+") else l for l in op.lines)
+                lines = unstray(list(op.lines), target, "")
+                body = "\n".join(l[1:] if l.startswith("+") else l for l in lines)
                 writes[target] = body if body.endswith("\n") or not body else body + "\n"
+                changed[target] = None
                 summary.append({"path": op.path, "action": "added",
                                 "lines": body.count("\n") + 1})
             elif op.kind == "delete":
@@ -201,11 +236,14 @@ def apply_patch(patch: str, cwd: str = ".") -> str:
                             content = f.read()
                     except OSError as exc:
                         raise textedit.EditError(f"{op.path}: {exc}")
-                new, ranges = textedit.apply_update(content, op.lines, op.path)
+                new, ranges = textedit.apply_update(
+                    content, unstray(list(op.lines), target, content), op.path)
                 dest = full(op.move_to) if op.move_to else target
                 if op.move_to:
                     writes[target] = None
                 writes[dest] = new
+                prev = changed.get(dest, [])
+                changed[dest] = None if prev is None else [*prev, *ranges]
                 shown = "\n...\n".join(textedit.numbered(new, a, b, context=1, cap=20)
                                         for a, b in ranges[:4])
                 summary.append({"path": op.move_to or op.path,
@@ -224,7 +262,17 @@ def apply_patch(patch: str, cwd: str = ".") -> str:
                 f.write(content)
     except OSError as exc:
         return json.dumps({"error": str(exc), "applied": "partial"})
-    return json.dumps({"ok": True, "files": summary})
+    out: dict = {"ok": True, "files": summary}
+    notes = []
+    if stray:
+        notes.append(f"removed a stray one-space indent on {stray} line(s)")
+    formatted = [os.path.relpath(t, root) for t, r in changed.items()
+                 if writes.get(t) is not None and tidy.clang_format(t, r)]
+    if formatted:
+        notes.append("formatted with clang-format: " + ", ".join(formatted))
+    if notes:
+        out["note"] = "; ".join(notes)
+    return json.dumps(out)
 
 
 @tool(permissions=("write",), resources=("files:write",), sandbox=True)
@@ -236,11 +284,28 @@ def write_file(path: str, content: str, encoding: str = "utf-8") -> str:
         content: Text content to write.
         encoding: Text encoding to use.
     """
+    from acai.tools._lib import tidy
+
     try:
+        original = ""
+        if os.path.isfile(path):
+            with open(path, encoding=encoding, errors="replace") as f:
+                original = f.read()
+        stray = 0
+        if tidy.fixes_stray_space(path, original):
+            content, stray = tidy.strip_stray_space(content)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w", encoding=encoding) as f:
             f.write(content)
-        return json.dumps({"written": path})
+        out: dict = {"written": path}
+        notes = []
+        if stray:
+            notes.append(f"removed a stray one-space indent on {stray} line(s)")
+        if tidy.clang_format(path):
+            notes.append("formatted with clang-format")
+        if notes:
+            out["note"] = "; ".join(notes)
+        return json.dumps(out)
     except OSError as exc:
         return json.dumps({"error": str(exc)})
 

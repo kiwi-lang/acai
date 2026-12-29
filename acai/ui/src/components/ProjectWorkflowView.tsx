@@ -525,6 +525,13 @@ const ProjectWorkflowView = ({ project, tasks, agents, onWorkflowChanged, onProj
                      : 'Auto-run off: ACAI roles run only by hand (ticket view or `acai tracker agent`).');
     });
 
+    const setClangFormat = (on: boolean) => run(async () => {
+        await updateProject(name, { clang_format: on });
+        onProjectChanged();
+        setNotice(on ? 'The file tools now format the C/C++ lines agents edit with clang-format (from the next tool call; the sandbox restarts).'
+                     : 'clang-format off: the file tools write what the agents give them.');
+    });
+
     const saveChecks = () => run(async () => {
         await updateProject(name, { checks });
         onProjectChanged();
@@ -685,6 +692,20 @@ const ProjectWorkflowView = ({ project, tasks, agents, onWorkflowChanged, onProj
                                         The server claims each waiting ticket for its ACAI role and runs it (one run per role,
                                         {` ${dispatch?.max_runs ?? 1}`} at most in all; reworks first, then the roles furthest down the chain). Roles with "auto" unchecked are skipped.
                                         Saved at once, not with the workflow.
+                                    </Text>
+                                </Box>
+                            </HStack>
+                        </Box>
+                        <Box borderTop="1px solid" borderColor="var(--border-primary)" pt={3}>
+                            <HStack gap={2} align="start">
+                                <input type="checkbox" checked={!!project.clang_format} style={{ marginTop: 3 }}
+                                    onChange={e => setClangFormat(e.target.checked)} />
+                                <Box>
+                                    <Text fontSize="xs" fontWeight="600">Format edited code with clang-format</Text>
+                                    <Text fontSize="10px" color="var(--text-muted)">
+                                        After each edit, the file tools format the C/C++ lines the agent changed with the
+                                        repo's .clang-format (a repo without one is left alone). Sandboxed runs only; turning it
+                                        on or off restarts the project's sandboxes. Saved at once.
                                     </Text>
                                 </Box>
                             </HStack>

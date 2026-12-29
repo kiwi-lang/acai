@@ -102,6 +102,8 @@ def create_projects_router(deps: RouterDeps) -> APIRouter:
                 setattr(proj, key, str(data[key] or "").strip())
         if "auto_run" in data:
             proj.auto_run = bool(data["auto_run"])
+        if "clang_format" in data:
+            proj.clang_format = bool(data["clang_format"])
         if "sandbox" in data:
             from acai.orchestrator.projects import clean_sandbox_overrides
             try:

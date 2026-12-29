@@ -186,6 +186,8 @@ export interface Project {
     checks?: string;
     /** the server runs this project's ACAI roles by itself */
     auto_run?: boolean;
+    /** the file tools format the C/C++ lines an agent edits with clang-format */
+    clang_format?: boolean;
     /** overrides of the system sandbox config; a missing key inherits it */
     sandbox?: ProjectSandbox;
     /** the system sandbox values (read-only, shown as placeholders) */
