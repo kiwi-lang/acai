@@ -168,6 +168,12 @@ def open_pr(repo: str, branch: str, base: str, title: str, body: str,
     return {**pr, "created": True}
 
 
+def set_draft(repo: str, branch: str, draft: bool) -> None:
+    """Turn the branch's pull request into a draft (*draft*) or mark it ready
+    for review (``gh pr ready [--undo]``)."""
+    _run(["gh", "pr", "ready", branch, *(["--undo"] if draft else [])], repo)
+
+
 def pr_status(repo: str, branch: str) -> dict | None:
     """State, review decision and CI checks of the branch's pull request."""
     out = _run(["gh", "pr", "view", branch, "--json",

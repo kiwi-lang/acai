@@ -408,6 +408,7 @@ class TrackerService:
         done = self.queue.get(task_id)
         st_to, st_from = wf.states.get(to), wf.states.get(frm)
         if st_to is not None and st_to.terminal and not (st_from is not None and st_from.terminal):
+            self._mark_ready(done, wf)
             if not (done.ext or {}).get("pr_url"):
                 # nothing to merge: tickets that depend on it may start (with a
                 # pull request they wait for the merge, ext.pr_state MERGED)
@@ -415,6 +416,27 @@ class TrackerService:
                 done = self.queue.get(task_id)
             self._run_terminal_hooks(done)
         return done
+
+    def _mark_ready(self, task, wf: Workflow) -> None:
+        """A ticket whose PR a ``publish: draft_pr`` role opened as a draft
+        reached a final state (the review approved it): mark the PR ready for
+        review.  A failure is noted on the ticket, never raised."""
+        ext = task.ext or {}
+        branch = ext.get("branch")
+        # the last role on the ticket is the reviewer: ask the workflow's branch roles
+        drafts = any(r.git == "branch" and r.publish == "draft_pr" for r in wf.roles.values())
+        if not (branch and ext.get("pr_url") and drafts):
+            return
+        try:
+            with self._git_lock:
+                forge.set_draft(self.project_path(task.project), branch, False)
+        except Exception as exc:
+            log.warning("marking the PR of %s ready failed: %s", task.id, exc)
+            self.queue.add_note(task.id, f"could not mark the pull request ready for review: {exc}",
+                                author="tracker", kind="comment")
+            return
+        self.queue.add_note(task.id, f"marked the pull request ready for review: {ext['pr_url']}",
+                            author="tracker", kind="publish")
 
     def _run_terminal_hooks(self, task) -> None:
         def run():
@@ -482,8 +504,14 @@ class TrackerService:
             result["pushed"] = True
             if mode in ("pr", "draft_pr"):
                 body = self._pr_body(task)
-                pr = forge.open_pr(repo, branch, base, task.title, body,
-                                   draft=(mode == "draft_pr") if draft is None else draft)
+                want_draft = (mode == "draft_pr") if draft is None else draft
+                pr = forge.open_pr(repo, branch, base, task.title, body, draft=want_draft)
+                if want_draft and not pr.get("created") and pr.get("isDraft") is False:
+                    # an approved PR came back for more work (a conflict, a late
+                    # change): a draft again until the next approval
+                    forge.set_draft(repo, branch, True)
+                    pr = {**pr, "isDraft": True}
+                    result["redrafted"] = True
                 result["pr"] = pr
                 self.queue.merge_ext(task_id, pr_url=pr.get("url"), pr_number=pr.get("number"),
                                      pr_state=pr.get("state") or "OPEN")
