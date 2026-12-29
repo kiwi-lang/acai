@@ -29,6 +29,76 @@ from acai.orchestrator.config import SandboxConfig
 
 log = logging.getLogger(__name__)
 
+#: Label naming the ACAI process that started a sandbox: ``<pid>:<kernel start time>``.
+OWNER_LABEL = "acai.owner"
+
+
+def owner_tag(pid: int | None = None) -> str:
+    from acai.hub.manager import proc_start_time
+
+    pid = os.getpid() if pid is None else pid
+    return f"{pid}:{proc_start_time(pid) or 0}"
+
+
+def _owner_alive(tag: str) -> bool:
+    from acai.hub.manager import proc_start_time
+
+    try:
+        pid, start = (int(x) for x in tag.split(":", 1))
+    except ValueError:
+        return False
+    return proc_start_time(pid) == start
+
+
+def parallel_env(cpus: int) -> dict[str, str]:
+    """How many jobs the build / test tools run in a sandbox of *cpus* CPUs: the
+    container sees every host core (``nproc``), so without these make, ninja
+    (through cmake --build), ctest, pytest-xdist and OpenMP would size themselves
+    for the whole machine, or run one job at a time."""
+    if not cpus or cpus <= 0:
+        return {}
+    n = str(int(cpus))
+    return {
+        "ACAI_CPUS": n,
+        "MAKEFLAGS": f"-j{n}",
+        "CMAKE_BUILD_PARALLEL_LEVEL": n,
+        "CTEST_PARALLEL_LEVEL": n,
+        "PYTEST_XDIST_AUTO_NUM_WORKERS": n,
+        "OMP_NUM_THREADS": n,
+    }
+
+
+def reap_orphans(runtime: str | None = None) -> list[str]:
+    """Remove the ``acai-sandbox-*`` containers no live ACAI process owns: exited ones, ones
+    without the owner label (started before it existed), ones whose owner is gone (acai.service
+    is restarted with SIGKILL, so it never stops its sandboxes). Returns the names removed."""
+    import re
+
+    runtime = runtime or _detect_runtime()
+    try:
+        out = subprocess.run(
+            [runtime, "ps", "-a", "--filter", "name=acai-sandbox-",
+             "--format", "{{.Names}}\t{{.State}}\t{{.Labels}}"],
+            capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("sandbox reaper: cannot list containers: %s", exc)
+        return []
+    removed = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3 or not parts[0].startswith("acai-sandbox-"):
+            continue
+        name, state, labels = parts[0], parts[1].lower(), parts[2]
+        m = re.search(re.escape(OWNER_LABEL) + r"[:=](\d+:\d+)", labels)
+        if state == "running" and m and _owner_alive(m.group(1)):
+            continue
+        rm = [runtime, "rm", "-f"] + (["-t", "3"] if os.path.basename(runtime) == "podman" else [])
+        subprocess.run(rm + [name], capture_output=True, timeout=60)
+        removed.append(name)
+    if removed:
+        log.info("sandbox reaper: removed %d orphaned sandbox(es): %s", len(removed), ", ".join(removed))
+    return removed
+
 
 def _detect_runtime() -> str:
     """Return ``"podman"`` or ``"docker"`` depending on what is on PATH."""
@@ -282,6 +352,7 @@ class ContainerSandbox(Sandbox):
             "-p", f":{self.container_port}",
             "-v", f"{abs_path}:{abs_path}",
             "-w", abs_path,
+            "--label", f"{OWNER_LABEL}={owner_tag()}",
         ]
         # The image bakes in a copy of acai (editable install at /opt/acai)
         # that is only built once: mount the host's package over it read-only
@@ -306,7 +377,11 @@ class ContainerSandbox(Sandbox):
                 cmd += ["-v", f"{p}:{p}:ro"]
             for p in sandbox_config.writable_paths:
                 cmd += ["-v", f"{p}:{p}"]
-            for k, v in (sandbox_config.env or {}).items():
+            env = dict(parallel_env(sandbox_config.cpus))
+            env.update(sandbox_config.env or {})
+            if sandbox_config.cpus and sandbox_config.cpus > 0:
+                cmd += ["--cpus", str(sandbox_config.cpus)]
+            for k, v in env.items():
                 cmd += ["-e", f"{k}={v}"]
 
         cmd.append(self.image)

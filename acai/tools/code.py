@@ -517,7 +517,9 @@ def _run(command: str, cwd: str, timeout: int) -> str:
     from acai.tools._lib import diagnostics as diag
 
     try:
-        proc = subprocess.run(
+        from acai.tools._lib import proc as _proc
+
+        proc = _proc.run(
             command, shell=True, cwd=cwd,
             capture_output=True, text=True, timeout=timeout,
         )
@@ -581,7 +583,8 @@ def _ctest_test_command(command: str, cwd: str, test: str) -> tuple[list[str], s
         i += 1
     query = prefix + " " + shlex.join(keep + ["-N", "-V", "-R", "^" + re.escape(test) + "$"])
     try:
-        proc = subprocess.run(query, shell=True, cwd=cwd, capture_output=True, text=True, timeout=60)
+        from acai.tools._lib import proc as _proc
+        proc = _proc.run(query, shell=True, cwd=cwd, capture_output=True, text=True, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return None
     m = re.search(r"Test command: (.+)", proc.stdout)
@@ -601,7 +604,8 @@ def _backtrace(argv: list[str], cwd: str, root: str, timeout: int = 180) -> dict
     if not shutil.which("gdb"):
         return {"backtrace_error": "gdb is not installed here"}
     try:
-        proc = subprocess.run(diag.gdb_argv(argv), cwd=cwd, capture_output=True, text=True,
+        from acai.tools._lib import proc as _proc
+        proc = _proc.run(diag.gdb_argv(argv), cwd=cwd, capture_output=True, text=True,
                               timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return {"backtrace_error": f"gdb timed out after {timeout}s"}

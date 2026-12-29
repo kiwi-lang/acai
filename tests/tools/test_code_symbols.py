@@ -194,7 +194,8 @@ class TestDiagnostics:
 
 def test_build_reports_every_error(tmp_path):
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, GCC_OUT, ""))
+        from acai.tools._lib import proc as _proc
+        mp.setattr(_proc, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, GCC_OUT, ""))
         r = json.loads(build(cwd="/w", command="ninja"))
     assert r["passed"] is False and r["errors"][0]["file"] == "src/a.cpp"
     assert len(r["stdout"]) <= 1200

@@ -270,7 +270,7 @@ class TestBuild:
 
 class TestRun:
     def test_success(self):
-        with patch("acai.tools.code.subprocess.run") as mock_run:
+        with patch("acai.tools._lib.proc.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="ok\n", stderr="", returncode=0)
             result = json.loads(_run("echo ok", "/tmp", 60))
             assert result["passed"] is True
@@ -278,19 +278,19 @@ class TestRun:
             assert result["command"] == "echo ok"
 
     def test_failure(self):
-        with patch("acai.tools.code.subprocess.run") as mock_run:
+        with patch("acai.tools._lib.proc.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="", stderr="err\n", returncode=1)
             result = json.loads(_run("false", "/tmp", 60))
             assert result["passed"] is False
 
     def test_timeout(self):
-        with patch("acai.tools.code.subprocess.run", side_effect=subprocess.TimeoutExpired("cmd", 60)):
+        with patch("acai.tools._lib.proc.run", side_effect=subprocess.TimeoutExpired("cmd", 60)):
             result = json.loads(_run("long-cmd", "/tmp", 60))
             assert "error" in result
             assert "timed out" in result["error"]
 
     def test_stdout_truncation(self):
-        with patch("acai.tools.code.subprocess.run") as mock_run:
+        with patch("acai.tools._lib.proc.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="x" * 5000, stderr="", returncode=0)
             result = json.loads(_run("cmd", "/tmp", 60))
             assert len(result["stdout"]) == 4000

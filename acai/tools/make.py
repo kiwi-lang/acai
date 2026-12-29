@@ -63,7 +63,9 @@ def run_target(
         cmd.extend(variables.split())
 
     try:
-        proc = subprocess.run(
+        from acai.tools._lib import proc as _proc
+
+        proc = _proc.run(
             cmd,
             cwd=abs_cwd,
             capture_output=True,

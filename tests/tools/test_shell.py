@@ -98,7 +98,7 @@ class TestBash:
             seen.append(kw["timeout"])
             return real(["true"], **{k: v for k, v in kw.items() if k != "timeout"})
 
-        with patch("acai.tools.shell.subprocess.run", spy):
+        with patch("acai.tools.shell._proc.run", spy):
             bash("x", timeout_s=0)
             bash("x", timeout_s=10**9)
             bash("x", timeout_s="soon")
@@ -112,7 +112,7 @@ class TestBash:
         def raise_timeout(cmd, **kw):
             raise subprocess.TimeoutExpired(cmd, 1, output=b"partial")
 
-        with patch("acai.tools.shell.subprocess.run", raise_timeout):
+        with patch("acai.tools.shell._proc.run", raise_timeout):
             assert bash("x", timeout_s=1) == "partial\n[exit: timeout after 1s]"
 
 

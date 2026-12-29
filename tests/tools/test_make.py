@@ -102,7 +102,7 @@ class TestListTargets:
 class TestRunTarget:
     def test_run_success(self, tmp_path):
         (tmp_path / "Makefile").write_text("test:\n\techo pass\n")
-        with patch("acai.tools.make.subprocess.run") as mock_run:
+        with patch("acai.tools._lib.proc.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="pass\n", stderr="", returncode=0)
             result = json.loads(run_target("test", cwd=str(tmp_path)))
             assert result["success"] is True
@@ -110,7 +110,7 @@ class TestRunTarget:
 
     def test_run_failure(self, tmp_path):
         (tmp_path / "Makefile").write_text("fail:\n\texit 1\n")
-        with patch("acai.tools.make.subprocess.run") as mock_run:
+        with patch("acai.tools._lib.proc.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="", stderr="error\n", returncode=2)
             result = json.loads(run_target("fail", cwd=str(tmp_path)))
             assert result["success"] is False
@@ -122,7 +122,7 @@ class TestRunTarget:
 
     def test_with_variables(self, tmp_path):
         (tmp_path / "Makefile").write_text("run:\n\techo $(FILE)\n")
-        with patch("acai.tools.make.subprocess.run") as mock_run:
+        with patch("acai.tools._lib.proc.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="foo.py\n", stderr="", returncode=0)
             run_target("run", cwd=str(tmp_path), variables="FILE=foo.py")
             cmd = mock_run.call_args[0][0]
@@ -130,20 +130,20 @@ class TestRunTarget:
 
     def test_timeout(self, tmp_path):
         (tmp_path / "Makefile").write_text("slow:\n\tsleep 999\n")
-        with patch("acai.tools.make.subprocess.run", side_effect=subprocess.TimeoutExpired("make", 600)):
+        with patch("acai.tools._lib.proc.run", side_effect=subprocess.TimeoutExpired("make", 600)):
             result = json.loads(run_target("slow", cwd=str(tmp_path)))
             assert "error" in result
             assert "timed out" in result["error"]
 
     def test_oserror(self, tmp_path):
         (tmp_path / "Makefile").write_text("run:\n\techo hi\n")
-        with patch("acai.tools.make.subprocess.run", side_effect=OSError("no make")):
+        with patch("acai.tools._lib.proc.run", side_effect=OSError("no make")):
             result = json.loads(run_target("run", cwd=str(tmp_path)))
             assert "error" in result
 
     def test_stdout_truncation(self, tmp_path):
         (tmp_path / "Makefile").write_text("big:\n\techo x\n")
-        with patch("acai.tools.make.subprocess.run") as mock_run:
+        with patch("acai.tools._lib.proc.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="x" * 10000, stderr="", returncode=0)
             result = json.loads(run_target("big", cwd=str(tmp_path)))
             assert "truncated" in result["stdout"]
@@ -151,7 +151,7 @@ class TestRunTarget:
 
     def test_custom_makefile(self, tmp_path):
         (tmp_path / "build.mk").write_text("go:\n\techo go\n")
-        with patch("acai.tools.make.subprocess.run") as mock_run:
+        with patch("acai.tools._lib.proc.run") as mock_run:
             mock_run.return_value = MagicMock(stdout="go\n", stderr="", returncode=0)
             result = json.loads(run_target("go", cwd=str(tmp_path), makefile="build.mk"))
             assert result["success"] is True

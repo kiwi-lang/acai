@@ -349,3 +349,14 @@ class TestParkedApproval:
         [e async for e in g._resume_from_checkpoint()]
         assert tools.calls == []
         assert sent["payload"]["messages"][-1]["content"] == "[Denied by user] no"
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_the_agents_sandbox(graph_deps):
+    """A run resumed after a restart skips prepare(): it must still send its tools to the
+    sandbox (they ran on the host before, 2026-12-29)."""
+    g = make_graph(graph_deps, conversation="resumed-run")
+    assert g._agent_uses_sandbox is False
+    [e async for e in g._resume_from_checkpoint(work={"agent": "default", "project": "p"})]
+    agent_def = g.agent("default")
+    assert g._agent_uses_sandbox is bool(agent_def and agent_def.uses_sandbox)

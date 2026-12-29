@@ -1190,3 +1190,29 @@ class TestSandboxPool:
             proxy._ensure_started({"project_path": str(c)})
         # plain LRU would stop a, whose run may still be thinking
         assert [sb.running for sb in made] == [True, False, True]
+
+
+class TestSandboxCpus:
+    """sandbox.cpus: off by default; when set, a --cpus quota and the job counts of the tools."""
+
+    def _cmd(self, **cfg):
+        from acai.orchestrator.config import SandboxConfig
+
+        sb = ContainerSandbox(image="acai-sandbox", container_port=9200, runtime="podman")
+        return sb._build_run_cmd("acai-sandbox-test", "/tmp", SandboxConfig(**cfg))
+
+    def test_no_limit_by_default(self):
+        cmd = self._cmd()
+        assert "--cpus" not in cmd
+        assert not any(c.startswith("MAKEFLAGS=") for c in cmd)
+
+    def test_cpus_sets_quota_and_jobs(self):
+        cmd = self._cmd(cpus=4)
+        assert cmd[cmd.index("--cpus") + 1] == "4"
+        for env in ("MAKEFLAGS=-j4", "CMAKE_BUILD_PARALLEL_LEVEL=4", "CTEST_PARALLEL_LEVEL=4",
+                    "PYTEST_XDIST_AUTO_NUM_WORKERS=4", "OMP_NUM_THREADS=4"):
+            assert env in cmd
+
+    def test_explicit_env_wins(self):
+        cmd = self._cmd(cpus=4, env={"MAKEFLAGS": "-j2"})
+        assert "MAKEFLAGS=-j2" in cmd and "MAKEFLAGS=-j4" not in cmd

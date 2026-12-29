@@ -7,6 +7,7 @@ import shlex
 import subprocess
 
 from acai.tools._lib import jobs as _jobs
+from acai.tools._lib import proc as _proc
 from typing import Optional
 
 from acai.orchestrator.tools import tool
@@ -28,7 +29,7 @@ def run(command: str, cwd: Optional[str] = None, timeout: int = 300,
             command = f"cd {shlex.quote(cwd)} && {command}"
         return _start_background(command, timeout, default=300)
     try:
-        proc = subprocess.run(
+        proc = _proc.run(
             command, shell=True, cwd=cwd,
             capture_output=True, text=True, timeout=timeout,
         )
@@ -70,7 +71,7 @@ def run_script(script: str, interpreter: str = "bash", cwd: Optional[str] = None
     try:
         with os.fdopen(fd, "w") as f:
             f.write(script)
-        proc = subprocess.run(
+        proc = _proc.run(
             cmd + [path], cwd=cwd, capture_output=True, text=True, timeout=timeout,
         )
         return json.dumps({
@@ -114,7 +115,7 @@ def bash(command: str, timeout_s: int = 120, background: bool = False) -> str:
         return _start_background(command, timeout_s, default=120)
     timeout = _clamp_timeout(timeout_s, 120)
     try:
-        proc = subprocess.run(
+        proc = _proc.run(
             ["bash", "-lc", command], capture_output=True, text=True,
             timeout=timeout, stdin=subprocess.DEVNULL,
         )

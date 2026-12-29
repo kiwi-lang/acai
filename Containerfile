@@ -20,7 +20,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # gdb: code_run_tests reruns a crashed test under gdb for its backtrace
-RUN apt-get update && apt-get install -y --no-install-recommends gdb \
+# mold: a multi-threaded linker (g++ -fuse-ld=mold); linking debug binaries is most of an
+# incremental C++ build
+RUN apt-get update && apt-get install -y --no-install-recommends gdb mold \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/acai

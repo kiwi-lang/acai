@@ -1118,6 +1118,14 @@ class TaskGraph:
                         _last_token_t = now
 
                     if etype == "done":
+                        try:
+                            _end = _time.monotonic()
+                            _ft = _first_token_t if _first_token_t is not None else _end
+                            self.audit.llm_time(str(payload.get("agent", "")),
+                                                first_token=_ft - _dispatch_t0,
+                                                generating=_end - _ft)
+                        except Exception:
+                            log.debug("run health llm time failed", exc_info=True)
                         if _token_count > 0:
                             ttft = round((_first_token_t - _dispatch_t0) * 1000, 2)
                             gen = round((_last_token_t - _dispatch_t0) * 1000, 2)
@@ -1556,8 +1564,11 @@ class TaskGraph:
             return
         if work is not None and self._last_work is None:
             self._last_work = work
+            agent_def = self.agent(work.get("agent") or "default") or self.agent("default")
+            # prepare() sets this too: without it a resumed run's tools ran on the host, outside
+            # any sandbox and its memory cap (builds took the Spark to 108 GiB, 2026-12-29)
+            self._agent_uses_sandbox = bool(agent_def and agent_def.uses_sandbox)
             if not getattr(self, "_agent_max_iterations", None):
-                agent_def = self.agent(work.get("agent") or "default") or self.agent("default")
                 self._agent_max_iterations = (
                     int(work.get("max_iterations") or 0)
                     or getattr(agent_def, "max_iterations", 0) or _MAX_TOOL_ROUNDS)
