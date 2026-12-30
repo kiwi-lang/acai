@@ -240,6 +240,19 @@ embeddings.
     the jobs that ended, `shell_wait(job, timeout_s, tail_lines)` collects them. lython: `tools/lython-test.sh
     <repo> sema vm:"filter" --ctest REGEX` builds once and runs the programs at once in Catch2 shards with
     ctest's filters (a bare `rvm_test` runs the program cases: 100 s vs 3 s); sandbox env `CTEST_PARALLEL_LEVEL=8`.
+  - **Flow limits (2026-12-30 review: 12 lython tickets open for 4 solvers, PRs at review round 4, 488 empty
+    runs while the LLM was down)**. Role `wip` / `wip_new` / `wip_open`: no claim from the new-work states while
+    `wip` tickets sit in the open states (reworks are always claimed; a claim by id is not capped;
+    `WorkQueue.count`). Role `max_returns` / `returns` / `escalate`: after N moves of the role to `returns`
+    from its working state (counted from the transition notes), the next goes to `escalate` (default the error
+    state), checked in `TrackerService.transition`. The dispatcher's `llm_ready` (server: GET
+    `<active provider>/v1/models`, 5 s) gates every claim; `GET /tracker/dispatch` shows `llm_down`.
+    `forge.failed_log` falls back to the jobs API (`gh run view --log-failed` is empty for reusable-workflow jobs
+    such as "build / build-wasm"), ranks compiler errors / failed tests / sanitizer reports (with their frames)
+    first and drops program log lines (`[E] `). Run files are numbered max+1 (count+1 overwrote a run once one was
+    removed). lython since 12-30: solver → review (Claude) → ci (software) → done, solver `wip: 6`, reviewer
+    `max_returns: 3` → blocked; an external `unblocker` role (Claude, MCP `lython-unblocker`) takes `blocked`.
+    lython-review.py also checks `debug-prints` (DBG / fprintf(stderr) / std::cerr added under src/).
 ## Runtime
 
 - systemd `acai.service`: `/opt/acai/.venv/bin/acai uber --host 0.0.0.0 --port 5050 --extern_llm 1` with

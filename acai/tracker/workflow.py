@@ -139,6 +139,19 @@ class Role:
     #: state: e.g. ``backlog``, back to the planner to split it.  A second
     #: failure goes to the error state.
     give_up: str = ""
+    #: work in progress cap: the role claims nothing from ``wip_new`` (new work,
+    #: e.g. ``ready``) while ``wip`` tickets of the project are in ``wip_open``
+    #: (open work: in progress, waiting for CI or review, sent back). 0: no cap.
+    #: Reworks (the other states it takes) are always claimed.
+    wip: int = 0
+    wip_new: list[str] = field(default_factory=list)
+    wip_open: list[str] = field(default_factory=list)
+    #: a role that sends tickets back (a reviewer): after ``max_returns`` moves to
+    #: ``returns`` from its working state, the next one goes to ``escalate``
+    #: (empty: the error state) instead: a person decides. 0: no cap.
+    max_returns: int = 0
+    returns: str = ""
+    escalate: str = ""
 
     def allows(self, state: str, error_state: str = "") -> bool:
         """This role may send a ticket to *state*."""
@@ -148,7 +161,8 @@ class Role:
 
 ROLE_FIELDS = ("goal", "runner", "agent", "model", "takes", "working", "git", "branch",
                "publish", "next", "max_iterations", "blueprint", "checks", "auto",
-               "targets", "action", "fail", "wait", "give_up")
+               "targets", "action", "fail", "wait", "give_up", "wip", "wip_new", "wip_open",
+               "max_returns", "returns", "escalate")
 
 
 @dataclass
@@ -308,7 +322,15 @@ def parse(data: dict, path: str = "") -> Workflow:
         targets = v.pop("targets", None) or []
         if isinstance(targets, str):
             targets = [t.strip() for t in targets.split(",") if t.strip()]
+        for key in ("wip_new", "wip_open"):
+            if isinstance(v.get(key), str):
+                v[key] = [t.strip() for t in v[key].split(",") if t.strip()]
         role = Role(name=name, takes=list(takes), targets=list(targets), **v)
+        if role.wip and not (role.wip_new and role.wip_open):
+            raise WorkflowError(f"role {name!r}: wip needs wip_new (new-work states) and "
+                                "wip_open (states counted as open)")
+        if role.max_returns and not role.returns:
+            raise WorkflowError(f"role {name!r}: max_returns needs returns (the state counted)")
         role.auto = role.auto not in (False, "false", "no", 0, "0", "off")
         if role.runner == "software":
             if role.action not in SOFTWARE_ACTIONS:
@@ -335,7 +357,9 @@ def parse(data: dict, path: str = "") -> Workflow:
             raise WorkflowError(f"role {name!r}: an acai role needs an agent")
         for s in [*role.takes, role.working, *([role.next] if role.next else []),
                   *role.targets, *([role.fail] if role.fail else []),
-                  *([role.give_up] if role.give_up else [])]:
+                  *([role.give_up] if role.give_up else []), *role.wip_new, *role.wip_open,
+                  *([role.returns] if role.returns else []),
+                  *([role.escalate] if role.escalate else [])]:
             if s not in states:
                 raise WorkflowError(f"role {name!r}: unknown state {s!r}")
         roles[name] = role

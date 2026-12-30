@@ -354,7 +354,15 @@ class TrackerService:
                     f"task {task_id} is {task.status!r}; {role_name} takes {role.takes}", 409)
         ext = {"role": role.name, "claimed_by": agent,
                "claimed_at": datetime.now(timezone.utc).isoformat()}
-        claimed = self.queue.claim(project, role.takes, assignee=agent,
+        takes = list(role.takes)
+        if role.wip and not task_id:
+            open_now = self.queue.count(project, role.wip_open)
+            if open_now >= role.wip:
+                # enough open work: finish it (reworks) before starting new tickets
+                takes = [st for st in takes if st not in role.wip_new]
+                if not takes:
+                    return None
+        claimed = self.queue.claim(project, takes, assignee=agent,
                                    working_state=role.working, ext=ext, task_id=task_id)
         if claimed is None:
             if task_id:
@@ -413,6 +421,23 @@ class TrackerService:
                                    f"{', '.join(wf.targets_for(role))}")
         if not to:
             raise TrackerError("pass outcome= (the next state) or to=")
+        role = wf.roles.get(role_name)
+        if (role is not None and role.max_returns and to == role.returns
+                and frm == role.working):
+            # count this role's earlier sends back (the history, so tickets from before
+            # the cap count too)
+            sent = sum(1 for n in self.queue.notes(task_id, kind="transition")
+                       if n.role == role.name and (n.data or {}).get("from") == role.working
+                       and (n.data or {}).get("to") == role.returns)
+            if sent >= role.max_returns:
+                esc = role.escalate or wf.error_state
+                comment = "\n".join(x for x in [comment, (
+                    f"{role.name} sent this ticket back {sent + 1} times (cap {role.max_returns}): "
+                    f"it goes to {esc} instead of {to}. A person decides: solve it another "
+                    "way, re-scope or split it, or move it back to retry.")] if x)
+                run_health.record("escalated", project=task.project, task_id=task_id,
+                                  agent=role.name, detail=f"{sent + 1} returns to {to}")
+                to = esc
         if to not in wf.states:
             raise TrackerError(f"unknown state {to!r}")
         if wf.working_only(to) and to != frm:

@@ -49,9 +49,15 @@ def role_depths(wf) -> dict[str, int]:
 
 class Dispatcher:
     def __init__(self, service, run_ticket, *, interval: float = 30.0, max_runs: int = 0,
-                 backoff: float = 300.0, name: str = NAME, per_role: int = 0):
+                 backoff: float = 300.0, name: str = NAME, per_role: int = 0,
+                 llm_ready=None):
         self.service = service              # TrackerService
         self.run_ticket = run_ticket        # async (task_id) -> None, runs to the end
+        #: () -> "" when the LLM answers, else why not. Checked before claiming:
+        #: claiming with the LLM down left a claim + release + empty run per ticket
+        #: every 5 min (lython 2026-12-29, 7 h: 488 of them)
+        self.llm_ready = llm_ready
+        self.llm_down = ""                  # why the last check failed ("" = up)
         self.interval = interval
         from acai.orchestrator.config import option   # env ACAI_TRACKER_*, or acai.yaml tracker:
         from acai.orchestrator.config import capped_by_agent_limit
@@ -276,7 +282,20 @@ class Dispatcher:
         if self.draining:
             return 0
         now = time.time()
-        for key in self.candidates():
+        keys = self.candidates()
+        if keys and self.llm_ready is not None and len(self._tasks) < self.max_runs:
+            try:
+                why = await asyncio.to_thread(self.llm_ready)
+            except Exception as exc:
+                why = f"{type(exc).__name__}: {exc}"
+            if why and why != self.llm_down:
+                log.warning("dispatch: LLM unavailable, no claims until it answers: %s", why)
+            elif not why and self.llm_down:
+                log.info("dispatch: LLM answers again")
+            self.llm_down = why
+            if why:
+                return 0
+        for key in keys:
             while len(self._tasks) < self.max_runs and self.running(key) < self.per_role:
                 held = self._held.get(key)
                 if held and held[0] > now:
@@ -325,6 +344,7 @@ class Dispatcher:
         return {
             "max_runs": self.max_runs,
             "draining": self.draining,
+            "llm_down": self.llm_down,
             "per_role": self.per_role,
             "interval": self.interval,
             "roles": [f"{p}/{r}" for p, r in self.candidates()],

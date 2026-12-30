@@ -1833,7 +1833,23 @@ def create_router(config: AcaiConfig | None = None,
     router.include_router(create_improve_router(_deps))
     from acai.orchestrator.routes.tracker import create_tracker_router
     from acai.tracker.dispatch import Dispatcher
-    dispatcher = Dispatcher(tracker_service, run_ticket_in_server)
+    def _llm_ready() -> str:
+        """"" when the active chat provider answers ``/v1/models``, else why not."""
+        import requests
+        prov = config.active_provider()
+        url = (prov.endpoint or "").rstrip("/")
+        if not url:
+            return ""                      # nothing to probe (hosted API): assume up
+        if not url.endswith("/v1"):
+            url += "/v1"
+        try:
+            r = requests.get(url + "/models", timeout=5,
+                             headers={"Authorization": f"Bearer {prov.api_key}"} if prov.api_key else {})
+        except Exception as exc:
+            return f"{prov.name}: {type(exc).__name__}"
+        return "" if r.status_code < 500 else f"{prov.name}: HTTP {r.status_code}"
+
+    dispatcher = Dispatcher(tracker_service, run_ticket_in_server, llm_ready=_llm_ready)
     from acai.orchestrator import config_reload as _config_reload
     _config_reload.on_reload(dispatcher.apply_limits)
 

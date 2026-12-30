@@ -220,34 +220,79 @@ def comment_pr(repo: str, branch: str, body: str) -> None:
 CHECK_OK = ("SUCCESS", "SKIPPED", "NEUTRAL")
 
 
+def _job_log(repo: str, job_id: str) -> str:
+    """The raw log of a GitHub Actions job. ``gh run view --log-failed`` gives
+    nothing for the jobs of a reusable workflow ("build / build-wasm"), so it
+    falls back to the jobs API, which serves every job's log."""
+    out = _run(["gh", "run", "view", "--job", job_id, "--log-failed"], repo,
+               timeout=180, check=False)
+    if out.strip():
+        return out
+    return _run(["gh", "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"], repo,
+                timeout=180, check=False)
+
+
+#: lines that say why a job failed, best first
+_FAIL_KEYS = [
+    re.compile(r"(\berror:|\bError \d+|fatal error|undefined reference|FAILED:|\*\*\*Failed|"
+               r"\*\*\*Exception|Timeout\b|SUMMARY: \w+Sanitizer|ERROR: \w+Sanitizer|"
+               r"WARNING: ThreadSanitizer|runtime error:|Segmentation|SIGSEGV|SIGABRT|"
+               r"terminate called|Traceback|REQUIRE|CHECK\(|assert|Assertion|The following tests FAILED)"),
+    re.compile(r"(error|Error|ERROR|FAILED|Failed|failed|FAIL)"),
+]
+#: lines that look like failures but are a program's own log output or noise
+_NOISE = re.compile(r"^(\[[A-Z]\] |\[\d+/\d+\] |In file included from|\s*from /|##\[warning\]|"
+                    r".*\bsystem_error\b|.*Deprecation Warning|\s*Compatibility with CMake|"
+                    r".*\.\.\.+\s+Passed\b|\s*Start\s+\d+: )")
+#: a sanitizer report: keep its first frames, they name the leak or the bad access
+_SANITIZER = re.compile(r"(ERROR: \w+Sanitizer|WARNING: ThreadSanitizer|runtime error:|^(Direct|Indirect) leak of)")
+
+
 def failed_log(repo: str, url: str, max_lines: int = 60) -> str:
     """The lines that matter of a failed GitHub Actions job (its URL ends in
-    ``/job/<id>``): the errors and test failures of ``gh run view --log-failed``,
-    each once, then the end of the log."""
+    ``/job/<id>``): compiler errors, failed tests and sanitizer reports first
+    (with a line of context after each), then other error lines, each once,
+    then the end of the log."""
     m = re.search(r"/job/(\d+)", url or "")
     if not m:
         return ""
-    out = _run(["gh", "run", "view", "--job", m.group(1), "--log-failed"], repo,
-               timeout=180, check=False)
+    out = _job_log(repo, m.group(1))
     lines = []
     for raw in out.splitlines():
-        # "<job>\t<step>\t<timestamp> <text>": keep the text
+        # "<job>\t<step>\t<timestamp> <text>" (gh run view) or "<timestamp> <text>" (API)
         text = raw.split("\t", 2)[-1]
-        text = re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s?", "", text)
-        lines.append(text)
-    keys = re.compile(r"(error|Error|ERROR|FAILED|Failed|failed|FAIL|Assertion|assert|"
-                      r"SUMMARY: \w+Sanitizer|WARNING: ThreadSanitizer|LeakSanitizer|"
-                      r"Segmentation|SIGSEGV|SIGABRT|terminate called|Traceback)")
+        text = re.sub(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z\s?", "", text)
+        lines.append(text.rstrip())
+    if not any(ln.strip() for ln in lines):
+        return "(the job log could not be read)"
     hits, seen = [], set()
-    for ln in lines:
-        if keys.search(ln) and ln.strip() not in seen:
+    for keys in _FAIL_KEYS:
+        for i, ln in enumerate(lines):
+            if len(hits) >= max_lines:
+                break
+            if _NOISE.match(ln) or not keys.search(ln) or ln.strip() in seen:
+                continue
             seen.add(ln.strip())
-            hits.append(ln.rstrip())
-    tail = [ln.rstrip() for ln in lines[-15:]]
-    picked = hits[:max_lines]
-    if len(hits) > max_lines:
-        picked.append(f"[... {len(hits) - max_lines} more matching lines]")
-    return "\n".join(picked + ["-- end of the log --"] + tail)
+            hits.append(ln)
+            if keys is not _FAIL_KEYS[0]:
+                continue
+            # context after a strong hit: one line, or a sanitizer report's frames
+            more = 14 if _SANITIZER.search(ln) else 1
+            for nxt in lines[i + 1:i + 1 + more]:
+                if not nxt.strip() or _NOISE.match(nxt) or nxt.strip() in seen:
+                    if more == 1:
+                        break
+                    continue
+                seen.add(nxt.strip())
+                hits.append(nxt)
+    rest = sum(1 for ln in lines if not _NOISE.match(ln) and _FAIL_KEYS[1].search(ln)
+               and ln.strip() not in seen)
+    if rest:
+        hits.append(f"[... {rest} more matching lines]")
+    # the API log goes on past the failure (post-job cleanup): end at the last ##[error]
+    end = max((i for i, ln in enumerate(lines) if ln.startswith("##[error]")), default=len(lines) - 1)
+    tail = lines[max(0, end - 14):end + 1]
+    return "\n".join(hits + ["-- end of the log --"] + tail)
 
 
 def conflicting_files(repo: str, base: str, branch: str) -> list[str]:

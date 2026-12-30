@@ -297,7 +297,10 @@ class ChatStore:
         td = self._task_dir(project, task_id)
         os.makedirs(td, exist_ok=True)
         existing = self.task_history(project, task_id)
-        n = len(existing) + 1
+        # after the highest number, not the count: a removed run must not make
+        # the next one overwrite the newest
+        last = os.path.basename(existing[-1]) if existing else "conv_0.json"
+        n = int(last[len("conv_"):-len(".json")]) + 1
         path = os.path.join(td, f"conv_{n}.json")
         with self._lock:
             self._write_json(path, messages)

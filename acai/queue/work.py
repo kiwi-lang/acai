@@ -362,6 +362,14 @@ class WorkQueue:
             s.expunge(note)
         return note
 
+    def count(self, project: str, states: list[str]) -> int:
+        """Tasks of *project* in one of *states*."""
+        if not states:
+            return 0
+        with self.session() as s:
+            return (s.query(Task)
+                    .filter(Task.project == project, Task.status.in_(states)).count())
+
     def notes(self, task_id: str, kind: str | None = None) -> list[TaskNote]:
         with self.session() as s:
             q = s.query(TaskNote).filter(TaskNote.task_id == task_id)
